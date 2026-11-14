@@ -52,7 +52,7 @@ fn core_error_to_pyerr(e: &CoreError) -> PyErr {
             "{}: {}",
             e.code, e.message_key
         ));
-        let value = err.value(py);
+        let value = err.value_bound(py);
         let _ = value.setattr("code", e.code.as_str());
         let _ = value.setattr("message_key", e.message_key.as_str());
         let _ = value.setattr("retryable", e.retryable);
