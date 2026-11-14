@@ -11,6 +11,7 @@ Run from the repository root:
     .venv/Scripts/python.exe -m pytest tests/python
 """
 
+import datetime
 import json
 import time
 
@@ -61,6 +62,8 @@ def test_execute_delivers_event_with_matching_request_id():
         assert evt.request_id == request_id
         assert evt.event_type == "test.ping.completed"
         assert evt.occurred_at
+        # Verify occurred_at is a valid RFC3339 timestamp
+        datetime.datetime.fromisoformat(evt.occurred_at.replace("Z", "+00:00"))
         assert isinstance(evt.payload, str)
     finally:
         core.shutdown(1000)
