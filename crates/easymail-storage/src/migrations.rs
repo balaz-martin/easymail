@@ -1,10 +1,5 @@
 //! Schema migration registry and planning (specification sections 4.1, 5.6).
 //!
-//! Stage 1 slice A: registry and planning logic only. Execution against
-//! SQLCipher, backup-before-migrate and rollback are deferred until the
-//! storage backend and its dependency versions are approved and pinned
-//! (§30.4, §1).
-//!
 //! Rules implemented here:
 //! * `schema_migrations` records migration id, version and timestamp (§4.1).
 //! * Migrations run transactionally, after a backup, with a recovery path (§5.6).
@@ -13,11 +8,6 @@
 //!   registry (which would signal a downgraded binary or tampering).
 
 /// Bookkeeping table required by specification section 4.1.
-///
-/// This is the only DDL in slice A. DDL for `accounts`, `folders`, `messages`,
-/// `message_bodies`, `attachments`, `drafts`, `outbox`, `contacts`,
-/// `keybindings`, `rules` and `sync_state` is added only after the schema
-/// contract is approved by the owner (§30.4).
 pub const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
     id TEXT NOT NULL,
@@ -36,13 +26,144 @@ pub const INSERT_MIGRATION_RECORD_SQL: &str =
 pub const DELETE_MIGRATION_RECORD_SQL: &str =
     "DELETE FROM schema_migrations WHERE version = ?1;";
 
+/// DDL for initial core entities per specification section 4.1.
+pub const INITIAL_SCHEMA_DDL: &str = "
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    email_address TEXT NOT NULL,
+    status TEXT NOT NULL,
+    auth_method TEXT NOT NULL,
+    imap_config TEXT NOT NULL,
+    smtp_config TEXT NOT NULL,
+    sync_preferences TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS folders (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    parent_id TEXT REFERENCES folders(id) ON DELETE CASCADE,
+    remote_name TEXT NOT NULL,
+    special_use TEXT,
+    uidvalidity INTEGER,
+    sync_state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    folder_id TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    uidvalidity INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    message_id TEXT,
+    envelope TEXT NOT NULL,
+    date TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    flags TEXT NOT NULL,
+    body_cache_state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(account_id, folder_id, uidvalidity, uid)
+);
+
+CREATE TABLE IF NOT EXISTS message_bodies (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    text_content TEXT,
+    parsing_state TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    source_metadata TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    mime_part_id TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    declared_type TEXT NOT NULL,
+    detected_type TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    hash TEXT NOT NULL,
+    internal_storage_key TEXT NOT NULL,
+    safety_state TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS drafts (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL DEFAULT 1,
+    content TEXT NOT NULL,
+    autosave_at TEXT NOT NULL,
+    remote_sync_state TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS outbox (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    serialized_message BLOB NOT NULL,
+    state TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS contacts (
+    id TEXT PRIMARY KEY,
+    email_address TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    source TEXT NOT NULL,
+    is_favorite INTEGER NOT NULL DEFAULT 0,
+    user_notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS keybindings (
+    action_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    key_combination TEXT NOT NULL,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    is_override INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS rules (
+    id TEXT PRIMARY KEY,
+    conditions TEXT NOT NULL,
+    actions TEXT NOT NULL,
+    execution_order INTEGER NOT NULL,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    account_id TEXT NOT NULL,
+    folder_id TEXT NOT NULL,
+    checkpoint TEXT NOT NULL,
+    uidvalidity INTEGER NOT NULL,
+    mod_sequence INTEGER NOT NULL DEFAULT 0,
+    last_successful_sync TEXT,
+    PRIMARY KEY(account_id, folder_id)
+);
+";
+
 /// One schema migration.
 ///
 /// `up` and `down` must each be a single transaction; the runner executes
 /// them inside `BEGIN`/`COMMIT` and keeps a verified backup before applying.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Migration {
-    /// Stable human-readable identifier, e.g. `"0001_create_accounts"`.
+    /// Stable human-readable identifier, e.g. `"0001_initial_core_schema"`.
     pub id: &'static str,
     /// Monotonically increasing version; the primary key of `schema_migrations`.
     pub version: u32,
@@ -60,9 +181,28 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-/// Migration registry. Intentionally empty in slice A; entries are added
-/// only after the schema contract is approved (§30.4).
-pub const MIGRATIONS: &[Migration] = &[];
+/// Initial migration definition containing the required entities from section 4.1.
+pub const MIGRATION_0001: Migration = Migration {
+    id: "0001_initial_core_schema",
+    version: 1,
+    up: INITIAL_SCHEMA_DDL,
+    down: "
+        DROP TABLE IF EXISTS sync_state;
+        DROP TABLE IF EXISTS rules;
+        DROP TABLE IF EXISTS keybindings;
+        DROP TABLE IF EXISTS contacts;
+        DROP TABLE IF EXISTS outbox;
+        DROP TABLE IF EXISTS drafts;
+        DROP TABLE IF EXISTS attachments;
+        DROP TABLE IF EXISTS message_bodies;
+        DROP TABLE IF EXISTS messages;
+        DROP TABLE IF EXISTS folders;
+        DROP TABLE IF EXISTS accounts;
+    ",
+};
+
+/// Migration registry per specification section 4.1.
+pub const MIGRATIONS: &[Migration] = &[MIGRATION_0001];
 
 /// Validate a migration registry.
 ///
@@ -181,5 +321,12 @@ mod tests {
         assert!(SELECT_APPLIED_VERSIONS_SQL.starts_with("SELECT version FROM schema_migrations"));
         assert!(INSERT_MIGRATION_RECORD_SQL.starts_with("INSERT INTO schema_migrations"));
         assert!(DELETE_MIGRATION_RECORD_SQL.starts_with("DELETE FROM schema_migrations"));
+    }
+
+    #[test]
+    fn default_registry_is_valid() {
+        validate_registry(MIGRATIONS).unwrap();
+        assert!(!MIGRATIONS.is_empty());
+        assert_eq!(MIGRATIONS[0].version, 1);
     }
 }

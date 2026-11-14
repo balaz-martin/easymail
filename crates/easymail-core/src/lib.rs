@@ -55,6 +55,18 @@ impl EventEnvelope {
             payload: serde_json::json!({}),
         }
     }
+
+    /// Attach an account ID to the event envelope.
+    pub fn with_account_id(mut self, account_id: impl Into<String>) -> Self {
+        self.account_id = Some(account_id.into());
+        self
+    }
+
+    /// Attach a JSON payload to the event envelope.
+    pub fn with_payload(mut self, payload: serde_json::Value) -> Self {
+        self.payload = payload;
+        self
+    }
 }
 
 /// Stable error codes — specification section 3.5.
@@ -565,16 +577,19 @@ mod tests {
 
     #[test]
     fn event_envelope_defaults_and_type_rename() {
-        let evt = EventEnvelope::new("test.event", None);
+        let evt = EventEnvelope::new("test.event", None)
+            .with_account_id("acc-123")
+            .with_payload(serde_json::json!({"status": "ok"}));
         assert_eq!(evt.schema_version, 1);
-        assert!(evt.account_id.is_none());
-        assert_eq!(evt.payload, serde_json::json!({}));
+        assert_eq!(evt.account_id, Some("acc-123".to_string()));
+        assert_eq!(evt.payload, serde_json::json!({"status": "ok"}));
         let json = serde_json::to_string(&evt).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(
             value.get("type").is_some(),
             "field must be named 'type': {json}"
         );
+        assert_eq!(value["type"], "test.event");
     }
 
     #[test]
@@ -587,9 +602,99 @@ mod tests {
     }
 
     #[test]
+    fn execute_without_start_fails() {
+        let mut core = EasyMailCore::new(CoreConfig::default());
+        let cmd = CommandDto {
+            command_type: "test".to_string(),
+            params: serde_json::json!({}),
+        };
+        let res = core.execute(cmd);
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().code, "INTERNAL_ERROR");
+    }
+
+    #[test]
     fn poll_events_empty_queue_returns_immediately_when_timeout_zero() {
         let core = EasyMailCore::new(CoreConfig::default());
         let events = core.poll_events(10, 0);
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn execute_command_produces_completed_event() {
+        let mut core = EasyMailCore::new(CoreConfig::default());
+        core.start().unwrap();
+        let cmd = CommandDto {
+            command_type: "mail.test".to_string(),
+            params: serde_json::json!({"delay_ms": 10}),
+        };
+        let req_id = core.execute(cmd).unwrap();
+        assert!(!req_id.is_empty());
+
+        let mut events = Vec::new();
+        let start = Instant::now();
+        while events.is_empty() && start.elapsed() < Duration::from_secs(3) {
+            let polled = core.poll_events(10, 100);
+            events.extend(polled);
+        }
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "mail.test.completed");
+        assert_eq!(events[0].request_id, Some(req_id));
+        assert_eq!(events[0].schema_version, 1);
+
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn cancel_running_command_produces_cancelled_event() {
+        let mut core = EasyMailCore::new(CoreConfig::default());
+        core.start().unwrap();
+        let cmd = CommandDto {
+            command_type: "long.task".to_string(),
+            params: serde_json::json!({"delay_ms": 500}),
+        };
+        let req_id = core.execute(cmd).unwrap();
+        // Cancel immediately
+        core.cancel(&req_id).unwrap();
+
+        let mut events = Vec::new();
+        let start = Instant::now();
+        while events.is_empty() && start.elapsed() < Duration::from_secs(3) {
+            let polled = core.poll_events(10, 100);
+            events.extend(polled);
+        }
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "command.cancelled");
+        assert_eq!(events[0].request_id, Some(req_id));
+
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn execute_after_shutdown_is_rejected() {
+        let mut core = EasyMailCore::new(CoreConfig::default());
+        core.start().unwrap();
+        core.shutdown(1000).unwrap();
+
+        let cmd = CommandDto {
+            command_type: "test".to_string(),
+            params: serde_json::json!({}),
+        };
+        let res = core.execute(cmd);
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().code, "INTERNAL_ERROR");
+    }
+
+    #[test]
+    fn query_returns_empty_json_object() {
+        let core = EasyMailCore::new(CoreConfig::default());
+        let q = QueryDto {
+            query_type: "account.list".to_string(),
+            params: serde_json::json!({}),
+        };
+        let res = core.query(q).unwrap();
+        assert_eq!(res, serde_json::json!({}));
     }
 }
