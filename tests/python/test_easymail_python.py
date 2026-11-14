@@ -1,0 +1,123 @@
+"""Python tests for the PyO3 facade (specification section 30.6).
+
+Prerequisite: the Rust extension must be built and installed into this
+virtual environment first:
+
+    cd crates\easymail-python
+    ..\..\.venv\Scripts\python.exe -m maturin develop
+
+Run from the repository root:
+
+    .venv\Scripts\python.exe -m pytest tests\python
+"""
+
+import json
+import time
+
+import easymail_python as em
+
+
+def wait_for_event(core, request_id, timeout_s=5.0):
+    """Poll until an event with the given request_id appears."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        for evt in core.poll_events(100, 0):
+            if evt.request_id == request_id:
+                return evt
+        time.sleep(0.02)
+    return None
+
+
+def test_facade_exposes_core_and_event_classes():
+    assert hasattr(em, "EasyMailCorePy")
+    assert hasattr(em, "EventEnvelopePy")
+
+
+def test_execute_delivers_event_with_matching_request_id():
+    core = em.EasyMailCorePy()
+    try:
+        core.start()
+        request_id = core.execute("test.ping")
+        assert isinstance(request_id, str) and request_id
+        evt = wait_for_event(core, request_id)
+        assert evt is not None, "expected an event for the submitted request_id"
+        assert evt.schema_version == 1
+        assert evt.event_id
+        assert evt.request_id == request_id
+        assert evt.event_type == "test.ping.completed"
+        assert evt.occurred_at
+        assert isinstance(evt.payload, str)
+    finally:
+        core.shutdown(1000)
+
+
+def test_cancel_known_request_succeeds():
+    core = em.EasyMailCorePy()
+    try:
+        core.start()
+        request_id = core.execute("test.ping")
+        core.cancel(request_id)  # must not raise
+    finally:
+        core.shutdown(1000)
+
+
+def test_cancel_unknown_request_raises():
+    core = em.EasyMailCorePy()
+    try:
+        core.start()
+        try:
+            core.cancel("nonexistent")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("cancel of unknown request_id must raise")
+    finally:
+        core.shutdown(1000)
+
+
+def test_execute_after_shutdown_raises():
+    core = em.EasyMailCorePy()
+    core.start()
+    core.shutdown(1000)
+    try:
+        core.execute("test.ping")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("execute after shutdown must raise")
+
+
+def test_events_contain_no_secrets():
+    core = em.EasyMailCorePy()
+    try:
+        core.start()
+        core.execute("test.ping")
+        time.sleep(0.05)
+        events = core.poll_events(100, 0)
+        for evt in events:
+            blob = json.dumps(
+                {
+                    "schema_version": evt.schema_version,
+                    "event_id": evt.event_id,
+                    "request_id": evt.request_id,
+                    "account_id": evt.account_id,
+                    "occurred_at": evt.occurred_at,
+                    "type": evt.event_type,
+                    "payload": evt.payload,
+                }
+            ).lower()
+            for forbidden in ("password", "token", "secret"):
+                assert forbidden not in blob, f"event leaks {forbidden}: {blob}"
+    finally:
+        core.shutdown(1000)
+
+
+def test_query_returns_json_string():
+    core = em.EasyMailCorePy()
+    try:
+        core.start()
+        result = core.query("test.query")
+        assert isinstance(result, str)
+        json.loads(result)  # must be valid JSON
+    finally:
+        core.shutdown(1000)
