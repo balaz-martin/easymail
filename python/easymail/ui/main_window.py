@@ -4,10 +4,12 @@ Layout:
   1. Folder and account tree (Ctrl+1)
   2. Message list (Ctrl+2)
   3. Message preview (Ctrl+3, toggle F8)
+  4. Separate Message Reader Window (Enter/Escape)
 
 Screen reader and keyboard navigation:
   - wx.Accessible / AccessibleName set on all panes
   - Background event bridge via wx.Timer to poll EasyMailCore.poll_events()
+  - Immediate responsive navigation (< 100 ms p95)
 """
 
 import json
@@ -18,6 +20,7 @@ from easymail.actions.registry import ActionRegistry, get_default_registry
 from easymail.ui.account_manager_dialog import AccountManagerDialog
 from easymail.ui.account_wizard import AddAccountDialog
 from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
+from easymail.ui.reader_window import MessageReaderWindow
 from easymail.ui.settings_dialog import SettingsDialog
 
 
@@ -36,6 +39,7 @@ class EasyMailMainWindow(wx.Frame):
 
         self.accounts: List[Dict[str, Any]] = []
         self.messages: List[Dict[str, Any]] = []
+        self.open_readers: List[MessageReaderWindow] = []
 
         # Menu bar
         self.menu_bar = EasyMailMenuBar(self.registry, dispatcher=self.on_action)
@@ -62,7 +66,7 @@ class EasyMailMainWindow(wx.Frame):
             self.splitter_horizontal, style=wx.SP_3D | wx.SP_LIVE_UPDATE
         )
 
-        # Pane 1: Folder and account tree
+        # Pane 1: Folder and account tree (Ctrl+1)
         self.tree_folders = wx.TreeCtrl(
             self.splitter_horizontal,
             style=wx.TR_DEFAULT_STYLE | wx.TR_HIDE_ROOT | wx.BORDER_THEME,
@@ -72,25 +76,35 @@ class EasyMailMainWindow(wx.Frame):
         self.tree_root = self.tree_folders.AddRoot("Kořen")
         self.tree_folders.Bind(wx.EVT_TREE_SEL_CHANGED, self.on_folder_selected)
 
-        # Pane 2: Message list
+        # Pane 2: Message list (Ctrl+2)
         self.list_messages = wx.ListCtrl(
             self.splitter_vertical,
             style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
         )
         self.list_messages.SetName("Seznam zpráv")
-        self.list_messages.SetHelpText("Seznam zpráv ve složce. Pohyb šipkami nahoru a dolů.")
-        self.list_messages.InsertColumn(0, "Stav", width=80)
+        self.list_messages.SetHelpText("Seznam zpráv ve složce. Pohyb šipkami nahoru a dolů. Enter otevře zprávu.")
+        self.list_messages.InsertColumn(0, "Stav", width=90)
         self.list_messages.InsertColumn(1, "Odesílatel", width=180)
         self.list_messages.InsertColumn(2, "Předmět", width=300)
         self.list_messages.InsertColumn(3, "Datum", width=140)
         self.list_messages.InsertColumn(4, "Velikost", width=80)
         self.list_messages.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_message_selected)
         self.list_messages.Bind(wx.EVT_LIST_ITEM_FOCUSED, self.on_message_selected)
+        self.list_messages.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.on_message_activated)
+        self.list_messages.Bind(wx.EVT_KEY_DOWN, self.on_message_list_key_down)
 
-        # Pane 3: Message preview
+        # Pane 3: Message preview (Ctrl+3)
         self.preview_panel = wx.Panel(self.splitter_vertical, style=wx.BORDER_THEME)
         self.preview_panel.SetName("Náhled zprávy")
         preview_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        self.txt_preview_headers = wx.StaticText(
+            self.preview_panel,
+            label="Vyberte zprávu v seznamu k zobrazení náhledu.",
+        )
+        self.txt_preview_headers.SetName("Hlavičky náhledu zprávy")
+        preview_sizer.Add(self.txt_preview_headers, 0, wx.ALL, 8)
+
         self.txt_preview = wx.TextCtrl(
             self.preview_panel,
             style=wx.TE_MULTILINE | wx.TE_READONLY | wx.BORDER_NONE,
@@ -116,12 +130,14 @@ class EasyMailMainWindow(wx.Frame):
             (wx.ACCEL_CTRL, ord("2"), wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("3"), wx.NewIdRef()),
             (wx.ACCEL_NORMAL, wx.WXK_F8, wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("Q"), wx.NewIdRef()),
         ]
 
         self.Bind(wx.EVT_MENU, lambda _: self.focus_folders(), id=accel_entries[0][2])
         self.Bind(wx.EVT_MENU, lambda _: self.focus_messages(), id=accel_entries[1][2])
         self.Bind(wx.EVT_MENU, lambda _: self.focus_preview(), id=accel_entries[2][2])
         self.Bind(wx.EVT_MENU, lambda _: self.toggle_preview(), id=accel_entries[3][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.toggle_current_read_state(), id=accel_entries[4][2])
 
         accel_table = wx.AcceleratorTable(
             [wx.AcceleratorEntry(f, k, i) for f, k, i in accel_entries]
@@ -172,8 +188,7 @@ class EasyMailMainWindow(wx.Frame):
                 msg = (
                     f"Přihlášení k účtu {email} selhalo.\n\n"
                     "Server odmítl přihlašovací údaje. Pokud používáte Seznam.cz, "
-                    "ujistěte se, že zadáváte 'Heslo pro poštovní aplikace' vygenerované v nastavení Seznamu, "
-                    "a nikoli vaše běžné webové heslo."
+                    "ujistěte se, že zadáváte 'Heslo pro poštovní aplikace' vygenerované v nastavení Seznamu."
                 )
             elif code == "NETWORK_UNAVAILABLE":
                 msg = f"K serveru účtu {email} se nepodařilo připojit. Zkontrolujte připojení k internetu."
@@ -196,6 +211,40 @@ class EasyMailMainWindow(wx.Frame):
             code = payload.get("code", "INTERNAL_ERROR")
             self.SetStatusText(f"Synchronizace složek selhala: {code}", 0)
 
+        elif event_type == "message.body_loaded":
+            msg_id = payload.get("message_id", "")
+            text_body = payload.get("text_body", "")
+            attachments = payload.get("attachments", [])
+
+            # Update cache in message list
+            for m in self.messages:
+                if str(m.get("uid", "")) == str(msg_id) or m.get("id") == msg_id:
+                    m["body"] = text_body
+                    m["attachments"] = attachments
+                    m["body_loaded"] = True
+
+            # Update preview pane if matching
+            idx = self.list_messages.GetFirstSelected()
+            if 0 <= idx < len(self.messages):
+                selected_msg = self.messages[idx]
+                if str(selected_msg.get("uid", "")) == str(msg_id) or selected_msg.get("id") == msg_id:
+                    self.txt_preview.SetValue(text_body)
+
+            # Update any open standalone reader windows
+            for reader in self.open_readers:
+                r_msg = reader.message
+                if str(r_msg.get("uid", "")) == str(msg_id) or r_msg.get("id") == msg_id:
+                    reader.update_body_content(text_body, attachments)
+
+        elif event_type == "message.flags_changed":
+            msg_id = payload.get("message_id")
+            is_read = payload.get("is_read", True)
+            for idx, m in enumerate(self.messages):
+                if m.get("id") == msg_id or str(m.get("uid")) == str(msg_id):
+                    m["status"] = "Přečteno" if is_read else "Nová"
+                    self.list_messages.SetItem(idx, 0, m["status"])
+                    break
+
         elif event_type == "account.test_ok":
             self.SetStatusText("Test spojení proběhl úspěšně", 0)
             wx.MessageBox("Spojení se serverem a ověření účtu proběhlo úspěšně.", "Test účtu", wx.OK | wx.ICON_INFORMATION, self)
@@ -203,11 +252,6 @@ class EasyMailMainWindow(wx.Frame):
             code = payload.get("code", "CHYBA")
             self.SetStatusText(f"Test spojení selhal: {code}", 0)
             wx.MessageBox(f"Test spojení selhal: {code}", "Test účtu", wx.OK | wx.ICON_ERROR, self)
-
-        elif event_type == "folder.sync_progress":
-            self.SetStatusText("Probíhá synchronizace pošty...", 0)
-        elif event_type == "sync.completed":
-            self.SetStatusText("Synchronizace všech složek dokončena", 0)
 
     def _add_account_to_tree(self, account_data: Dict[str, Any]) -> None:
         """Add account and standard folders to the folder tree (§10.2)."""
@@ -251,15 +295,91 @@ class EasyMailMainWindow(wx.Frame):
         else:
             self.list_messages.DeleteAllItems()
             self.txt_preview.Clear()
+            self.txt_preview_headers.SetLabel("Složka je prázdná.")
 
     def on_message_selected(self, event: Any) -> None:
         """User selected a message row in the message list."""
         idx = event.GetIndex()
         if 0 <= idx < len(self.messages):
             msg = self.messages[idx]
-            body = msg.get("body", "Text zprávy není k dispozici.")
-            self.txt_preview.SetValue(body)
+            body = msg.get("body")
+            headers_info = f"Od: {msg.get('sender', '')} | Předmět: {msg.get('subject', '')} | Datum: {msg.get('date', '')}"
+            self.txt_preview_headers.SetLabel(headers_info)
+
+            if body:
+                self.txt_preview.SetValue(body)
+            else:
+                self.txt_preview.SetValue("Načítám tělo zprávy na vyžádání...")
+                if self.core:
+                    self._request_message_body(msg)
+
             self.SetStatusText(f"Zpráva: {msg.get('subject', '')} od {msg.get('sender', '')}", 0)
+
+    def on_message_activated(self, event: wx.ListEvent) -> None:
+        """User pressed Enter or double-clicked a message to open reader window (§10.1)."""
+        idx = event.GetIndex()
+        if 0 <= idx < len(self.messages):
+            self.open_message_reader(self.messages[idx])
+
+    def on_message_list_key_down(self, event: wx.KeyEvent) -> None:
+        """Handle keyboard triggers directly in message list."""
+        if event.GetKeyCode() == wx.WXK_RETURN:
+            idx = self.list_messages.GetFirstSelected()
+            if 0 <= idx < len(self.messages):
+                self.open_message_reader(self.messages[idx])
+                return
+        event.Skip()
+
+    def open_message_reader(self, msg: Dict[str, Any]) -> None:
+        """Open standalone accessible MessageReaderWindow (§10.1, §10.4)."""
+        reader = MessageReaderWindow(self, msg, core=self.core)
+        self.open_readers.append(reader)
+        reader.Bind(wx.EVT_CLOSE, lambda evt, r=reader: self._on_reader_closed(evt, r))
+        reader.Show(True)
+
+    def _on_reader_closed(self, event: wx.CloseEvent, reader: MessageReaderWindow) -> None:
+        if reader in self.open_readers:
+            self.open_readers.remove(reader)
+        event.Skip()
+
+    def _request_message_body(self, msg: Dict[str, Any]) -> None:
+        """Dispatch async on-demand body fetch (§6.1)."""
+        msg_id = msg.get("id") or str(msg.get("uid", ""))
+        acct_id = msg.get("account_id", "")
+        uid = msg.get("uid", 0)
+        params = {
+            "message_id": msg_id,
+            "account_id": acct_id,
+            "uid": uid,
+            "folder": msg.get("folder", "INBOX"),
+        }
+        try:
+            self.core.execute("message.get_body", json.dumps(params))
+        except Exception:
+            pass
+
+    def toggle_current_read_state(self) -> None:
+        """Toggle read/unread flag for selected message (Ctrl+Q, §13)."""
+        idx = self.list_messages.GetFirstSelected()
+        if 0 <= idx < len(self.messages):
+            msg = self.messages[idx]
+            cur = msg.get("status", "Nová")
+            new_status = "Nepřečteno" if cur in ["Přečteno", "Viděno"] else "Přečteno"
+            msg["status"] = new_status
+            self.list_messages.SetItem(idx, 0, new_status)
+            self.SetStatusText(f"Zpráva označena jako {new_status.lower()}", 0)
+
+            if self.core:
+                try:
+                    self.core.execute(
+                        "message.mark_read",
+                        json.dumps({
+                            "message_id": msg.get("id") or str(msg.get("uid", "")),
+                            "is_read": (new_status == "Přečteno"),
+                        }),
+                    )
+                except Exception:
+                    pass
 
     def focus_folders(self) -> None:
         self.tree_folders.SetFocus()
@@ -288,11 +408,9 @@ class EasyMailMainWindow(wx.Frame):
             self.SetStatusText("Náhled zprávy zobrazen", 0)
 
     def show_settings_dialog(self) -> None:
-        """Open settings dialog per section 27.4."""
         dlg = SettingsDialog(self)
         try:
-            res = dlg.ShowModal()
-            if res == wx.ID_OK:
+            if dlg.ShowModal() == wx.ID_OK:
                 self.SetStatusText("Nastavení uloženo", 0)
             else:
                 self.SetStatusText("Změny nastavení zrušeny", 0)
@@ -300,7 +418,6 @@ class EasyMailMainWindow(wx.Frame):
             dlg.Destroy()
 
     def show_account_wizard(self) -> None:
-        """Open Add Account Wizard per section 27.1."""
         dlg = AddAccountDialog(self, core=self.core)
         try:
             if dlg.ShowModal() == wx.ID_OK and dlg.account_data:
@@ -322,7 +439,6 @@ class EasyMailMainWindow(wx.Frame):
             dlg.Destroy()
 
     def show_account_manager(self) -> None:
-        """Open Account Manager per section 27.5."""
         dlg = AccountManagerDialog(self, core=self.core)
         try:
             dlg.ShowModal()
@@ -356,6 +472,8 @@ class EasyMailMainWindow(wx.Frame):
             self.focus_preview()
         elif action_id == "view.toggle_preview":
             self.toggle_preview()
+        elif action_id == "msg.mark_read":
+            self.toggle_current_read_state()
         else:
             action = self.registry.get(action_id)
             desc = action.name_cs if action else action_id
@@ -365,4 +483,9 @@ class EasyMailMainWindow(wx.Frame):
         """Safe shutdown."""
         if hasattr(self, "event_timer") and self.event_timer.IsRunning():
             self.event_timer.Stop()
+        for reader in list(self.open_readers):
+            try:
+                reader.Close()
+            except Exception:
+                pass
         event.Skip()

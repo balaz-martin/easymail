@@ -7,8 +7,6 @@
 use serde::{Deserialize, Serialize};
 
 /// Command DTO — submitted via `execute()`.
-///
-/// Stage 0: minimal. Will be expanded with concrete commands in later stages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandDto {
     pub command_type: String,
@@ -23,11 +21,17 @@ impl CommandDto {
             params: serde_json::json!({}),
         }
     }
+
+    /// Create a command with given JSON params.
+    pub fn with_params(command_type: impl Into<String>, params: serde_json::Value) -> Self {
+        Self {
+            command_type: command_type.into(),
+            params,
+        }
+    }
 }
 
 /// Query DTO — submitted via `query()`.
-///
-/// Stage 0: minimal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryDto {
     pub query_type: String,
@@ -42,4 +46,28 @@ impl QueryDto {
             params: serde_json::json!({}),
         }
     }
+
+    /// Create a query with given JSON params.
+    pub fn with_params(query_type: impl Into<String>, params: serde_json::Value) -> Self {
+        Self {
+            query_type: query_type.into(),
+            params,
+        }
+    }
+}
+
+/// Parameters for on-demand message body fetch (§6.1 step 5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchBodyParams {
+    pub message_id: String,
+    pub account_id: String,
+    pub uid: u32,
+    pub folder: String,
+}
+
+/// Parameters for updating message flags (§4.1, §6.2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateFlagsParams {
+    pub message_id: String,
+    pub is_read: bool,
 }

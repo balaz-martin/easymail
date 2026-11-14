@@ -24,6 +24,16 @@ pub struct MessageRecord {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageBodyRecord {
+    pub message_id: String,
+    pub text_content: Option<String>,
+    pub parsing_state: String,
+    pub content_hash: String,
+    pub source_metadata: String,
+    pub created_at: String,
+}
+
 pub struct MessageRepository<'a> {
     conn: &'a Connection,
 }
@@ -75,6 +85,79 @@ impl<'a> MessageRepository<'a> {
             self.upsert(msg)?;
         }
         Ok(messages.len())
+    }
+
+    /// Update message read/seen flag.
+    pub fn update_flags(&self, message_id: &str, flags_json: &str) -> CoreResult<()> {
+        self.conn
+            .execute(
+                "UPDATE messages SET flags = ?1, updated_at = ?2 WHERE id = ?3;",
+                params![flags_json, chrono::Utc::now().to_rfc3339(), message_id],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.update_flags_failed"))?;
+        Ok(())
+    }
+
+    /// Store cached message body (§4.1, §6.1 step 5).
+    pub fn save_body(&self, body: &MessageBodyRecord) -> CoreResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO message_bodies (
+                    message_id, text_content, parsing_state, content_hash, source_metadata, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(message_id) DO UPDATE SET
+                    text_content = excluded.text_content,
+                    parsing_state = excluded.parsing_state,
+                    content_hash = excluded.content_hash,
+                    source_metadata = excluded.source_metadata;",
+                params![
+                    body.message_id,
+                    body.text_content,
+                    body.parsing_state,
+                    body.content_hash,
+                    body.source_metadata,
+                    body.created_at,
+                ],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.save_body_failed"))?;
+
+        // Update body_cache_state on message
+        let _ = self.conn.execute(
+            "UPDATE messages SET body_cache_state = 'full', updated_at = ?1 WHERE id = ?2;",
+            params![chrono::Utc::now().to_rfc3339(), body.message_id],
+        );
+
+        Ok(())
+    }
+
+    /// Retrieve cached message body.
+    pub fn get_body(&self, message_id: &str) -> CoreResult<Option<MessageBodyRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT message_id, text_content, parsing_state, content_hash, source_metadata, created_at
+                 FROM message_bodies WHERE message_id = ?1;",
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.body_query_failed"))?;
+
+        let mut rows = stmt
+            .query(params![message_id])
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.body_query_failed"))?;
+
+        if let Some(row) = rows.next().map_err(|_| {
+            CoreError::new_code(ErrorCode::StorageCorrupt, "message.body_read_failed")
+        })? {
+            Ok(Some(MessageBodyRecord {
+                message_id: row.get(0).unwrap(),
+                text_content: row.get(1).unwrap(),
+                parsing_state: row.get(2).unwrap(),
+                content_hash: row.get(3).unwrap(),
+                source_metadata: row.get(4).unwrap(),
+                created_at: row.get(5).unwrap(),
+            }))
+        } else {
+            Ok(None)
+        }
     }
 
     /// List messages in a folder ordered by UID descending.
