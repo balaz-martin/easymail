@@ -14,7 +14,16 @@ Run from the repository root:
 import json
 import time
 
-import easymail_python as em
+import pytest
+
+em = pytest.importorskip(
+    "easymail_python",
+    reason=(
+        "Rust extension 'easymail_python' not built. "
+        "Run: cd crates/easymail-python && "
+        "../../.venv/Scripts/python.exe -m maturin develop"
+    ),
+)
 
 
 def wait_for_event(core, request_id, timeout_s=5.0):
