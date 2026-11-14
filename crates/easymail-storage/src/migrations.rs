@@ -24,6 +24,18 @@ pub const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_migra
     applied_at TEXT NOT NULL
 );";
 
+/// SQL statement to select applied migration versions in ascending order.
+pub const SELECT_APPLIED_VERSIONS_SQL: &str =
+    "SELECT version FROM schema_migrations ORDER BY version ASC;";
+
+/// SQL statement template to record an applied migration.
+pub const INSERT_MIGRATION_RECORD_SQL: &str =
+    "INSERT INTO schema_migrations (version, id, applied_at) VALUES (?1, ?2, ?3);";
+
+/// SQL statement template to remove a migration record during rollback.
+pub const DELETE_MIGRATION_RECORD_SQL: &str =
+    "DELETE FROM schema_migrations WHERE version = ?1;";
+
 /// One schema migration.
 ///
 /// `up` and `down` must each be a single transaction; the runner executes
@@ -38,6 +50,14 @@ pub struct Migration {
     pub up: &'static str,
     /// Rollback DDL/DML.
     pub down: &'static str,
+}
+
+/// Record of an applied migration from the `schema_migrations` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedMigration {
+    pub version: u32,
+    pub id: String,
+    pub applied_at: String,
 }
 
 /// Migration registry. Intentionally empty in slice A; entries are added
@@ -154,5 +174,12 @@ mod tests {
                 "schema_migrations DDL must define column {column}"
             );
         }
+    }
+
+    #[test]
+    fn migration_sql_statements_are_well_formed() {
+        assert!(SELECT_APPLIED_VERSIONS_SQL.starts_with("SELECT version FROM schema_migrations"));
+        assert!(INSERT_MIGRATION_RECORD_SQL.starts_with("INSERT INTO schema_migrations"));
+        assert!(DELETE_MIGRATION_RECORD_SQL.starts_with("DELETE FROM schema_migrations"));
     }
 }
