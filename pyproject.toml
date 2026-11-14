@@ -1,0 +1,18 @@
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "easymail"
+version = "3.0.0-alpha1"
+description = "Accessible desktop email client"
+authors = [{ name = "Martin Baláž" }]
+requires-python = ">=3.12"
+dependencies = [
+    "wxPython>=4.2.1",
+]
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+testpaths = ["tests/python"]
+pythonpath = ["python"]
