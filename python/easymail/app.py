@@ -1,7 +1,13 @@
 """EasyMail main entry point (Stage 1)."""
 
+import pathlib
 import sys
 from typing import Optional
+
+# Zajistí, že adresář s balíčkem je v sys.path i při přímém spuštění `python python/easymail/app.py`
+_python_root = pathlib.Path(__file__).resolve().parent.parent
+if str(_python_root) not in sys.path:
+    sys.path.insert(0, str(_python_root))
 
 try:
     import wx
