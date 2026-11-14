@@ -7,6 +7,7 @@ Accessibility & screen reader design (§10.4, §11):
   - Alt+1 focuses attachments list
   - Alt+2 extracts and displays links
   - Ctrl+Q toggles read/unread state
+  - Ctrl+R opens reply, Ctrl+Shift+R opens reply-all, Ctrl+L opens forward (§13)
 """
 
 import json
@@ -22,6 +23,7 @@ class MessageReaderWindow(wx.Frame):
         parent: Optional[wx.Window],
         message: Dict[str, Any],
         core: Optional[Any] = None,
+        accounts: Optional[List[Dict[str, Any]]] = None,
         title: str = "Čtení zprávy",
     ):
         super().__init__(
@@ -32,6 +34,7 @@ class MessageReaderWindow(wx.Frame):
         )
         self.message = message
         self.core = core
+        self.accounts = accounts or []
         self.SetName("Okno čtení e-mailové zprávy")
 
         self._init_ui()
@@ -140,28 +143,118 @@ class MessageReaderWindow(wx.Frame):
         self.txt_body.SetHelpText("Tělo zprávy v prostém textu. Pohyb šipkami.")
         main_sizer.Add(self.txt_body, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
+        # 5. Quick reply actions bar
+        actions_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_reply = wx.Button(panel, label="Odpovědět [Ctrl+R]")
+        self.btn_reply.SetName("Odpovědět odesílateli")
+        self.btn_reply.Bind(wx.EVT_BUTTON, lambda _: self.on_reply(False))
+        actions_sizer.Add(self.btn_reply, 0, wx.RIGHT, 6)
+
+        self.btn_reply_all = wx.Button(panel, label="Odpovědět všem [Ctrl+Shift+R]")
+        self.btn_reply_all.SetName("Odpovědět všem příjemcům")
+        self.btn_reply_all.Bind(wx.EVT_BUTTON, lambda _: self.on_reply(True))
+        actions_sizer.Add(self.btn_reply_all, 0, wx.RIGHT, 6)
+
+        self.btn_forward = wx.Button(panel, label="Přeposlat [Ctrl+L]")
+        self.btn_forward.SetName("Přeposlat zprávu")
+        self.btn_forward.Bind(wx.EVT_BUTTON, lambda _: self.on_forward())
+        actions_sizer.Add(self.btn_forward, 0)
+
+        main_sizer.Add(actions_sizer, 0, wx.ALIGN_RIGHT | wx.RIGHT | wx.BOTTOM, 10)
+
         panel.SetSizer(main_sizer)
 
         # Initially focus the body for screen readers
         wx.CallAfter(self.txt_body.SetFocus)
 
     def _setup_shortcuts(self) -> None:
-        """Register accelerators for Escape, Alt+1, Alt+2, Ctrl+Q (§13)."""
+        """Register accelerators for Escape, Alt+1, Alt+2, Ctrl+Q, Ctrl+R, Ctrl+Shift+R, Ctrl+L (§13)."""
         accel_entries = [
             (wx.ACCEL_NORMAL, wx.WXK_ESCAPE, wx.NewIdRef()),
             (wx.ACCEL_ALT, ord("1"), wx.NewIdRef()),
             (wx.ACCEL_ALT, ord("2"), wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("Q"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("R"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("R"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("L"), wx.NewIdRef()),
         ]
 
         self.Bind(wx.EVT_MENU, lambda _: self.Close(), id=accel_entries[0][2])
         self.Bind(wx.EVT_MENU, lambda _: self.focus_attachments(), id=accel_entries[1][2])
         self.Bind(wx.EVT_MENU, lambda _: self.show_extracted_links(), id=accel_entries[2][2])
         self.Bind(wx.EVT_MENU, lambda _: self.toggle_read_state(), id=accel_entries[3][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.on_reply(False), id=accel_entries[4][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.on_reply(True), id=accel_entries[5][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.on_forward(), id=accel_entries[6][2])
 
         self.SetAcceleratorTable(
             wx.AcceleratorTable([wx.AcceleratorEntry(f, k, i) for f, k, i in accel_entries])
         )
+
+    def on_reply(self, reply_all: bool = False) -> None:
+        parent = self.GetParent()
+        if parent and hasattr(parent, "open_new_composer"):
+            sender = self.message.get("sender", "")
+            subj = self.message.get("subject", "")
+            date = self.message.get("date", "")
+            body = self.txt_body.GetValue()
+            msg_id = self.message.get("message_id")
+            orig_refs = self.message.get("references")
+
+            clean_subj = subj if subj.lower().startswith("re:") else f"Re: {subj}"
+            quoted_body = f"\n\nDne {date}, {sender} napsal(a):\n"
+            for line in body.splitlines():
+                quoted_body += f"> {line}\n"
+
+            to_list = [sender]
+            cc_list: List[str] = []
+
+            if reply_all:
+                raw_to = self.message.get("to", [])
+                raw_cc = self.message.get("cc", [])
+                for a in raw_to:
+                    if a and a not in to_list:
+                        to_list.append(a)
+                for c in raw_cc:
+                    if c and c not in to_list and c not in cc_list:
+                        cc_list.append(c)
+
+            draft = {
+                "to": to_list,
+                "cc": cc_list,
+                "subject": clean_subj,
+                "body": quoted_body,
+                "in_reply_to": msg_id,
+                "references": f"{orig_refs} {msg_id}".strip() if orig_refs and msg_id else msg_id,
+            }
+            title = "Odpovědět všem" if reply_all else "Odpovědět na zprávu"
+            parent.open_new_composer(initial_draft=draft, title=title)
+
+    def on_forward(self) -> None:
+        parent = self.GetParent()
+        if parent and hasattr(parent, "open_new_composer"):
+            sender = self.message.get("sender", "")
+            subj = self.message.get("subject", "")
+            date = self.message.get("date", "")
+            body = self.txt_body.GetValue()
+
+            clean_subj = subj if subj.lower().startswith("fwd:") else f"Fwd: {subj}"
+            fwd_body = (
+                f"\n\n-------- Původní zpráva --------\n"
+                f"Od: {sender}\n"
+                f"Datum: {date}\n"
+                f"Předmět: {subj}\n\n"
+                f"{body}"
+            )
+
+            draft = {
+                "to": [],
+                "cc": [],
+                "subject": clean_subj,
+                "body": fwd_body,
+                "attachments": self.attachments,
+            }
+            parent.open_new_composer(initial_draft=draft, title="Přeposlat zprávu")
 
     def _request_body(self) -> None:
         """Request full message body via EasyMailCore command."""

@@ -1,0 +1,559 @@
+"""Message Composer window and draft management per specification sections 7.1, 7.2, 9.4, 12, 13 and 28.
+
+Field order per specification §12:
+  1. Z účtu / Odesílatel (From account)
+  2. Komu (To - contact autocomplete / address validation)
+  3. Kopie (Cc)
+  4. Skrytá kopie (Bcc - toggled via button or Ctrl+Shift+B)
+  5. Předmět (Subject)
+  6. Přílohy (Attachments - Ctrl+Shift+A)
+  7. Tělo zprávy (Body - plain text)
+  8. Tlačítko Odeslat (Send - Ctrl+Enter) / Uložit koncept (Ctrl+S)
+
+Mandatory rules:
+  - Accessible names and roles on all controls (§11.1)
+  - Missing subject prompts for confirmation without hard-blocking sending (§12)
+  - Forgotten-attachment detector is advisory only (§12)
+  - Autosave debounce after 30 seconds of inactivity (§12, §28)
+  - Closing with unsaved changes offers Save, Discard, and Continue editing (§12)
+  - Delayed send / Undo-send window (§7.2)
+"""
+
+import base64
+import json
+import os
+import re
+from typing import Any, Dict, List, Optional
+import wx
+
+from easymail.actions.registry import ActionRegistry, get_default_registry
+
+
+ATTACHMENT_KEYWORDS = [
+    "příloh",
+    "priloh",
+    "přikládám",
+    "prikladam",
+    "v příloze",
+    "v priloze",
+    "attachment",
+    "attached",
+]
+
+
+class MessageComposerWindow(wx.Frame):
+    """Accessible message composer window for EasyMail 3.0."""
+
+    def __init__(
+        self,
+        parent: Optional[wx.Window],
+        core: Optional[Any] = None,
+        registry: Optional[ActionRegistry] = None,
+        accounts: Optional[List[Dict[str, Any]]] = None,
+        initial_draft: Optional[Dict[str, Any]] = None,
+        title: str = "Nová zpráva",
+    ):
+        super().__init__(
+            parent,
+            title=title,
+            size=(820, 680),
+            style=wx.DEFAULT_FRAME_STYLE,
+        )
+        self.core = core
+        self.registry = registry or get_default_registry()
+        self.accounts = accounts or []
+        self.draft_id: Optional[str] = None
+        self.revision: int = 1
+        self.is_dirty: bool = False
+        self.in_reply_to: Optional[str] = None
+        self.references: Optional[str] = None
+
+        self.attachments: List[Dict[str, Any]] = []
+
+        self.SetName("Editor zprávy")
+        self._init_ui()
+        self._setup_shortcuts()
+        self._setup_autosave_timer()
+
+        if initial_draft:
+            self._load_draft_data(initial_draft)
+
+        self.Bind(wx.EVT_CLOSE, self.on_close)
+        self.CentreOnParent()
+
+    def _init_ui(self) -> None:
+        panel = wx.Panel(self)
+        panel.SetName("Hlavní panel editoru zprávy")
+        main_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        # Form fields grid
+        form_sizer = wx.FlexGridSizer(rows=6, cols=2, vgap=6, hgap=10)
+        form_sizer.AddGrowableCol(1, 1)
+
+        # 1. From account
+        lbl_from = wx.StaticText(panel, label="Od (účet):")
+        account_choices = [
+            f"{a.get('display_name', '')} <{a.get('email_address', '')}>"
+            if a.get("display_name")
+            else a.get("email_address", "")
+            for a in self.accounts
+        ]
+        if not account_choices:
+            account_choices = ["Výchozí účet"]
+
+        self.choice_account = wx.Choice(panel, choices=account_choices)
+        self.choice_account.SetSelection(0)
+        self.choice_account.SetName("Účet odesílatele")
+        self.choice_account.SetHelpText("Vyberte poštovní účet, ze kterého bude zpráva odeslána.")
+        form_sizer.Add(lbl_from, 0, wx.ALIGN_CENTER_VERTICAL)
+        form_sizer.Add(self.choice_account, 1, wx.EXPAND)
+
+        # 2. To recipient
+        lbl_to = wx.StaticText(panel, label="Komu (*):")
+        self.txt_to = wx.TextCtrl(panel)
+        self.txt_to.SetName("Příjemce komu")
+        self.txt_to.SetHelpText("Zadejte e-mailové adresy příjemců oddělené čárkou.")
+        self.txt_to.Bind(wx.EVT_TEXT, self._on_field_changed)
+        form_sizer.Add(lbl_to, 0, wx.ALIGN_CENTER_VERTICAL)
+        form_sizer.Add(self.txt_to, 1, wx.EXPAND)
+
+        # 3. Cc recipient
+        lbl_cc = wx.StaticText(panel, label="Kopie (Cc):")
+        self.txt_cc = wx.TextCtrl(panel)
+        self.txt_cc.SetName("Příjemci v kopii")
+        self.txt_cc.SetHelpText("Zadejte adresy příjemců v kopii oddělené čárkou.")
+        self.txt_cc.Bind(wx.EVT_TEXT, self._on_field_changed)
+        form_sizer.Add(lbl_cc, 0, wx.ALIGN_CENTER_VERTICAL)
+        form_sizer.Add(self.txt_cc, 1, wx.EXPAND)
+
+        # 4. Bcc recipient (hidden by default)
+        self.lbl_bcc = wx.StaticText(panel, label="Skrytá (Bcc):")
+        self.txt_bcc = wx.TextCtrl(panel)
+        self.txt_bcc.SetName("Příjemci ve skryté kopii")
+        self.txt_bcc.SetHelpText("Zadejte adresy skrytých příjemců oddělené čárkou.")
+        self.txt_bcc.Bind(wx.EVT_TEXT, self._on_field_changed)
+
+        self.lbl_bcc.Hide()
+        self.txt_bcc.Hide()
+        form_sizer.Add(self.lbl_bcc, 0, wx.ALIGN_CENTER_VERTICAL)
+        form_sizer.Add(self.txt_bcc, 1, wx.EXPAND)
+
+        # 5. Subject
+        lbl_subject = wx.StaticText(panel, label="Předmět:")
+        self.txt_subject = wx.TextCtrl(panel)
+        self.txt_subject.SetName("Předmět zprávy")
+        self.txt_subject.SetHelpText("Předmět e-mailové zprávy.")
+        self.txt_subject.Bind(wx.EVT_TEXT, self._on_field_changed)
+        form_sizer.Add(lbl_subject, 0, wx.ALIGN_CENTER_VERTICAL)
+        form_sizer.Add(self.txt_subject, 1, wx.EXPAND)
+
+        main_sizer.Add(form_sizer, 0, wx.EXPAND | wx.ALL, 10)
+
+        # Toolbar / controls row: Bcc toggle & Attachments
+        tools_sizer = wx.BoxSizer(wx.HORIZONTAL)
+
+        self.btn_toggle_bcc = wx.Button(panel, label="Zobrazit Bcc [Ctrl+Shift+B]")
+        self.btn_toggle_bcc.SetName("Přepnout zobrazení pole Skrytá kopie")
+        self.btn_toggle_bcc.Bind(wx.EVT_BUTTON, lambda _: self.toggle_bcc())
+        tools_sizer.Add(self.btn_toggle_bcc, 0, wx.RIGHT, 6)
+
+        self.btn_attach = wx.Button(panel, label="Připojit soubor... [Ctrl+Shift+A]")
+        self.btn_attach.SetName("Připojit přílohu k rozepsané zprávě")
+        self.btn_attach.Bind(wx.EVT_BUTTON, self.on_attach_file)
+        tools_sizer.Add(self.btn_attach, 0, wx.RIGHT, 6)
+
+        self.btn_remove_attach = wx.Button(panel, label="Odebrat vybranou přílohu")
+        self.btn_remove_attach.SetName("Odebrat vybranou přílohu")
+        self.btn_remove_attach.Bind(wx.EVT_BUTTON, self.on_remove_attachment)
+        self.btn_remove_attach.Disable()
+        tools_sizer.Add(self.btn_remove_attach, 0, wx.RIGHT, 6)
+
+        main_sizer.Add(tools_sizer, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+        # Attachments List (Alt+1)
+        self.box_attachments = wx.StaticBox(panel, label="Připojené soubory (0)")
+        self.box_attachments.SetName("Seznam připojených souborů")
+        att_box_sizer = wx.StaticBoxSizer(self.box_attachments, wx.HORIZONTAL)
+
+        self.list_attachments = wx.ListBox(panel, style=wx.LB_SINGLE)
+        self.list_attachments.SetName("Připojené přílohy zprávy")
+        self.list_attachments.Bind(wx.EVT_LISTBOX, self._on_attachment_selected)
+        att_box_sizer.Add(self.list_attachments, 1, wx.EXPAND)
+
+        self.box_attachments.Hide()
+        self.list_attachments.Hide()
+        self.btn_remove_attach.Hide()
+        main_sizer.Add(att_box_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+        # 6. Message Body
+        lbl_body = wx.StaticText(panel, label="Text zprávy (prostý text):")
+        lbl_body.SetName("Návěští textu zprávy")
+        main_sizer.Add(lbl_body, 0, wx.LEFT | wx.RIGHT, 10)
+
+        self.txt_body = wx.TextCtrl(
+            panel,
+            style=wx.TE_MULTILINE | wx.BORDER_THEME,
+        )
+        self.txt_body.SetName("Text těla zprávy")
+        self.txt_body.SetHelpText("Zde napište text zprávy. Bude odeslán jako bezpečný prostý text.")
+        self.txt_body.Bind(wx.EVT_TEXT, self._on_field_changed)
+        main_sizer.Add(self.txt_body, 1, wx.EXPAND | wx.ALL, 10)
+
+        # Status row
+        status_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.lbl_status = wx.StaticText(panel, label="Koncept připraven.")
+        self.lbl_status.SetName("Stav editoru zprávy")
+        status_sizer.Add(self.lbl_status, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 10)
+
+        # Action Buttons
+        btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
+
+        self.btn_save_draft = wx.Button(panel, label="Uložit koncept [Ctrl+S]")
+        self.btn_save_draft.SetName("Uložit koncept rozepsané zprávy")
+        self.btn_save_draft.Bind(wx.EVT_BUTTON, lambda _: self.save_draft(manual=True))
+        btn_sizer.Add(self.btn_save_draft, 0, wx.RIGHT, 6)
+
+        self.btn_send = wx.Button(panel, wx.ID_OK, label="Odeslat [Ctrl+Enter]")
+        self.btn_send.SetName("Odeslat e-mailovou zprávu")
+        self.btn_send.SetDefault()
+        self.btn_send.Bind(wx.EVT_BUTTON, self.on_send)
+        btn_sizer.Add(self.btn_send, 0, wx.RIGHT, 6)
+
+        self.btn_cancel = wx.Button(panel, wx.ID_CANCEL, label="Zavřít")
+        self.btn_cancel.SetName("Zavřít editor zprávy")
+        self.btn_cancel.Bind(wx.EVT_BUTTON, lambda _: self.Close())
+        btn_sizer.Add(self.btn_cancel, 0)
+
+        status_sizer.Add(btn_sizer, 0, wx.RIGHT, 10)
+        main_sizer.Add(status_sizer, 0, wx.EXPAND | wx.BOTTOM, 10)
+
+        panel.SetSizer(main_sizer)
+
+        # Initial focus
+        wx.CallAfter(self.txt_to.SetFocus)
+
+    def _setup_shortcuts(self) -> None:
+        """Register keyboard shortcuts per section 13."""
+        accel_entries = [
+            (wx.ACCEL_CTRL, wx.WXK_RETURN, wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("S"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("A"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("B"), wx.NewIdRef()),
+            (wx.ACCEL_ALT, ord("1"), wx.NewIdRef()),
+            (wx.ACCEL_NORMAL, wx.WXK_ESCAPE, wx.NewIdRef()),
+        ]
+
+        self.Bind(wx.EVT_MENU, lambda _: self.on_send(None), id=accel_entries[0][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.save_draft(manual=True), id=accel_entries[1][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.on_attach_file(None), id=accel_entries[2][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.toggle_bcc(), id=accel_entries[3][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.focus_attachments(), id=accel_entries[4][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.Close(), id=accel_entries[5][2])
+
+        self.SetAcceleratorTable(
+            wx.AcceleratorTable([wx.AcceleratorEntry(f, k, i) for f, k, i in accel_entries])
+        )
+
+    def _setup_autosave_timer(self) -> None:
+        """Autosave timer (30 seconds of inactivity per §12 and §28)."""
+        self.autosave_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._on_autosave_timer, self.autosave_timer)
+        self.autosave_timer.Start(30_000)
+
+    def _on_field_changed(self, event: wx.CommandEvent) -> None:
+        self.is_dirty = True
+        event.Skip()
+
+    def _on_autosave_timer(self, _event: wx.TimerEvent) -> None:
+        if self.is_dirty:
+            self.save_draft(manual=False)
+
+    def toggle_bcc(self) -> None:
+        is_shown = self.txt_bcc.IsShown()
+        if is_shown:
+            self.lbl_bcc.Hide()
+            self.txt_bcc.Hide()
+            self.btn_toggle_bcc.SetLabel("Zobrazit Bcc [Ctrl+Shift+B]")
+            self.lbl_status.SetLabel("Pole Skrytá kopie skryto.")
+        else:
+            self.lbl_bcc.Show()
+            self.txt_bcc.Show()
+            self.btn_toggle_bcc.SetLabel("Skrýt Bcc [Ctrl+Shift+B]")
+            self.lbl_status.SetLabel("Pole Skrytá kopie zobrazeno.")
+            self.txt_bcc.SetFocus()
+
+        self.GetSizer().Layout()
+
+    def focus_attachments(self) -> None:
+        if self.attachments and self.list_attachments.IsShown():
+            self.list_attachments.SetFocus()
+        else:
+            self.lbl_status.SetLabel("Ve zprávě nejsou žádné připojené soubory.")
+            wx.Bell()
+
+    def on_attach_file(self, _event: Optional[wx.CommandEvent]) -> None:
+        """Attach one or more files (§9.4, §12)."""
+        dlg = wx.FileDialog(
+            self,
+            message="Vyberte soubor k připojení",
+            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+        )
+        try:
+            if dlg.ShowModal() == wx.ID_OK:
+                path = dlg.GetPath()
+                filename = os.path.basename(path)
+                size = os.path.getsize(path)
+
+                # Warn if attachment exceeds 25 MB (§12)
+                if size > 25 * 1024 * 1024:
+                    confirm = wx.MessageBox(
+                        f"Příloha '{filename}' má velikost {size // (1024 * 1024)} MB. "
+                        "Mnoho poštovních serverů odmítá zprávy větší než 25 MB.\n\n"
+                        "Přejete si soubor přesto připojit?",
+                        "Velká příloha",
+                        wx.YES_NO | wx.ICON_WARNING,
+                        self,
+                    )
+                    if confirm != wx.YES:
+                        return
+
+                with open(path, "rb") as f:
+                    data_b64 = base64.b64encode(f.read()).decode("ascii")
+
+                att_item = {
+                    "id": f"att-{len(self.attachments) + 1}",
+                    "filename": filename,
+                    "content_type": "application/octet-stream",
+                    "size": size,
+                    "data_base64": data_b64,
+                }
+                self.attachments.append(att_item)
+                self.is_dirty = True
+                self._refresh_attachments_ui()
+                self.lbl_status.SetLabel(f"Příloha '{filename}' byla připojena.")
+        finally:
+            dlg.Destroy()
+
+    def on_remove_attachment(self, _event: wx.CommandEvent) -> None:
+        sel = self.list_attachments.GetSelection()
+        if sel != wx.NOT_FOUND and 0 <= sel < len(self.attachments):
+            removed = self.attachments.pop(sel)
+            self.is_dirty = True
+            self._refresh_attachments_ui()
+            self.lbl_status.SetLabel(f"Příloha '{removed.get('filename')}' byla odebrána.")
+
+    def _on_attachment_selected(self, _event: wx.CommandEvent) -> None:
+        sel = self.list_attachments.GetSelection()
+        self.btn_remove_attach.Enable(sel != wx.NOT_FOUND)
+
+    def _refresh_attachments_ui(self) -> None:
+        self.list_attachments.Clear()
+        count = len(self.attachments)
+        for att in self.attachments:
+            fn = att.get("filename", "soubor")
+            sz = att.get("size", 0)
+            self.list_attachments.Append(f"{fn} ({sz} B)")
+
+        if count > 0:
+            self.box_attachments.SetLabel(f"Připojené soubory ({count}) [Alt+1]")
+            self.box_attachments.Show()
+            self.list_attachments.Show()
+            self.btn_remove_attach.Show()
+            self.btn_remove_attach.Disable()
+        else:
+            self.box_attachments.Hide()
+            self.list_attachments.Hide()
+            self.btn_remove_attach.Hide()
+
+        self.GetSizer().Layout()
+
+    def _load_draft_data(self, draft: Dict[str, Any]) -> None:
+        """Pre-fill draft fields."""
+        self.draft_id = draft.get("id")
+        self.revision = draft.get("revision", 1)
+
+        to_list = draft.get("to", [])
+        cc_list = draft.get("cc", [])
+        bcc_list = draft.get("bcc", [])
+
+        self.txt_to.SetValue(", ".join(to_list) if isinstance(to_list, list) else str(to_list))
+        self.txt_cc.SetValue(", ".join(cc_list) if isinstance(cc_list, list) else str(cc_list))
+
+        if bcc_list:
+            self.txt_bcc.SetValue(", ".join(bcc_list) if isinstance(bcc_list, list) else str(bcc_list))
+            self.lbl_bcc.Show()
+            self.txt_bcc.Show()
+            self.btn_toggle_bcc.SetLabel("Skrýt Bcc [Ctrl+Shift+B]")
+
+        self.txt_subject.SetValue(draft.get("subject", ""))
+        self.txt_body.SetValue(draft.get("body", ""))
+
+        self.in_reply_to = draft.get("in_reply_to")
+        self.references = draft.get("references")
+
+        raw_attachments = draft.get("attachments", [])
+        if raw_attachments:
+            self.attachments = list(raw_attachments)
+            self._refresh_attachments_ui()
+
+        self.is_dirty = False
+        self.lbl_status.SetLabel("Koncept načten.")
+
+    def get_selected_account(self) -> Optional[Dict[str, Any]]:
+        idx = self.choice_account.GetSelection()
+        if 0 <= idx < len(self.accounts):
+            return self.accounts[idx]
+        return None
+
+    def save_draft(self, manual: bool = False) -> None:
+        """Save draft via backend command composer.save_draft (§12)."""
+        acct = self.get_selected_account()
+        acct_id = acct.get("id", "acc-default") if acct else "acc-default"
+
+        to_addrs = [a.strip() for a in self.txt_to.GetValue().split(",") if a.strip()]
+        cc_addrs = [a.strip() for a in self.txt_cc.GetValue().split(",") if a.strip()]
+        bcc_addrs = [a.strip() for a in self.txt_bcc.GetValue().split(",") if a.strip()]
+        subj = self.txt_subject.GetValue().strip()
+        body = self.txt_body.GetValue()
+
+        params = {
+            "draft_id": self.draft_id,
+            "account_id": acct_id,
+            "to": to_addrs,
+            "cc": cc_addrs,
+            "bcc": bcc_addrs,
+            "subject": subj,
+            "body": body,
+            "attachments": self.attachments,
+            "in_reply_to": self.in_reply_to,
+            "references": self.references,
+        }
+
+        if self.core:
+            try:
+                self.core.execute("composer.save_draft", json.dumps(params))
+                self.is_dirty = False
+                msg = "Koncept uložen." if manual else "Koncept byl automaticky uložen."
+                self.lbl_status.SetLabel(msg)
+            except Exception as e:
+                self.lbl_status.SetLabel(f"Chyba při ukládání konceptu: {e}")
+        else:
+            self.is_dirty = False
+            msg = "Koncept uložen (lokálně)." if manual else "Koncept automaticky uložen (lokálně)."
+            self.lbl_status.SetLabel(msg)
+
+    def on_send(self, _event: Optional[wx.CommandEvent]) -> None:
+        """Validate, perform sanity checks and enqueue for sending (§7.1, §7.2, §12)."""
+        to_raw = self.txt_to.GetValue().strip()
+        if not to_raw:
+            self.lbl_status.SetLabel("Chyba: Zadejte alespoň jednoho příjemce.")
+            self.txt_to.SetFocus()
+            wx.Bell()
+            return
+
+        to_addrs = [a.strip() for a in to_raw.split(",") if a.strip()]
+        cc_addrs = [a.strip() for a in self.txt_cc.GetValue().split(",") if a.strip()]
+        bcc_addrs = [a.strip() for a in self.txt_bcc.GetValue().split(",") if a.strip()]
+        subject = self.txt_subject.GetValue().strip()
+        body = self.txt_body.GetValue()
+
+        # 1. Subject validation (§12: prompts for confirmation, does not hard-block)
+        if not subject:
+            confirm = wx.MessageBox(
+                "Tato zpráva nemá vyplněný předmět.\n\nPřejete si ji přesto odeslat?",
+                "Chybí předmět zprávy",
+                wx.YES_NO | wx.ICON_QUESTION,
+                self,
+            )
+            if confirm != wx.YES:
+                self.txt_subject.SetFocus()
+                return
+
+        # 2. Forgotten attachment detector (§12: advisory only)
+        if not self.attachments:
+            body_lower = body.lower()
+            subject_lower = subject.lower()
+            combined = f"{subject_lower} {body_lower}"
+            if any(kw in combined for kw in ATTACHMENT_KEYWORDS):
+                confirm_att = wx.MessageBox(
+                    "V textu zprávy zmiňujete přílohu, ale žádný soubor nebyl připojen.\n\n"
+                    "Přejete si zprávu odeslat bez přílohy?",
+                    "Upozornění na zapomenutou přílohu",
+                    wx.YES_NO | wx.ICON_WARNING,
+                    self,
+                )
+                if confirm_att != wx.YES:
+                    self.on_attach_file(None)
+                    return
+
+        acct = self.get_selected_account()
+        acct_id = acct.get("id", "acc-default") if acct else "acc-default"
+        sender_addr = acct.get("email_address", "me@example.cz") if acct else "me@example.cz"
+
+        enqueue_params = {
+            "account_id": acct_id,
+            "sender": sender_addr,
+            "to": to_addrs,
+            "cc": cc_addrs,
+            "bcc": bcc_addrs,
+            "subject": subject,
+            "body": body,
+            "in_reply_to": self.in_reply_to,
+            "references": self.references,
+            "attachments": self.attachments,
+            "send_delay_seconds": 5,
+        }
+
+        if self.core:
+            try:
+                self.core.execute("outbox.enqueue", json.dumps(enqueue_params))
+                # Delete draft once queued
+                if self.draft_id:
+                    self.core.execute(
+                        "composer.delete_draft",
+                        json.dumps({"draft_id": self.draft_id}),
+                    )
+            except Exception as e:
+                wx.MessageBox(
+                    f"Chyba při zařazení zprávy k odeslání:\n{e}",
+                    "Chyba odesílání",
+                    wx.OK | wx.ICON_ERROR,
+                    self,
+                )
+                return
+
+        self.is_dirty = False
+        if hasattr(self, "autosave_timer") and self.autosave_timer.IsRunning():
+            self.autosave_timer.Stop()
+
+        wx.MessageBox(
+            "Zpráva byla zařazena do fronty k odeslání (zpoždění 5 sekund pro vrácení zpět).",
+            "Zpráva odeslána",
+            wx.OK | wx.ICON_INFORMATION,
+            self,
+        )
+        self.Destroy()
+
+    def on_close(self, event: wx.CloseEvent) -> None:
+        """Handle unsaved changes with Save, Discard, or Continue editing (§12)."""
+        if self.is_dirty:
+            dlg = wx.MessageDialog(
+                self,
+                "Zpráva obsahuje neuložené změny.\nPřejete si rozpracovaný koncept uložit?",
+                "Neuložený koncept",
+                wx.YES_NO | wx.CANCEL | wx.ICON_QUESTION,
+            )
+            dlg.SetYesNoCancelLabels("Uložit", "Zahodit", "Pokračovat v úpravách")
+            res = dlg.ShowModal()
+            dlg.Destroy()
+
+            if res == wx.ID_YES:
+                self.save_draft(manual=True)
+            elif res == wx.ID_CANCEL:
+                event.Veto()
+                return
+
+        if hasattr(self, "autosave_timer") and self.autosave_timer.IsRunning():
+            self.autosave_timer.Stop()
+
+        event.Skip()

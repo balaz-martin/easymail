@@ -5,6 +5,7 @@ Layout:
   2. Message list (Ctrl+2)
   3. Message preview (Ctrl+3, toggle F8)
   4. Separate Message Reader Window (Enter/Escape)
+  5. Message Composer Window (Ctrl+N, Ctrl+R, Ctrl+Shift+R, Ctrl+L)
 
 Screen reader and keyboard navigation:
   - wx.Accessible / AccessibleName set on all panes
@@ -19,6 +20,7 @@ import wx
 from easymail.actions.registry import ActionRegistry, get_default_registry
 from easymail.ui.account_manager_dialog import AccountManagerDialog
 from easymail.ui.account_wizard import AddAccountDialog
+from easymail.ui.composer_window import MessageComposerWindow
 from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
 from easymail.ui.reader_window import MessageReaderWindow
 from easymail.ui.settings_dialog import SettingsDialog
@@ -40,6 +42,7 @@ class EasyMailMainWindow(wx.Frame):
         self.accounts: List[Dict[str, Any]] = []
         self.messages: List[Dict[str, Any]] = []
         self.open_readers: List[MessageReaderWindow] = []
+        self.open_composers: List[MessageComposerWindow] = []
 
         # Menu bar
         self.menu_bar = EasyMailMenuBar(self.registry, dispatcher=self.on_action)
@@ -131,6 +134,7 @@ class EasyMailMainWindow(wx.Frame):
             (wx.ACCEL_CTRL, ord("3"), wx.NewIdRef()),
             (wx.ACCEL_NORMAL, wx.WXK_F8, wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("Q"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("N"), wx.NewIdRef()),
         ]
 
         self.Bind(wx.EVT_MENU, lambda _: self.focus_folders(), id=accel_entries[0][2])
@@ -138,6 +142,7 @@ class EasyMailMainWindow(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda _: self.focus_preview(), id=accel_entries[2][2])
         self.Bind(wx.EVT_MENU, lambda _: self.toggle_preview(), id=accel_entries[3][2])
         self.Bind(wx.EVT_MENU, lambda _: self.toggle_current_read_state(), id=accel_entries[4][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.open_new_composer(), id=accel_entries[5][2])
 
         accel_table = wx.AcceleratorTable(
             [wx.AcceleratorEntry(f, k, i) for f, k, i in accel_entries]
@@ -245,6 +250,16 @@ class EasyMailMainWindow(wx.Frame):
                     self.list_messages.SetItem(idx, 0, m["status"])
                     break
 
+        elif event_type == "outbox.enqueued":
+            outbox_id = payload.get("outbox_id", "")
+            self.SetStatusText(f"Zpráva zařazena do fronty k odeslání ({outbox_id})", 0)
+
+        elif event_type == "outbox.sent":
+            self.SetStatusText("Zpráva byla úspěšně odeslána.", 0)
+
+        elif event_type == "draft.saved":
+            self.SetStatusText("Koncept byl úspěšně uložen.", 0)
+
         elif event_type == "account.test_ok":
             self.SetStatusText("Test spojení proběhl úspěšně", 0)
             wx.MessageBox("Spojení se serverem a ověření účtu proběhlo úspěšně.", "Test účtu", wx.OK | wx.ICON_INFORMATION, self)
@@ -332,7 +347,7 @@ class EasyMailMainWindow(wx.Frame):
 
     def open_message_reader(self, msg: Dict[str, Any]) -> None:
         """Open standalone accessible MessageReaderWindow (§10.1, §10.4)."""
-        reader = MessageReaderWindow(self, msg, core=self.core)
+        reader = MessageReaderWindow(self, msg, core=self.core, accounts=self.accounts)
         self.open_readers.append(reader)
         reader.Bind(wx.EVT_CLOSE, lambda evt, r=reader: self._on_reader_closed(evt, r))
         reader.Show(True)
@@ -341,6 +356,104 @@ class EasyMailMainWindow(wx.Frame):
         if reader in self.open_readers:
             self.open_readers.remove(reader)
         event.Skip()
+
+    def open_new_composer(self, initial_draft: Optional[Dict[str, Any]] = None, title: str = "Nová zpráva") -> None:
+        """Open message composer window (§12)."""
+        composer = MessageComposerWindow(
+            self,
+            core=self.core,
+            registry=self.registry,
+            accounts=self.accounts,
+            initial_draft=initial_draft,
+            title=title,
+        )
+        self.open_composers.append(composer)
+        composer.Bind(wx.EVT_CLOSE, lambda evt, c=composer: self._on_composer_closed(evt, c))
+        composer.Show(True)
+
+    def _on_composer_closed(self, event: wx.CloseEvent, composer: MessageComposerWindow) -> None:
+        if composer in self.open_composers:
+            self.open_composers.remove(composer)
+        event.Skip()
+
+    def _get_selected_message(self) -> Optional[Dict[str, Any]]:
+        idx = self.list_messages.GetFirstSelected()
+        if 0 <= idx < len(self.messages):
+            return self.messages[idx]
+        return None
+
+    def reply_to_selected(self, reply_all: bool = False) -> None:
+        """Prepare reply draft and open composer (§12, §14)."""
+        msg = self._get_selected_message()
+        if not msg:
+            wx.MessageBox("Vyberte zprávu, na kterou chcete odpovědět.", "Odpovědět", wx.OK | wx.ICON_INFORMATION, self)
+            return
+
+        sender = msg.get("sender", "")
+        subj = msg.get("subject", "")
+        date = msg.get("date", "")
+        body = msg.get("body", "")
+        msg_id = msg.get("message_id")
+        orig_refs = msg.get("references")
+
+        clean_subj = subj if subj.lower().startswith("re:") else f"Re: {subj}"
+        quoted_body = f"\n\nDne {date}, {sender} napsal(a):\n"
+        for line in body.splitlines():
+            quoted_body += f"> {line}\n"
+
+        to_list = [sender]
+        cc_list: List[str] = []
+
+        if reply_all:
+            raw_to = msg.get("to", [])
+            raw_cc = msg.get("cc", [])
+            for a in raw_to:
+                if a and a not in to_list:
+                    to_list.append(a)
+            for c in raw_cc:
+                if c and c not in to_list and c not in cc_list:
+                    cc_list.append(c)
+
+        draft = {
+            "to": to_list,
+            "cc": cc_list,
+            "subject": clean_subj,
+            "body": quoted_body,
+            "in_reply_to": msg_id,
+            "references": f"{orig_refs} {msg_id}".strip() if orig_refs and msg_id else msg_id,
+        }
+        title = "Odpovědět všem" if reply_all else "Odpovědět na zprávu"
+        self.open_new_composer(initial_draft=draft, title=title)
+
+    def forward_selected(self) -> None:
+        """Prepare forward draft and open composer (§12, §14)."""
+        msg = self._get_selected_message()
+        if not msg:
+            wx.MessageBox("Vyberte zprávu k přeposlání.", "Přeposlat", wx.OK | wx.ICON_INFORMATION, self)
+            return
+
+        sender = msg.get("sender", "")
+        subj = msg.get("subject", "")
+        date = msg.get("date", "")
+        body = msg.get("body", "")
+
+        clean_subj = subj if subj.lower().startswith("fwd:") else f"Fwd: {subj}"
+        fwd_body = (
+            f"\n\n-------- Původní zpráva --------\n"
+            f"Od: {sender}\n"
+            f"Datum: {date}\n"
+            f"Předmět: {subj}\n\n"
+            f"{body}"
+        )
+
+        draft = {
+            "to": [],
+            "cc": [],
+            "subject": clean_subj,
+            "body": fwd_body,
+            "attachments": msg.get("attachments", []),
+        }
+        self.open_new_composer(initial_draft=draft, title="Přeposlat zprávu")
 
     def _request_message_body(self, msg: Dict[str, Any]) -> None:
         """Dispatch async on-demand body fetch (§6.1)."""
@@ -451,6 +564,14 @@ class EasyMailMainWindow(wx.Frame):
             self.Close()
         elif action_id == "help.about":
             show_about_dialog(self)
+        elif action_id == "msg.new":
+            self.open_new_composer()
+        elif action_id == "msg.reply":
+            self.reply_to_selected(reply_all=False)
+        elif action_id == "msg.reply_all":
+            self.reply_to_selected(reply_all=True)
+        elif action_id == "msg.forward":
+            self.forward_selected()
         elif action_id == "tools.settings":
             self.show_settings_dialog()
         elif action_id == "tools.accounts":
@@ -486,6 +607,11 @@ class EasyMailMainWindow(wx.Frame):
         for reader in list(self.open_readers):
             try:
                 reader.Close()
+            except Exception:
+                pass
+        for composer in list(self.open_composers):
+            try:
+                composer.Close()
             except Exception:
                 pass
         event.Skip()
