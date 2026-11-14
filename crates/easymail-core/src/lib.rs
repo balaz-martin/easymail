@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod dto;
+pub mod logging;
 pub use dto::{CommandDto, QueryDto};
 
 /// Event envelope — specification section 3.4.
