@@ -1,0 +1,194 @@
+"""Main application window per specification sections 10 and 11.
+
+Layout:
+  1. Folder and account tree (Ctrl+1)
+  2. Message list (Ctrl+2)
+  3. Message preview (Ctrl+3, toggle F8)
+
+Screen reader and keyboard navigation:
+  - wx.Accessible / AccessibleName set on all panes
+  - Background event bridge via wx.Timer to poll EasyMailCore.poll_events()
+"""
+
+from typing import Any, Optional
+import wx
+
+from easymail.actions.registry import ActionRegistry, get_default_registry
+from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
+
+
+class EasyMailMainWindow(wx.Frame):
+    """Accessible three-pane main window for EasyMail."""
+
+    def __init__(
+        self,
+        core: Optional[Any] = None,
+        registry: Optional[ActionRegistry] = None,
+        title: str = "EasyMail",
+    ):
+        super().__init__(None, title=title, size=(1024, 700))
+        self.core = core
+        self.registry = registry or get_default_registry()
+
+        # Menu bar
+        self.menu_bar = EasyMailMenuBar(self.registry, dispatcher=self.on_action)
+        self.SetMenuBar(self.menu_bar)
+
+        # Status bar
+        self.status_bar = self.CreateStatusBar(2)
+        self.status_bar.SetStatusWidths([-1, 150])
+        self.SetStatusText("Připraveno", 0)
+        self.SetStatusText("Online", 1)
+
+        self._init_layout()
+        self._setup_shortcuts()
+        self._setup_event_timer()
+
+        self.Bind(wx.EVT_CLOSE, self.on_close)
+
+    def _init_layout(self) -> None:
+        """Create the three primary panes with accessibility attributes (§10.1)."""
+        self.splitter_horizontal = wx.SplitterWindow(
+            self, style=wx.SP_3D | wx.SP_LIVE_UPDATE
+        )
+        self.splitter_vertical = wx.SplitterWindow(
+            self.splitter_horizontal, style=wx.SP_3D | wx.SP_LIVE_UPDATE
+        )
+
+        # Pane 1: Folder and account tree
+        self.tree_folders = wx.TreeCtrl(
+            self.splitter_horizontal,
+            style=wx.TR_DEFAULT_STYLE | wx.TR_HIDE_ROOT | wx.BORDER_THEME,
+        )
+        self.tree_folders.SetName("Strom účtů a složek")
+        self.tree_folders.SetHelpText("Strom účtů a složek pošty. Pohyb šipkami.")
+
+        # Pane 2: Message list
+        self.list_messages = wx.ListCtrl(
+            self.splitter_vertical,
+            style=wx.LC_REPORT | wx.LC_VIRTUAL | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
+        )
+        self.list_messages.SetName("Seznam zpráv")
+        self.list_messages.SetHelpText("Seznam zpráv ve složce. Pohyb šipkami nahoru a dolů.")
+        self.list_messages.InsertColumn(0, "Stav", width=80)
+        self.list_messages.InsertColumn(1, "Odesílatel", width=180)
+        self.list_messages.InsertColumn(2, "Předmět", width=300)
+        self.list_messages.InsertColumn(3, "Datum", width=120)
+        self.list_messages.InsertColumn(4, "Velikost", width=80)
+
+        # Pane 3: Message preview
+        self.preview_panel = wx.Panel(self.splitter_vertical, style=wx.BORDER_THEME)
+        self.preview_panel.SetName("Náhled zprávy")
+        preview_sizer = wx.BoxSizer(wx.VERTICAL)
+        self.txt_preview = wx.TextCtrl(
+            self.preview_panel,
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.BORDER_NONE,
+        )
+        self.txt_preview.SetName("Text náhledu zprávy")
+        preview_sizer.Add(self.txt_preview, 1, wx.EXPAND)
+        self.preview_panel.SetSizer(preview_sizer)
+
+        # Splitters setup
+        self.splitter_vertical.SplitHorizontally(
+            self.list_messages, self.preview_panel, 350
+        )
+        self.splitter_horizontal.SplitVertically(
+            self.tree_folders, self.splitter_vertical, 240
+        )
+
+        self.preview_visible = True
+
+    def _setup_shortcuts(self) -> None:
+        """Register accelerators for Ctrl+1, Ctrl+2, Ctrl+3, F8, etc. (§10.1)."""
+        accel_entries = [
+            (wx.ACCEL_CTRL, ord("1"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("2"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("3"), wx.NewIdRef()),
+            (wx.ACCEL_NORMAL, wx.WXK_F8, wx.NewIdRef()),
+        ]
+
+        self.Bind(wx.EVT_MENU, lambda _: self.focus_folders(), id=accel_entries[0][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.focus_messages(), id=accel_entries[1][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.focus_preview(), id=accel_entries[2][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.toggle_preview(), id=accel_entries[3][2])
+
+        accel_table = wx.AcceleratorTable(
+            [wx.AcceleratorEntry(f, k, i) for f, k, i in accel_entries]
+        )
+        self.SetAcceleratorTable(accel_table)
+
+    def _setup_event_timer(self) -> None:
+        """Timer to safely poll events from EasyMailCore on the GUI thread (§3.2)."""
+        self.event_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self.on_poll_events, self.event_timer)
+        self.event_timer.Start(50)  # poll every 50ms
+
+    def on_poll_events(self, _event: wx.TimerEvent) -> None:
+        """Poll backend events and dispatch UI updates on GUI thread."""
+        if not self.core:
+            return
+        try:
+            events = self.core.poll_events(max_items=50, timeout_ms=0)
+            for evt in events:
+                self.handle_backend_event(evt)
+        except Exception:
+            pass
+
+    def handle_backend_event(self, evt: Any) -> None:
+        """Handle incoming EventEnvelope."""
+        event_type = getattr(evt, "event_type", "")
+        if event_type == "message.sync.progress":
+            self.SetStatusText("Probíhá synchronizace...", 0)
+        elif event_type.endswith(".completed"):
+            self.SetStatusText("Operace dokončena", 0)
+
+    def focus_folders(self) -> None:
+        self.tree_folders.SetFocus()
+        self.SetStatusText("Strom složek", 0)
+
+    def focus_messages(self) -> None:
+        self.list_messages.SetFocus()
+        self.SetStatusText("Seznam zpráv", 0)
+
+    def focus_preview(self) -> None:
+        if self.preview_visible:
+            self.txt_preview.SetFocus()
+            self.SetStatusText("Náhled zprávy", 0)
+
+    def toggle_preview(self) -> None:
+        """Toggle preview pane visibility per section 10.1."""
+        if self.preview_visible:
+            self.splitter_vertical.Unsplit(self.preview_panel)
+            self.preview_visible = False
+            self.SetStatusText("Náhled zprávy skryt", 0)
+        else:
+            self.splitter_vertical.SplitHorizontally(
+                self.list_messages, self.preview_panel, 350
+            )
+            self.preview_visible = True
+            self.SetStatusText("Náhled zprávy zobrazen", 0)
+
+    def on_action(self, action_id: str) -> None:
+        """Central action dispatcher."""
+        if action_id == "app.exit":
+            self.Close()
+        elif action_id == "help.about":
+            show_about_dialog(self)
+        elif action_id == "view.focus_folders":
+            self.focus_folders()
+        elif action_id == "view.focus_messages":
+            self.focus_messages()
+        elif action_id == "view.focus_preview":
+            self.focus_preview()
+        elif action_id == "view.toggle_preview":
+            self.toggle_preview()
+        else:
+            action = self.registry.get(action_id)
+            desc = action.name_cs if action else action_id
+            self.SetStatusText(f"Vybrána akce: {desc}", 0)
+
+    def on_close(self, event: wx.CloseEvent) -> None:
+        """Safe shutdown."""
+        if hasattr(self, "event_timer") and self.event_timer.IsRunning():
+            self.event_timer.Stop()
+        event.Skip()
