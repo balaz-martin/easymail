@@ -3,6 +3,7 @@ members = [
     "crates/easymail-core",
     "crates/easymail-crypto",
     "crates/easymail-python",
+    "crates/easymail-storage",
 ]
 resolver = "2"
 
