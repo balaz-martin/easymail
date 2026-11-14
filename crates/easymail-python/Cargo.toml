@@ -1,0 +1,17 @@
+[package]
+name = "easymail-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "easymail_python"
+crate-type = ["cdylib"]
+
+[dependencies]
+easymail-core = { path = "../easymail-core" }
+pyo3 = { version = "0.22", features = ["extension-module"] }
+serde_json = "1"
+
+# Poznámka: pro sestavení je potřeba nainstalovat maturin a Python 3.12 dev headers.
+# `maturin develop` nebo `maturin build` provede kompilaci rozšíření.

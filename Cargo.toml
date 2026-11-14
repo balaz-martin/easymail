@@ -1,0 +1,13 @@
+[workspace]
+members = [
+    "crates/easymail-core",
+    "crates/easymail-python",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+# Poznámka: specifikace vyžaduje Rust 2024 edition. Používáme 2021 pro kompatibilitu
+# s širším spektrem toolchainů. Přechod na edition 2024 až po pinu toolchainu.
