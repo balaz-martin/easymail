@@ -15,6 +15,7 @@ import wx
 
 from easymail.actions.registry import ActionRegistry, get_default_registry
 from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
+from easymail.ui.settings_dialog import SettingsDialog
 
 
 class EasyMailMainWindow(wx.Frame):
@@ -168,12 +169,26 @@ class EasyMailMainWindow(wx.Frame):
             self.preview_visible = True
             self.SetStatusText("Náhled zprávy zobrazen", 0)
 
+    def show_settings_dialog(self) -> None:
+        """Open settings dialog per section 27.4."""
+        dlg = SettingsDialog(self)
+        try:
+            res = dlg.ShowModal()
+            if res == wx.ID_OK:
+                self.SetStatusText("Nastavení uloženo", 0)
+            else:
+                self.SetStatusText("Změny nastavení zrušeny", 0)
+        finally:
+            dlg.Destroy()
+
     def on_action(self, action_id: str) -> None:
         """Central action dispatcher."""
         if action_id == "app.exit":
             self.Close()
         elif action_id == "help.about":
             show_about_dialog(self)
+        elif action_id == "tools.settings":
+            self.show_settings_dialog()
         elif action_id == "view.focus_folders":
             self.focus_folders()
         elif action_id == "view.focus_messages":
