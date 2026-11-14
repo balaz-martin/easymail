@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 pub mod dto;
 pub mod logging;
+pub mod migrations;
 pub use dto::{CommandDto, QueryDto};
 
 /// Event envelope — specification section 3.4.

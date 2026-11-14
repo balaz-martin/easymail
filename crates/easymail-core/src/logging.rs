@@ -7,8 +7,9 @@
 //! Security rules (specification sections 16 and 30.7):
 //! * Passwords, OAuth tokens, message bodies and subjects are never logged.
 //! * `LogEvent::add_param` rejects parameter names that look like secret
-//!   carriers instead of silently dropping them, so a caller cannot
-//!   accidentally leak a secret through a misspelled key.
+//!   carriers or message metadata (subject, body, sender, recipient, ...)
+//!   instead of silently dropping them, so a caller cannot accidentally leak
+//!   protected data through a misspelled key.
 //! * Values are NOT inspected; callers must pass only safe values.
 //!
 //! Stage 1 prototype: logs to a pluggable sink (stderr by default).
@@ -22,10 +23,12 @@ use serde_json::{Map, Value};
 
 use crate::CoreError;
 
-/// Substrings that mark a parameter key as a potential secret carrier.
-/// Matching is case-insensitive and substring-based, so `api_token`,
-/// `X-Auth-Token` and `refresh_token` are all rejected.
+/// Substrings that mark a parameter key as a potential secret carrier or as
+/// protected message metadata. Matching is case-insensitive and
+/// substring-based, so `api_token`, `X-Auth-Token`, `Subject` and `body_html`
+/// are all rejected.
 pub const SENSITIVE_KEY_MARKERS: &[&str] = &[
+    // Secrets (specification sections 16 and 30.7).
     "password",
     "passwd",
     "token",
@@ -35,9 +38,18 @@ pub const SENSITIVE_KEY_MARKERS: &[&str] = &[
     "api_key",
     "apikey",
     "private_key",
+    // Message content and identity metadata are never logged by default
+    // (specification section 16: bodies and subjects are not logged).
+    "subject",
+    "body",
+    "content",
+    "text_body",
+    "sender",
+    "recipient",
 ];
 
-/// Returns true if the key looks like it could carry a secret.
+/// Returns true if the key looks like it could carry a secret or protected
+/// message metadata.
 pub fn is_sensitive_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     SENSITIVE_KEY_MARKERS
@@ -133,8 +145,9 @@ impl LogEvent {
 
     /// Add a safe supplemental parameter.
     ///
-    /// Rejects keys that look like secret carriers instead of silently
-    /// dropping them, so a misspelled key cannot leak a secret.
+    /// Rejects keys that look like secret carriers or message metadata
+    /// instead of silently dropping them, so a misspelled key cannot leak
+    /// a secret, a subject or a body.
     pub fn add_param(&mut self, key: impl Into<String>, value: impl Serialize) -> CoreResult<()> {
         let key = key.into();
         if is_sensitive_key(&key) {

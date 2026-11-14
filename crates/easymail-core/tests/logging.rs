@@ -57,6 +57,7 @@ fn log_event_serializes_all_required_fields() {
 #[test]
 fn sensitive_param_keys_are_rejected_not_silently_dropped() {
     for key in [
+        // Secrets.
         "password",
         "Password",
         "api_token",
@@ -65,6 +66,19 @@ fn sensitive_param_keys_are_rejected_not_silently_dropped() {
         "private_key",
         "refresh_token",
         "client_secret",
+        // Message content and identity metadata (section 16).
+        "Subject",
+        "subject",
+        "body",
+        "Body",
+        "message_body",
+        "body_html",
+        "content",
+        "Content-Type",
+        "sender",
+        "Sender",
+        "recipient",
+        "recipients",
     ] {
         assert!(
             is_sensitive_key(key),
@@ -120,12 +134,39 @@ fn logger_suppresses_below_configured_level() {
 
 #[test]
 fn sensitive_key_detection_is_case_insensitive() {
+    // Secrets.
     assert!(is_sensitive_key("PASSWORD"));
     assert!(is_sensitive_key("X-Auth-Token"));
     assert!(is_sensitive_key("APIKey"));
 
+    // Message content and identity metadata (section 16).
+    assert!(is_sensitive_key("Subject"));
+    assert!(is_sensitive_key("BODY"));
+    assert!(is_sensitive_key("Sender"));
+    assert!(is_sensitive_key("Recipient"));
+
+    // Safe operational keys.
     assert!(!is_sensitive_key("folder"));
-    assert!(!is_sensitive_key("subject"));
     assert!(!is_sensitive_key("message_id"));
     assert!(!is_sensitive_key("unread_count"));
+    assert!(!is_sensitive_key("account_id"));
+}
+
+#[test]
+fn log_line_never_contains_subject_or_body_param() {
+    let sink = Arc::new(CapturingSink::default());
+    let logger = Logger::with_sink(LogLevel::Info, sink.clone());
+
+    let mut evt = LogEvent::new(LogLevel::Info, "mail", "mail.open", "corr-3", "opened");
+    assert!(evt.add_param("subject", "secret subject").is_err());
+    assert!(evt.add_param("body", "secret body").is_err());
+    evt.add_param("folder", "Inbox").unwrap();
+
+    logger.log(&evt);
+
+    let lines = sink.lines();
+    assert_eq!(lines.len(), 1, "expected exactly one line: {lines:?}");
+    let lower = lines[0].to_lowercase();
+    assert!(!lower.contains("secret subject"), "subject leaked: {}", lines[0]);
+    assert!(!lower.contains("secret body"), "body leaked: {}", lines[0]);
 }
