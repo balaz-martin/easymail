@@ -1,0 +1,198 @@
+"""Add Account Wizard per specification sections 8, 27.1, 27.5 and 27.6.
+
+Field order and requirements (§27.1):
+  1. Jméno (Display name - optional)
+  2. E-mailová adresa (Email address - validated address parser)
+  3. Poskytovatel / Typ ověření (Provider profile: Seznam.cz, Vlastní IMAP/SMTP)
+  4. Heslo (Password - only for providers supporting password auth, cleared after handoff)
+  5. Tlačítko Otestovat a připojit
+
+Accessibility:
+  - Accessible names and roles for all controls
+  - Predictable Escape key cancellation (§11.1)
+  - No secrets stored in logs or ordinary config
+"""
+
+import re
+from typing import Any, Dict, Optional
+import wx
+
+
+# Known profile configuration (§27.6)
+SEZNAM_CONFIG = {
+    "provider": "seznam",
+    "imap_host": "imap.seznam.cz",
+    "imap_port": 993,
+    "imap_tls": "ssl_tls",
+    "smtp_host": "smtp.seznam.cz",
+    "smtp_port": 465,
+    "smtp_tls": "ssl_tls",
+    "auth_method": "password",
+}
+
+
+def is_valid_email(address: str) -> bool:
+    """Validate email address format with a strict pattern (§27.1)."""
+    pattern = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
+    return bool(re.match(pattern, address.strip()))
+
+
+class AddAccountDialog(wx.Dialog):
+    """Accessible Add Account Dialog for EasyMail 3.0."""
+
+    def __init__(self, parent: wx.Window, core: Optional[Any] = None):
+        super().__init__(
+            parent,
+            title="Přidat poštovní účet",
+            size=(560, 480),
+            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
+        )
+        self.core = core
+        self.account_data: Optional[Dict[str, Any]] = None
+
+        self.SetName("Dialog Přidat poštovní účet")
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+
+        self._init_ui()
+        self.CentreOnParent()
+
+    def _init_ui(self) -> None:
+        main_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        # Instructions
+        lbl_info = wx.StaticText(
+            self,
+            label="Zadejte své přihlašovací údaje k e-mailové schránce.\n"
+                  "Pro Seznam.cz doporučujeme použít vygenerované Heslo pro poštovní aplikace.",
+        )
+        lbl_info.SetName("Pokyny k nastavení účtu")
+        main_sizer.Add(lbl_info, 0, wx.ALL, 12)
+
+        form_sizer = wx.FlexGridSizer(rows=5, cols=2, vgap=10, hgap=10)
+        form_sizer.AddGrowableCol(1, 1)
+
+        # 1. Display name
+        lbl_name = wx.StaticText(self, label="Vaše jméno (volitelné):")
+        self.txt_name = wx.TextCtrl(self)
+        self.txt_name.SetName("Vaše zobrazované jméno")
+        self.txt_name.SetHelpText("Zadejte jméno, které uvidí příjemci vašich e-mailů.")
+        form_sizer.Add(lbl_name, 0, wx.ALIGN_CENTER_VERTICAL)
+        form_sizer.Add(self.txt_name, 1, wx.EXPAND)
+
+        # 2. Email address
+        lbl_email = wx.StaticText(self, label="E-mailová adresa (*):")
+        self.txt_email = wx.TextCtrl(self)
+        self.txt_email.SetName("E-mailová adresa")
+        self.txt_email.SetHelpText("Zadejte celou e-mailovou adresu, např. uzivatel@seznam.cz.")
+        self.txt_email.Bind(wx.EVT_TEXT, self._on_email_changed)
+        form_sizer.Add(lbl_email, 0, wx.ALIGN_CENTER_VERTICAL)
+        form_sizer.Add(self.txt_email, 1, wx.EXPAND)
+
+        # 3. Provider selection
+        lbl_provider = wx.StaticText(self, label="Poskytovatel:")
+        self.choice_provider = wx.Choice(
+            self,
+            choices=[
+                "Seznam.cz (automatické nastavení)",
+                "Jiný poskytovatel (vlastní nastavení)",
+            ],
+        )
+        self.choice_provider.SetSelection(0)
+        self.choice_provider.SetName("Výběr poskytovatele")
+        self.choice_provider.Bind(wx.EVT_CHOICE, self._on_provider_changed)
+        form_sizer.Add(lbl_provider, 0, wx.ALIGN_CENTER_VERTICAL)
+        form_sizer.Add(self.choice_provider, 1, wx.EXPAND)
+
+        # 4. Password / App password
+        lbl_pwd = wx.StaticText(self, label="Heslo aplikace (*):")
+        self.txt_pwd = wx.TextCtrl(self, style=wx.TE_PASSWORD)
+        self.txt_pwd.SetName("Heslo nebo heslo aplikace")
+        self.txt_pwd.SetHelpText("Zadejte heslo k účtu nebo heslo pro poštovní aplikace ze Seznam.cz.")
+        form_sizer.Add(lbl_pwd, 0, wx.ALIGN_CENTER_VERTICAL)
+        form_sizer.Add(self.txt_pwd, 1, wx.EXPAND)
+
+        main_sizer.Add(form_sizer, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+        # Status text for screen readers and errors
+        self.lbl_status = wx.StaticText(self, label="")
+        self.lbl_status.SetName("Stav ověření účtu")
+        main_sizer.Add(self.lbl_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+        # Standard buttons
+        btn_sizer = wx.StdDialogButtonSizer()
+        self.btn_ok = wx.Button(self, wx.ID_OK, label="Otestovat a připojit")
+        self.btn_ok.SetName("Tlačítko Otestovat a připojit účet")
+        self.btn_ok.SetDefault()
+
+        self.btn_cancel = wx.Button(self, wx.ID_CANCEL, label="Zrušit")
+        self.btn_cancel.SetName("Zrušit přidání účtu")
+
+        btn_sizer.AddButton(self.btn_ok)
+        btn_sizer.AddButton(self.btn_cancel)
+        btn_sizer.Realize()
+
+        self.btn_ok.Bind(wx.EVT_BUTTON, self._on_submit)
+
+        main_sizer.Add(btn_sizer, 0, wx.ALIGN_RIGHT | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        self.SetSizer(main_sizer)
+
+    def _on_char_hook(self, event: wx.KeyEvent) -> None:
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.EndModal(wx.ID_CANCEL)
+        else:
+            event.Skip()
+
+    def _on_email_changed(self, _event: wx.CommandEvent) -> None:
+        email = self.txt_email.GetValue().strip().lower()
+        if "@seznam.cz" in email or "@email.cz" in email or "@post.cz" in email:
+            self.choice_provider.SetSelection(0)
+
+    def _on_provider_changed(self, _event: wx.CommandEvent) -> None:
+        pass
+
+    def _on_submit(self, _event: wx.CommandEvent) -> None:
+        name = self.txt_name.GetValue().strip()
+        email = self.txt_email.GetValue().strip()
+        pwd = self.txt_pwd.GetValue()
+
+        if not email or not is_valid_email(email):
+            self.lbl_status.SetLabel("Chyba: Zadejte platnou e-mailovou adresu.")
+            self.txt_email.SetFocus()
+            wx.Bell()
+            return
+
+        if not pwd:
+            self.lbl_status.SetLabel("Chyba: Zadejte heslo k účtu.")
+            self.txt_pwd.SetFocus()
+            wx.Bell()
+            return
+
+        is_seznam = self.choice_provider.GetSelection() == 0
+        cfg = SEZNAM_CONFIG if is_seznam else {
+            "provider": "custom",
+            "imap_host": "",
+            "imap_port": 993,
+            "imap_tls": "ssl_tls",
+            "smtp_host": "",
+            "smtp_port": 465,
+            "smtp_tls": "ssl_tls",
+            "auth_method": "password",
+        }
+
+        self.account_data = {
+            "display_name": name if name else email,
+            "email_address": email,
+            "password": pwd,
+            "provider": cfg["provider"],
+            "imap_host": cfg["imap_host"],
+            "imap_port": cfg["imap_port"],
+            "imap_tls": cfg["imap_tls"],
+            "smtp_host": cfg["smtp_host"],
+            "smtp_port": cfg["smtp_port"],
+            "smtp_tls": cfg["smtp_tls"],
+            "auth_method": cfg["auth_method"],
+        }
+
+        # Clear password from field memory per security requirements (§27.1)
+        self.txt_pwd.Clear()
+        self.EndModal(wx.ID_OK)

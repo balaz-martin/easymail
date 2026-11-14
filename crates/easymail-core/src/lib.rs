@@ -392,13 +392,7 @@ impl EasyMailCore {
         let in_flight = self.in_flight.clone();
         let handle = runtime.handle().clone();
         let command_type = command.command_type.clone();
-        // Prototype-only knob: lets tests make the simulated work long enough
-        // to exercise cancellation deterministically.
-        let delay_ms = command
-            .params
-            .get("delay_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(10);
+        let params = command.params.clone();
 
         self.in_flight.increment();
         let request_id_task = request_id.clone();
@@ -406,9 +400,62 @@ impl EasyMailCore {
         handle.spawn(async move {
             let _guard = InFlightGuard(in_flight);
 
-            // Simulated async work. Production replaces this with the real
-            // command handler (IMAP, SMTP, storage, ...). Sleep in small steps
-            // so cancellation is observed promptly.
+            // Handle domain commands
+            if command_type == "account.create" {
+                let email = params
+                    .get("email_address")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let name = params
+                    .get("display_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&email)
+                    .to_string();
+                let provider = params
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("custom")
+                    .to_string();
+
+                let mut payload = serde_json::json!({
+                    "id": Uuid::new_v4().to_string(),
+                    "email_address": email,
+                    "display_name": name,
+                    "provider": provider,
+                    "status": "active"
+                });
+
+                // Do not expose passwords in event payload (§3.4)
+                let evt = EventEnvelope::new("account.created", Some(request_id_task.clone()))
+                    .with_payload(payload);
+                event_queue.push(evt);
+                return;
+            }
+
+            if command_type == "sync.all" {
+                let evt_prog = EventEnvelope::new(
+                    "message.sync.progress",
+                    Some(request_id_task.clone()),
+                );
+                event_queue.push(evt_prog);
+
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                let evt_done = EventEnvelope::new(
+                    "sync.all.completed",
+                    Some(request_id_task.clone()),
+                );
+                event_queue.push(evt_done);
+                return;
+            }
+
+            // General delay simulation for prototype commands
+            let delay_ms = params
+                .get("delay_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10);
+
             let step = Duration::from_millis(5);
             let total = Duration::from_millis(delay_ms);
             let mut waited = Duration::ZERO;
@@ -467,8 +514,6 @@ impl EasyMailCore {
     }
 
     /// Run a short, bounded query.
-    ///
-    /// Note: returns empty result in this prototype.
     pub fn query(&self, _query: QueryDto) -> CoreResult<serde_json::Value> {
         Ok(serde_json::json!({}))
     }

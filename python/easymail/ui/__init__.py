@@ -2,5 +2,6 @@
 
 from .main_window import EasyMailMainWindow
 from .settings_dialog import SettingsDialog
+from .account_wizard import AddAccountDialog
 
-__all__ = ["EasyMailMainWindow", "SettingsDialog"]
+__all__ = ["EasyMailMainWindow", "SettingsDialog", "AddAccountDialog"]

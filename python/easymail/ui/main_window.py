@@ -10,10 +10,12 @@ Screen reader and keyboard navigation:
   - Background event bridge via wx.Timer to poll EasyMailCore.poll_events()
 """
 
-from typing import Any, Optional
+import json
+from typing import Any, Dict, List, Optional
 import wx
 
 from easymail.actions.registry import ActionRegistry, get_default_registry
+from easymail.ui.account_wizard import AddAccountDialog
 from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
 from easymail.ui.settings_dialog import SettingsDialog
 
@@ -30,6 +32,9 @@ class EasyMailMainWindow(wx.Frame):
         super().__init__(None, title=title, size=(1024, 700))
         self.core = core
         self.registry = registry or get_default_registry()
+
+        self.accounts: List[Dict[str, Any]] = []
+        self.messages: List[Dict[str, Any]] = []
 
         # Menu bar
         self.menu_bar = EasyMailMenuBar(self.registry, dispatcher=self.on_action)
@@ -63,11 +68,13 @@ class EasyMailMainWindow(wx.Frame):
         )
         self.tree_folders.SetName("Strom účtů a složek")
         self.tree_folders.SetHelpText("Strom účtů a složek pošty. Pohyb šipkami.")
+        self.tree_root = self.tree_folders.AddRoot("Kořen")
+        self.tree_folders.Bind(wx.EVT_TREE_SEL_CHANGED, self.on_folder_selected)
 
         # Pane 2: Message list
         self.list_messages = wx.ListCtrl(
             self.splitter_vertical,
-            style=wx.LC_REPORT | wx.LC_VIRTUAL | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
+            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
         )
         self.list_messages.SetName("Seznam zpráv")
         self.list_messages.SetHelpText("Seznam zpráv ve složce. Pohyb šipkami nahoru a dolů.")
@@ -76,6 +83,7 @@ class EasyMailMainWindow(wx.Frame):
         self.list_messages.InsertColumn(2, "Předmět", width=300)
         self.list_messages.InsertColumn(3, "Datum", width=120)
         self.list_messages.InsertColumn(4, "Velikost", width=80)
+        self.list_messages.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_message_selected)
 
         # Pane 3: Message preview
         self.preview_panel = wx.Panel(self.splitter_vertical, style=wx.BORDER_THEME)
@@ -138,10 +146,60 @@ class EasyMailMainWindow(wx.Frame):
     def handle_backend_event(self, evt: Any) -> None:
         """Handle incoming EventEnvelope."""
         event_type = getattr(evt, "event_type", "")
-        if event_type == "message.sync.progress":
-            self.SetStatusText("Probíhá synchronizace...", 0)
+        payload_raw = getattr(evt, "payload", "{}")
+        try:
+            payload = json.loads(payload_raw) if isinstance(payload_raw, str) else payload_raw
+        except Exception:
+            payload = {}
+
+        if event_type == "account.created":
+            email = payload.get("email_address", "Nový účet")
+            self.SetStatusText(f"Účet {email} byl úspěšně přidán", 0)
+            self._add_account_to_tree(payload)
+        elif event_type == "message.sync.progress":
+            self.SetStatusText("Probíhá synchronizace pošty...", 0)
         elif event_type.endswith(".completed"):
             self.SetStatusText("Operace dokončena", 0)
+
+    def _add_account_to_tree(self, account_data: Dict[str, Any]) -> None:
+        """Add account and standard folders to the folder tree (§10.2)."""
+        self.accounts.append(account_data)
+        display = account_data.get("display_name") or account_data.get("email_address", "Účet")
+        acct_node = self.tree_folders.AppendItem(self.tree_root, display)
+
+        # Standard folders per section 10.2 (Czech labels)
+        self.tree_folders.AppendItem(acct_node, "Doručená pošta")
+        self.tree_folders.AppendItem(acct_node, "Odeslaná pošta")
+        self.tree_folders.AppendItem(acct_node, "Koncepty")
+        self.tree_folders.AppendItem(acct_node, "Koš")
+        self.tree_folders.AppendItem(acct_node, "Nevyžádaná pošta (Spam)")
+
+        self.tree_folders.Expand(acct_node)
+
+    def on_folder_selected(self, event: wx.TreeEvent) -> None:
+        """User selected a folder in the folder tree."""
+        item = event.GetItem()
+        if not item.IsOk():
+            return
+        folder_name = self.tree_folders.GetItemText(item)
+        self.SetStatusText(f"Složka: {folder_name}", 0)
+
+        # Clear message list and preview
+        self.list_messages.DeleteAllItems()
+        self.txt_preview.Clear()
+
+        # If it's Inbox, display ready status
+        if folder_name == "Doručená pošta":
+            self.SetStatusText("Doručená pošta připravena", 0)
+
+    def on_message_selected(self, event: wx.ListEvent) -> None:
+        """User selected a message row in the message list."""
+        idx = event.GetIndex()
+        if 0 <= idx < len(self.messages):
+            msg = self.messages[idx]
+            body = msg.get("body", "Text zprávy není k dispozici.")
+            self.txt_preview.SetValue(body)
+            self.SetStatusText(f"Zobrazena zpráva: {msg.get('subject', '')}", 0)
 
     def focus_folders(self) -> None:
         self.tree_folders.SetFocus()
@@ -181,6 +239,27 @@ class EasyMailMainWindow(wx.Frame):
         finally:
             dlg.Destroy()
 
+    def show_account_wizard(self) -> None:
+        """Open Add Account Wizard per section 27.1."""
+        dlg = AddAccountDialog(self, core=self.core)
+        try:
+            if dlg.ShowModal() == wx.ID_OK and dlg.account_data:
+                data = dlg.account_data
+                if self.core:
+                    try:
+                        self.core.execute("account.create", json.dumps(data))
+                    except Exception as e:
+                        wx.MessageBox(
+                            f"Nepodařilo se přidat účet:\n{e}",
+                            "Chyba",
+                            wx.OK | wx.ICON_ERROR,
+                        )
+                else:
+                    self._add_account_to_tree(data)
+                    self.SetStatusText(f"Účet {data['email_address']} byl přidán", 0)
+        finally:
+            dlg.Destroy()
+
     def on_action(self, action_id: str) -> None:
         """Central action dispatcher."""
         if action_id == "app.exit":
@@ -189,6 +268,17 @@ class EasyMailMainWindow(wx.Frame):
             show_about_dialog(self)
         elif action_id == "tools.settings":
             self.show_settings_dialog()
+        elif action_id == "tools.accounts":
+            self.show_account_wizard()
+        elif action_id == "sync.all":
+            if self.core:
+                try:
+                    self.core.execute("sync.all")
+                    self.SetStatusText("Synchronizuji všechny účty...", 0)
+                except Exception as e:
+                    self.SetStatusText(f"Chyba synchronizace: {e}", 0)
+            else:
+                self.SetStatusText("Synchronizace dokončena (offline)", 0)
         elif action_id == "view.focus_folders":
             self.focus_folders()
         elif action_id == "view.focus_messages":
