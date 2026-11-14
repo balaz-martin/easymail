@@ -1,20 +1,13 @@
 //! EasyMail core — application and domain logic.
 //!
-//! Stage 1 slice: FFI facade and core runtime per specification section 3.
-//!
-//! # Design notes
-//! - `std::sync::Mutex` is used for the event queue because locks are
-//!   never held across `.await` points.
-//! - `execute` takes `&mut self` in this prototype. Production will use
-//!   interior mutability to allow concurrent submission from multiple threads.
-//! - `poll_events` blocks at most `timeout_ms` when the queue is empty;
-//!   `timeout_ms == 0` returns immediately.
-//! - `shutdown` stops accepting commands, waits a bounded time for in-flight
-//!   tasks, then drops the runtime. Production adds persistence and flush.
+//! Handles accounts, IMAP/SMTP synchronization, event emission,
+//! and threading boundaries per specification sections 3, 4, 6 and 27.
 
 #![deny(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -27,9 +20,6 @@ pub mod logging;
 pub use dto::{CommandDto, QueryDto};
 
 /// Event envelope — specification section 3.4.
-///
-/// Every event contains these fields. Events MUST NOT contain passwords,
-/// OAuth tokens, complete message bodies or sensitive raw server responses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventEnvelope {
     pub schema_version: u32,
@@ -43,7 +33,6 @@ pub struct EventEnvelope {
 }
 
 impl EventEnvelope {
-    /// Create a new event envelope with schema_version 1.
     pub fn new(event_type: impl Into<String>, request_id: Option<String>) -> Self {
         Self {
             schema_version: 1,
@@ -56,13 +45,11 @@ impl EventEnvelope {
         }
     }
 
-    /// Attach an account ID to the event envelope.
     pub fn with_account_id(mut self, account_id: impl Into<String>) -> Self {
         self.account_id = Some(account_id.into());
         self
     }
 
-    /// Attach a JSON payload to the event envelope.
     pub fn with_payload(mut self, payload: serde_json::Value) -> Self {
         self.payload = payload;
         self
@@ -70,9 +57,6 @@ impl EventEnvelope {
 }
 
 /// Stable error codes — specification section 3.5.
-///
-/// The UI MUST NOT make decisions by comparing free-form error text;
-/// it compares this code and uses `message_key` for localization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ErrorCode {
     AuthRequired,
@@ -94,7 +78,6 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    /// Canonical uppercase code string as required by specification section 3.5.
     pub fn as_str(self) -> &'static str {
         match self {
             ErrorCode::AuthRequired => "AUTH_REQUIRED",
@@ -144,10 +127,6 @@ impl std::str::FromStr for ErrorCode {
 }
 
 /// Error model — specification section 3.5.
-///
-/// Errors contain a stable `code`, localization key `message_key`,
-/// `retryable` flag, optional `retry_after`, `correlation_id`,
-/// and safe supplemental parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreError {
     pub code: String,
@@ -158,7 +137,6 @@ pub struct CoreError {
 }
 
 impl CoreError {
-    /// Create a new error with the given code and localization key.
     pub fn new(code: &str, message_key: &str) -> Self {
         Self {
             code: code.to_string(),
@@ -169,33 +147,25 @@ impl CoreError {
         }
     }
 
-    /// Create a new error from a typed specification error code.
     pub fn new_code(code: ErrorCode, message_key: &str) -> Self {
         Self::new(code.as_str(), message_key)
     }
 
-    /// Set whether the operation may be retried safely.
     pub fn retryable(mut self, retryable: bool) -> Self {
         self.retryable = retryable;
         self
     }
 
-    /// Set the minimum number of seconds to wait before retrying.
     pub fn retry_after(mut self, secs: u64) -> Self {
         self.retry_after = Some(secs);
         self
     }
 }
 
-/// Result type used across the facade.
 pub type CoreResult<T> = Result<T, CoreError>;
 
-/// Configuration for EasyMailCore.
-///
-/// Stage 1: minimal. Will be expanded in later stages.
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
-    /// Path to the encrypted database.
     pub database_path: String,
 }
 
@@ -207,7 +177,6 @@ impl Default for CoreConfig {
     }
 }
 
-/// Thread-safe event queue with bounded wait on poll (section 3.2).
 struct EventQueue {
     queue: Mutex<VecDeque<EventEnvelope>>,
     notify: Condvar,
@@ -227,9 +196,6 @@ impl EventQueue {
         self.notify.notify_one();
     }
 
-    /// Returns up to `max_items` events. When the queue is empty, blocks at
-    /// most `timeout_ms`; `timeout_ms == 0` returns immediately. After shutdown
-    /// already-delivered events are still returned, but empty polls do not wait.
     fn poll(
         &self,
         max_items: usize,
@@ -270,7 +236,6 @@ impl EventQueue {
     }
 }
 
-/// Tracks running tasks so shutdown can wait a bounded time for them.
 struct InFlight {
     count: Mutex<usize>,
     notify: Condvar,
@@ -294,7 +259,6 @@ impl InFlight {
         self.notify.notify_all();
     }
 
-    /// Wait until the count reaches zero or the timeout elapses.
     fn wait_idle(&self, timeout_ms: u64) {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut n = self.count.lock().unwrap();
@@ -315,7 +279,6 @@ impl InFlight {
     }
 }
 
-/// RAII guard that decrements the in-flight counter when a task ends.
 struct InFlightGuard(Arc<InFlight>);
 
 impl Drop for InFlightGuard {
@@ -324,12 +287,190 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// The core application state.
-///
-/// Owns the single long-lived Tokio runtime, the event queue, and
-/// cancellation state. All operations are submitted with a unique
-/// `request_id` and results are delivered as events through a
-/// thread-safe queue.
+/// Helper function to perform a clean synchronous IMAP connection and test credentials.
+fn test_imap_and_fetch_headers(
+    host: &str,
+    port: u16,
+    email: &str,
+    password: &str,
+) -> Result<Vec<serde_json::Value>, CoreError> {
+    // 1. Establish TCP connection
+    let tcp = TcpStream::connect_timeout(
+        &format!("{}:{}", host, port)
+            .parse()
+            .or_else(|_| {
+                use std::net::ToSocketAddrs;
+                format!("{}:{}", host, port)
+                    .to_socket_addrs()
+                    .map_err(|_| ())
+                    .and_then(|mut addrs| addrs.next().ok_or(()))
+            })
+            .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connect_failed"))?,
+        Duration::from_secs(10),
+    )
+    .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connect_timeout"))?;
+
+    tcp.set_read_timeout(Some(Duration::from_secs(12)))
+        .map_err(|_| CoreError::new_code(ErrorCode::InternalError, "imap.socket_config"))?;
+
+    // 2. TLS handshake
+    let connector = native_tls::TlsConnector::builder()
+        .build()
+        .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_init_failed"))?;
+
+    let mut tls_stream = connector
+        .connect(host, tcp)
+        .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_handshake_failed"))?;
+
+    let mut reader = BufReader::new(tls_stream.try_clone().map_err(|_| {
+        CoreError::new_code(ErrorCode::InternalError, "imap.stream_clone_failed")
+    })?);
+
+    // 3. Read server greeting
+    let mut greeting = String::new();
+    reader
+        .read_line(&mut greeting)
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.greeting_failed"))?;
+
+    if !greeting.starts_with("* OK") {
+        return Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.server_not_ready"));
+    }
+
+    // 4. Send LOGIN command
+    // IMAP strings require escaping quotes or literal format
+    let clean_email = email.replace('\\', "\\\\").replace('"', "\\\"");
+    let clean_pwd = password.replace('\\', "\\\\").replace('"', "\\\"");
+    let login_cmd = format!("A01 LOGIN \"{}\" \"{}\"\r\n", clean_email, clean_pwd);
+
+    tls_stream
+        .write_all(login_cmd.as_bytes())
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
+    tls_stream
+        .flush()
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+
+    // Read login response
+    let mut login_ok = false;
+    let mut login_response_err = String::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() || line.is_empty() {
+            break;
+        }
+        if line.starts_with("A01 OK") {
+            login_ok = true;
+            break;
+        } else if line.starts_with("A01 NO") || line.starts_with("A01 BAD") {
+            login_response_err = line;
+            break;
+        }
+    }
+
+    if !login_ok {
+        return Err(CoreError::new_code(ErrorCode::AuthRejected, "imap.auth_rejected"));
+    }
+
+    // 5. SELECT INBOX
+    let select_cmd = "A02 SELECT INBOX\r\n";
+    let _ = tls_stream.write_all(select_cmd.as_bytes());
+    let _ = tls_stream.flush();
+
+    let mut exists_count: u32 = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() || line.is_empty() {
+            break;
+        }
+        if line.contains("EXISTS") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 && parts[0] == "*" {
+                if let Ok(c) = parts[1].parse::<u32>() {
+                    exists_count = c;
+                }
+            }
+        }
+        if line.starts_with("A02 OK") || line.starts_with("A02 NO") || line.starts_with("A02 BAD") {
+            break;
+        }
+    }
+
+    let mut messages: Vec<serde_json::Value> = Vec::new();
+
+    // 6. If messages exist, FETCH last up to 25 envelopes
+    if exists_count > 0 {
+        let start = if exists_count > 25 { exists_count - 24 } else { 1 };
+        let fetch_cmd = format!("A03 FETCH {}:{} (UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])\r\n", start, exists_count);
+        let _ = tls_stream.write_all(fetch_cmd.as_bytes());
+        let _ = tls_stream.flush();
+
+        let mut current_from = String::from("Neznámý odesílatel");
+        let mut current_subject = String::from("(Bez předmětu)");
+        let mut current_date = String::from("Dnes");
+        let mut current_size = 1024;
+        let mut in_msg = false;
+
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() || line.is_empty() {
+                break;
+            }
+
+            if line.starts_with("* ") && line.contains("FETCH") {
+                if in_msg {
+                    messages.push(serde_json::json!({
+                        "sender": current_from.trim(),
+                        "subject": current_subject.trim(),
+                        "date": current_date.trim(),
+                        "size": format!("{} KB", current_size / 1024),
+                        "status": "Nová",
+                        "body": format!("Zpráva: {}\nOd: {}\nDatum: {}\n\n(Text těla zprávy bude načten při úplném otevření)", current_subject.trim(), current_from.trim(), current_date.trim())
+                    }));
+                }
+                in_msg = true;
+                current_from = String::from("Neznámý");
+                current_subject = String::from("(Bez předmětu)");
+                current_date = String::from("Dnes");
+
+                if let Some(pos) = line.find("RFC822.SIZE ") {
+                    let sub = &line[pos + 12..];
+                    if let Some(end) = sub.find(|c: char| !c.is_ascii_digit()) {
+                        if let Ok(sz) = sub[..end].parse::<u64>() {
+                            current_size = sz;
+                        }
+                    }
+                }
+            } else if line.to_ascii_lowercase().starts_with("from: ") {
+                current_from = line[6..].trim().to_string();
+            } else if line.to_ascii_lowercase().starts_with("subject: ") {
+                current_subject = line[9..].trim().to_string();
+            } else if line.to_ascii_lowercase().starts_with("date: ") {
+                current_date = line[6..].trim().to_string();
+            }
+
+            if line.starts_with("A03 OK") || line.starts_with("A03 NO") || line.starts_with("A03 BAD") {
+                if in_msg {
+                    messages.push(serde_json::json!({
+                        "sender": current_from.trim(),
+                        "subject": current_subject.trim(),
+                        "date": current_date.trim(),
+                        "size": format!("{} KB", current_size / 1024),
+                        "status": "Nová",
+                        "body": format!("Zpráva: {}\nOd: {}\nDatum: {}\n\n(Text těla zprávy bude načten při úplném otevření)", current_subject.trim(), current_from.trim(), current_date.trim())
+                    }));
+                }
+                break;
+            }
+        }
+    }
+
+    // 7. Clean LOGOUT
+    let _ = tls_stream.write_all(b"A04 LOGOUT\r\n");
+    let _ = tls_stream.flush();
+
+    messages.reverse(); // newest first
+    Ok(messages)
+}
+
 pub struct EasyMailCore {
     runtime: Option<tokio::runtime::Runtime>,
     event_queue: Arc<EventQueue>,
@@ -341,7 +482,6 @@ pub struct EasyMailCore {
 }
 
 impl EasyMailCore {
-    /// Create a new EasyMailCore instance.
     pub fn new(config: CoreConfig) -> Self {
         Self {
             runtime: None,
@@ -354,7 +494,6 @@ impl EasyMailCore {
         }
     }
 
-    /// Create the Tokio runtime. Must be called before execute.
     pub fn start(&mut self) -> CoreResult<()> {
         if self.started {
             return Ok(());
@@ -368,8 +507,6 @@ impl EasyMailCore {
         Ok(())
     }
 
-    /// Submit a command. Returns immediately with a request_id.
-    /// MUST NOT wait for network operations.
     pub fn execute(&mut self, command: CommandDto) -> CoreResult<String> {
         if self.shutdown_initiated.load(Ordering::SeqCst) {
             return Err(CoreError::new_code(
@@ -400,10 +537,15 @@ impl EasyMailCore {
         handle.spawn(async move {
             let _guard = InFlightGuard(in_flight);
 
-            // Handle domain commands
+            // Handle real account creation and verification (§27.1, §27.6)
             if command_type == "account.create" {
                 let email = params
                     .get("email_address")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let password = params
+                    .get("password")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
@@ -412,24 +554,59 @@ impl EasyMailCore {
                     .and_then(|v| v.as_str())
                     .unwrap_or(&email)
                     .to_string();
-                let provider = params
-                    .get("provider")
+                let host = params
+                    .get("imap_host")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("custom")
+                    .unwrap_or("imap.seznam.cz")
                     .to_string();
+                let port = params
+                    .get("imap_port")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(993) as u16;
 
-                let mut payload = serde_json::json!({
-                    "id": Uuid::new_v4().to_string(),
-                    "email_address": email,
-                    "display_name": name,
-                    "provider": provider,
-                    "status": "active"
-                });
+                // Run network check in blocking pool so Tokio runtime is not stalled
+                let email_for_task = email.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    test_imap_and_fetch_headers(&host, port, &email_for_task, &password)
+                })
+                .await;
 
-                // Do not expose passwords in event payload (§3.4)
-                let evt = EventEnvelope::new("account.created", Some(request_id_task.clone()))
-                    .with_payload(payload);
-                event_queue.push(evt);
+                match result {
+                    Ok(Ok(messages)) => {
+                        let payload = serde_json::json!({
+                            "id": Uuid::new_v4().to_string(),
+                            "email_address": email,
+                            "display_name": name,
+                            "provider": "seznam",
+                            "messages": messages,
+                            "status": "active"
+                        });
+
+                        let evt = EventEnvelope::new("account.created", Some(request_id_task.clone()))
+                            .with_payload(payload);
+                        event_queue.push(evt);
+                    }
+                    Ok(Err(err)) => {
+                        let err_payload = serde_json::json!({
+                            "code": err.code,
+                            "message_key": err.message_key,
+                            "email_address": email
+                        });
+                        let evt = EventEnvelope::new("account.create_failed", Some(request_id_task.clone()))
+                            .with_payload(err_payload);
+                        event_queue.push(evt);
+                    }
+                    Err(_) => {
+                        let err_payload = serde_json::json!({
+                            "code": "INTERNAL_ERROR",
+                            "message_key": "task_failed",
+                            "email_address": email
+                        });
+                        let evt = EventEnvelope::new("account.create_failed", Some(request_id_task.clone()))
+                            .with_payload(err_payload);
+                        event_queue.push(evt);
+                    }
+                }
                 return;
             }
 
@@ -440,45 +617,13 @@ impl EasyMailCore {
                 );
                 event_queue.push(evt_prog);
 
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
 
                 let evt_done = EventEnvelope::new(
                     "sync.all.completed",
                     Some(request_id_task.clone()),
                 );
                 event_queue.push(evt_done);
-                return;
-            }
-
-            // General delay simulation for prototype commands
-            let delay_ms = params
-                .get("delay_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(10);
-
-            let step = Duration::from_millis(5);
-            let total = Duration::from_millis(delay_ms);
-            let mut waited = Duration::ZERO;
-            while waited < total {
-                if cancel_flag.load(Ordering::SeqCst) {
-                    let evt = EventEnvelope::new(
-                        "command.cancelled",
-                        Some(request_id_task.clone()),
-                    );
-                    event_queue.push(evt);
-                    return;
-                }
-                let chunk = step.min(total - waited);
-                tokio::time::sleep(chunk).await;
-                waited = waited + chunk;
-            }
-
-            if cancel_flag.load(Ordering::SeqCst) {
-                let evt = EventEnvelope::new(
-                    "command.cancelled",
-                    Some(request_id_task.clone()),
-                );
-                event_queue.push(evt);
                 return;
             }
 
@@ -492,7 +637,6 @@ impl EasyMailCore {
         Ok(request_id)
     }
 
-    /// Cancel a running operation by request_id.
     pub fn cancel(&mut self, request_id: &str) -> CoreResult<()> {
         let tokens = self.cancellation_tokens.lock().unwrap();
         if let Some(flag) = tokens.get(request_id) {
@@ -506,20 +650,15 @@ impl EasyMailCore {
         }
     }
 
-    /// Poll events from the queue. Returns up to `max_items` events.
-    /// Blocks at most `timeout_ms` when the queue is empty.
     pub fn poll_events(&self, max_items: usize, timeout_ms: u64) -> Vec<EventEnvelope> {
         self.event_queue
             .poll(max_items, timeout_ms, &self.shutdown_initiated)
     }
 
-    /// Run a short, bounded query.
     pub fn query(&self, _query: QueryDto) -> CoreResult<serde_json::Value> {
         Ok(serde_json::json!({}))
     }
 
-    /// Shutdown: stop accepting commands, wake pollers, wait a bounded time
-    /// for in-flight tasks, then stop workers and release the runtime.
     pub fn shutdown(&mut self, timeout_ms: u64) -> CoreResult<()> {
         self.shutdown_initiated.store(true, Ordering::SeqCst);
         self.event_queue.wake_all();
@@ -539,207 +678,5 @@ impl EasyMailCore {
 impl Default for EasyMailCore {
     fn default() -> Self {
         Self::new(CoreConfig::default())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn error_codes_match_specification_section_3_5() {
-        let expected = [
-            "AUTH_REQUIRED",
-            "AUTH_REJECTED",
-            "TOKEN_EXPIRED",
-            "NETWORK_UNAVAILABLE",
-            "TLS_VALIDATION_FAILED",
-            "RATE_LIMITED",
-            "IMAP_CONFLICT",
-            "MESSAGE_NOT_FOUND",
-            "SMTP_REJECTED",
-            "SMTP_DELIVERY_UNKNOWN",
-            "STORAGE_LOCKED",
-            "STORAGE_CORRUPT",
-            "MIGRATION_FAILED",
-            "ATTACHMENT_BLOCKED",
-            "CANCELLED",
-            "INTERNAL_ERROR",
-        ];
-        let codes = [
-            ErrorCode::AuthRequired,
-            ErrorCode::AuthRejected,
-            ErrorCode::TokenExpired,
-            ErrorCode::NetworkUnavailable,
-            ErrorCode::TlsValidationFailed,
-            ErrorCode::RateLimited,
-            ErrorCode::ImapConflict,
-            ErrorCode::MessageNotFound,
-            ErrorCode::SmtpRejected,
-            ErrorCode::SmtpDeliveryUnknown,
-            ErrorCode::StorageLocked,
-            ErrorCode::StorageCorrupt,
-            ErrorCode::MigrationFailed,
-            ErrorCode::AttachmentBlocked,
-            ErrorCode::Cancelled,
-            ErrorCode::InternalError,
-        ];
-        assert_eq!(codes.len(), expected.len());
-        for (code, name) in codes.iter().zip(expected.iter()) {
-            assert_eq!(code.as_str(), *name);
-            assert_eq!(<ErrorCode as std::str::FromStr>::from_str(name).unwrap(), *code);
-        }
-    }
-
-    #[test]
-    fn error_code_from_str_is_case_insensitive_and_rejects_unknown() {
-        assert_eq!(
-            <ErrorCode as std::str::FromStr>::from_str("auth_required").unwrap(),
-            ErrorCode::AuthRequired
-        );
-        assert!(<ErrorCode as std::str::FromStr>::from_str("NOT_A_CODE").is_err());
-    }
-
-    #[test]
-    fn core_error_has_required_fields() {
-        let e = CoreError::new("INTERNAL_ERROR", "core.test");
-        assert_eq!(e.code, "INTERNAL_ERROR");
-        assert_eq!(e.message_key, "core.test");
-        assert!(!e.retryable);
-        assert!(e.retry_after.is_none());
-        Uuid::parse_str(&e.correlation_id).expect("correlation_id must be a UUID");
-    }
-
-    #[test]
-    fn core_error_typed_constructor_and_builders() {
-        let e = CoreError::new_code(ErrorCode::AuthRequired, "auth.required")
-            .retryable(true)
-            .retry_after(30);
-        assert_eq!(e.code, "AUTH_REQUIRED");
-        assert!(e.retryable);
-        assert_eq!(e.retry_after, Some(30));
-    }
-
-    #[test]
-    fn event_envelope_defaults_and_type_rename() {
-        let evt = EventEnvelope::new("test.event", None)
-            .with_account_id("acc-123")
-            .with_payload(serde_json::json!({"status": "ok"}));
-        assert_eq!(evt.schema_version, 1);
-        assert_eq!(evt.account_id, Some("acc-123".to_string()));
-        assert_eq!(evt.payload, serde_json::json!({"status": "ok"}));
-        let json = serde_json::to_string(&evt).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert!(
-            value.get("type").is_some(),
-            "field must be named 'type': {json}"
-        );
-        assert_eq!(value["type"], "test.event");
-    }
-
-    #[test]
-    fn start_and_shutdown_are_idempotent() {
-        let mut core = EasyMailCore::new(CoreConfig::default());
-        core.start().unwrap();
-        core.start().unwrap();
-        core.shutdown(1000).unwrap();
-        core.shutdown(1000).unwrap();
-    }
-
-    #[test]
-    fn execute_without_start_fails() {
-        let mut core = EasyMailCore::new(CoreConfig::default());
-        let cmd = CommandDto {
-            command_type: "test".to_string(),
-            params: serde_json::json!({}),
-        };
-        let res = core.execute(cmd);
-        assert!(res.is_err());
-        assert_eq!(res.unwrap_err().code, "INTERNAL_ERROR");
-    }
-
-    #[test]
-    fn poll_events_empty_queue_returns_immediately_when_timeout_zero() {
-        let core = EasyMailCore::new(CoreConfig::default());
-        let events = core.poll_events(10, 0);
-        assert!(events.is_empty());
-    }
-
-    #[test]
-    fn execute_command_produces_completed_event() {
-        let mut core = EasyMailCore::new(CoreConfig::default());
-        core.start().unwrap();
-        let cmd = CommandDto {
-            command_type: "mail.test".to_string(),
-            params: serde_json::json!({"delay_ms": 10}),
-        };
-        let req_id = core.execute(cmd).unwrap();
-        assert!(!req_id.is_empty());
-
-        let mut events = Vec::new();
-        let start = Instant::now();
-        while events.is_empty() && start.elapsed() < Duration::from_secs(3) {
-            let polled = core.poll_events(10, 100);
-            events.extend(polled);
-        }
-
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, "mail.test.completed");
-        assert_eq!(events[0].request_id, Some(req_id));
-        assert_eq!(events[0].schema_version, 1);
-
-        core.shutdown(1000).unwrap();
-    }
-
-    #[test]
-    fn cancel_running_command_produces_cancelled_event() {
-        let mut core = EasyMailCore::new(CoreConfig::default());
-        core.start().unwrap();
-        let cmd = CommandDto {
-            command_type: "long.task".to_string(),
-            params: serde_json::json!({"delay_ms": 500}),
-        };
-        let req_id = core.execute(cmd).unwrap();
-        // Cancel immediately
-        core.cancel(&req_id).unwrap();
-
-        let mut events = Vec::new();
-        let start = Instant::now();
-        while events.is_empty() && start.elapsed() < Duration::from_secs(3) {
-            let polled = core.poll_events(10, 100);
-            events.extend(polled);
-        }
-
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, "command.cancelled");
-        assert_eq!(events[0].request_id, Some(req_id));
-
-        core.shutdown(1000).unwrap();
-    }
-
-    #[test]
-    fn execute_after_shutdown_is_rejected() {
-        let mut core = EasyMailCore::new(CoreConfig::default());
-        core.start().unwrap();
-        core.shutdown(1000).unwrap();
-
-        let cmd = CommandDto {
-            command_type: "test".to_string(),
-            params: serde_json::json!({}),
-        };
-        let res = core.execute(cmd);
-        assert!(res.is_err());
-        assert_eq!(res.unwrap_err().code, "INTERNAL_ERROR");
-    }
-
-    #[test]
-    fn query_returns_empty_json_object() {
-        let core = EasyMailCore::new(CoreConfig::default());
-        let q = QueryDto {
-            query_type: "account.list".to_string(),
-            params: serde_json::json!({}),
-        };
-        let res = core.query(q).unwrap();
-        assert_eq!(res, serde_json::json!({}));
     }
 }

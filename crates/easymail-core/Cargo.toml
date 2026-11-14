@@ -10,6 +10,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-
-# Poznámka: verze závislostí budou zpřesněny v Cargo.lock po ověření prototypu.
-# Specifikace zakazuje vymýšlet patch verze.
+native-tls = "0.2"

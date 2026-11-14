@@ -81,9 +81,10 @@ class EasyMailMainWindow(wx.Frame):
         self.list_messages.InsertColumn(0, "Stav", width=80)
         self.list_messages.InsertColumn(1, "Odesílatel", width=180)
         self.list_messages.InsertColumn(2, "Předmět", width=300)
-        self.list_messages.InsertColumn(3, "Datum", width=120)
+        self.list_messages.InsertColumn(3, "Datum", width=140)
         self.list_messages.InsertColumn(4, "Velikost", width=80)
         self.list_messages.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_message_selected)
+        self.list_messages.Bind(wx.EVT_LIST_ITEM_FOCUSED, self.on_message_selected)
 
         # Pane 3: Message preview
         self.preview_panel = wx.Panel(self.splitter_vertical, style=wx.BORDER_THEME)
@@ -107,7 +108,7 @@ class EasyMailMainWindow(wx.Frame):
 
         self.preview_visible = True
 
-    def _setup_shortcuts(self) -> None:
+    def _setup_shortcuts() -> None:
         """Register accelerators for Ctrl+1, Ctrl+2, Ctrl+3, F8, etc. (§10.1)."""
         accel_entries = [
             (wx.ACCEL_CTRL, ord("1"), wx.NewIdRef()),
@@ -154,8 +155,36 @@ class EasyMailMainWindow(wx.Frame):
 
         if event_type == "account.created":
             email = payload.get("email_address", "Nový účet")
-            self.SetStatusText(f"Účet {email} byl úspěšně přidán", 0)
+            self.SetStatusText(f"Účet {email} byl úspěšně připojen a ověřen", 0)
             self._add_account_to_tree(payload)
+
+            # Load downloaded messages if any
+            inbox_msgs = payload.get("messages", [])
+            if inbox_msgs:
+                self.messages = inbox_msgs
+                self._populate_message_list()
+                self.SetStatusText(f"Načteno {len(self.messages)} zpráv ze schránky", 0)
+
+        elif event_type == "account.create_failed":
+            code = payload.get("code", "AUTH_REJECTED")
+            email = payload.get("email_address", "")
+            if code == "AUTH_REJECTED":
+                msg = (
+                    f"Přihlášení k účtu {email} selhalo.\n\n"
+                    "Server odmítl přihlašovací údaje. Pokud používáte Seznam.cz, "
+                    "ujistěte se, že zadáváte 'Heslo pro poštovní aplikace' vygenerované v nastavení Seznamu, "
+                    "a nikoli vaše běžné webové heslo."
+                )
+            elif code == "NETWORK_UNAVAILABLE":
+                msg = f"K serveru účtu {email} se nepodařilo připojit. Zkontrolujte připojení k internetu."
+            elif code == "TLS_VALIDATION_FAILED":
+                msg = f"Chyba zabezpečeného TLS spojení se serverem pro účet {email}."
+            else:
+                msg = f"Chyba při nastavování účtu {email} ({code})."
+
+            self.SetStatusText(f"Chyba přihlášení: {code}", 0)
+            wx.MessageBox(msg, "Chyba ověření účtu", wx.OK | wx.ICON_ERROR, self)
+
         elif event_type == "message.sync.progress":
             self.SetStatusText("Probíhá synchronizace pošty...", 0)
         elif event_type.endswith(".completed"):
@@ -176,6 +205,20 @@ class EasyMailMainWindow(wx.Frame):
 
         self.tree_folders.Expand(acct_node)
 
+    def _populate_message_list(self) -> None:
+        """Populate the message list control with current messages."""
+        self.list_messages.DeleteAllItems()
+        for idx, m in enumerate(self.messages):
+            index = self.list_messages.InsertItem(idx, m.get("status", "Nová"))
+            self.list_messages.SetItem(index, 1, m.get("sender", ""))
+            self.list_messages.SetItem(index, 2, m.get("subject", ""))
+            self.list_messages.SetItem(index, 3, m.get("date", ""))
+            self.list_messages.SetItem(index, 4, m.get("size", ""))
+
+        if self.messages:
+            self.list_messages.Select(0)
+            self.list_messages.Focus(0)
+
     def on_folder_selected(self, event: wx.TreeEvent) -> None:
         """User selected a folder in the folder tree."""
         item = event.GetItem()
@@ -184,22 +227,21 @@ class EasyMailMainWindow(wx.Frame):
         folder_name = self.tree_folders.GetItemText(item)
         self.SetStatusText(f"Složka: {folder_name}", 0)
 
-        # Clear message list and preview
-        self.list_messages.DeleteAllItems()
-        self.txt_preview.Clear()
-
-        # If it's Inbox, display ready status
         if folder_name == "Doručená pošta":
-            self.SetStatusText("Doručená pošta připravena", 0)
+            self._populate_message_list()
+            self.SetStatusText(f"Doručená pošta ({len(self.messages)} zpráv)", 0)
+        else:
+            self.list_messages.DeleteAllItems()
+            self.txt_preview.Clear()
 
-    def on_message_selected(self, event: wx.ListEvent) -> None:
+    def on_message_selected(self, event: Any) -> None:
         """User selected a message row in the message list."""
         idx = event.GetIndex()
         if 0 <= idx < len(self.messages):
             msg = self.messages[idx]
             body = msg.get("body", "Text zprávy není k dispozici.")
             self.txt_preview.SetValue(body)
-            self.SetStatusText(f"Zobrazena zpráva: {msg.get('subject', '')}", 0)
+            self.SetStatusText(f"Zpráva: {msg.get('subject', '')} od {msg.get('sender', '')}", 0)
 
     def focus_folders(self) -> None:
         self.tree_folders.SetFocus()
@@ -245,18 +287,19 @@ class EasyMailMainWindow(wx.Frame):
         try:
             if dlg.ShowModal() == wx.ID_OK and dlg.account_data:
                 data = dlg.account_data
+                self.SetStatusText(f"Ověřuji a připojuji účet {data['email_address']}...", 0)
                 if self.core:
                     try:
                         self.core.execute("account.create", json.dumps(data))
                     except Exception as e:
                         wx.MessageBox(
-                            f"Nepodařilo se přidat účet:\n{e}",
+                            f"Nepodařilo se odeslat požadavek na připojení účtu:\n{e}",
                             "Chyba",
                             wx.OK | wx.ICON_ERROR,
                         )
                 else:
                     self._add_account_to_tree(data)
-                    self.SetStatusText(f"Účet {data['email_address']} byl přidán", 0)
+                    self.SetStatusText(f"Účet {data['email_address']} byl přidán (offline režim)", 0)
         finally:
             dlg.Destroy()
 
