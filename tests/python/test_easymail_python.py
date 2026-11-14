@@ -42,6 +42,12 @@ def test_facade_exposes_core_and_event_classes():
     assert hasattr(em, "EventEnvelopePy")
 
 
+def test_constructor_accepts_database_path():
+    core = em.EasyMailCorePy(":memory:")
+    core.start()
+    core.shutdown(1000)
+
+
 def test_execute_delivers_event_with_matching_request_id():
     core = em.EasyMailCorePy()
     try:
@@ -60,12 +66,47 @@ def test_execute_delivers_event_with_matching_request_id():
         core.shutdown(1000)
 
 
+def test_execute_accepts_params_json():
+    core = em.EasyMailCorePy()
+    try:
+        core.start()
+        request_id = core.execute("test.ping", '{"delay_ms": 10}')
+        evt = wait_for_event(core, request_id)
+        assert evt is not None
+        assert evt.event_type == "test.ping.completed"
+    finally:
+        core.shutdown(1000)
+
+
+def test_execute_invalid_params_json_raises_value_error():
+    core = em.EasyMailCorePy()
+    try:
+        core.start()
+        with pytest.raises(ValueError):
+            core.execute("test.ping", "{not json")
+    finally:
+        core.shutdown(1000)
+
+
 def test_cancel_known_request_succeeds():
     core = em.EasyMailCorePy()
     try:
         core.start()
         request_id = core.execute("test.ping")
         core.cancel(request_id)  # must not raise
+    finally:
+        core.shutdown(1000)
+
+
+def test_cancel_before_completion_emits_cancelled_event():
+    core = em.EasyMailCorePy()
+    try:
+        core.start()
+        request_id = core.execute("test.slow", '{"delay_ms": 5000}')
+        core.cancel(request_id)
+        evt = wait_for_event(core, request_id)
+        assert evt is not None, "expected an event for the cancelled request"
+        assert evt.event_type == "command.cancelled"
     finally:
         core.shutdown(1000)
 
@@ -84,6 +125,30 @@ def test_cancel_unknown_request_raises():
         core.shutdown(1000)
 
 
+def test_error_carries_stable_code_and_fields():
+    core = em.EasyMailCorePy()
+    core.start()
+    core.shutdown(1000)
+    with pytest.raises(RuntimeError) as excinfo:
+        core.execute("test.ping")
+    err = excinfo.value
+    assert err.code == "INTERNAL_ERROR"
+    assert err.message_key == "core.shutdown_in_progress"
+    assert err.retryable is False
+    assert err.correlation_id
+
+
+def test_cancel_unknown_request_error_has_code():
+    core = em.EasyMailCorePy()
+    try:
+        core.start()
+        with pytest.raises(RuntimeError) as excinfo:
+            core.cancel("nonexistent")
+        assert excinfo.value.code == "INTERNAL_ERROR"
+    finally:
+        core.shutdown(1000)
+
+
 def test_execute_after_shutdown_raises():
     core = em.EasyMailCorePy()
     core.start()
@@ -94,6 +159,16 @@ def test_execute_after_shutdown_raises():
         pass
     else:
         raise AssertionError("execute after shutdown must raise")
+
+
+def test_shutdown_completes_within_bounded_time():
+    core = em.EasyMailCorePy()
+    core.start()
+    core.execute("test.ping", '{"delay_ms": 200}')
+    start = time.monotonic()
+    core.shutdown(1000)
+    elapsed = time.monotonic() - start
+    assert elapsed < 1.0, f"shutdown must stay bounded; took {elapsed:.3f}s"
 
 
 def test_events_contain_no_secrets():

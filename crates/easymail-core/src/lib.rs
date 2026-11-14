@@ -1,24 +1,23 @@
 //! EasyMail core — application and domain logic.
 //!
-//! Stage 0 prototype: proves safe event delivery and shutdown
-//! per specification sections 3.2–3.4.
+//! Stage 1 slice: FFI facade and core runtime per specification section 3.
 //!
 //! # Design notes
 //! - `std::sync::Mutex` is used for the event queue because locks are
 //!   never held across `.await` points.
 //! - `execute` takes `&mut self` in this prototype. Production will use
 //!   interior mutability to allow concurrent submission from multiple threads.
-//! - `shutdown` drops the Tokio runtime. Production will need graceful
-//!   shutdown with bounded wait for in-flight tasks.
-//! - `poll_events` ignores `timeout_ms` in this prototype. Production will
-//!   block up to the timeout waiting for events.
+//! - `poll_events` blocks at most `timeout_ms` when the queue is empty;
+//!   `timeout_ms == 0` returns immediately.
+//! - `shutdown` stops accepting commands, waits a bounded time for in-flight
+//!   tasks, then drops the runtime. Production adds persistence and flush.
 
 #![deny(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -58,6 +57,80 @@ impl EventEnvelope {
     }
 }
 
+/// Stable error codes — specification section 3.5.
+///
+/// The UI MUST NOT make decisions by comparing free-form error text;
+/// it compares this code and uses `message_key` for localization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ErrorCode {
+    AuthRequired,
+    AuthRejected,
+    TokenExpired,
+    NetworkUnavailable,
+    TlsValidationFailed,
+    RateLimited,
+    ImapConflict,
+    MessageNotFound,
+    SmtpRejected,
+    SmtpDeliveryUnknown,
+    StorageLocked,
+    StorageCorrupt,
+    MigrationFailed,
+    AttachmentBlocked,
+    Cancelled,
+    InternalError,
+}
+
+impl ErrorCode {
+    /// Canonical uppercase code string as required by specification section 3.5.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::AuthRequired => "AUTH_REQUIRED",
+            ErrorCode::AuthRejected => "AUTH_REJECTED",
+            ErrorCode::TokenExpired => "TOKEN_EXPIRED",
+            ErrorCode::NetworkUnavailable => "NETWORK_UNAVAILABLE",
+            ErrorCode::TlsValidationFailed => "TLS_VALIDATION_FAILED",
+            ErrorCode::RateLimited => "RATE_LIMITED",
+            ErrorCode::ImapConflict => "IMAP_CONFLICT",
+            ErrorCode::MessageNotFound => "MESSAGE_NOT_FOUND",
+            ErrorCode::SmtpRejected => "SMTP_REJECTED",
+            ErrorCode::SmtpDeliveryUnknown => "SMTP_DELIVERY_UNKNOWN",
+            ErrorCode::StorageLocked => "STORAGE_LOCKED",
+            ErrorCode::StorageCorrupt => "STORAGE_CORRUPT",
+            ErrorCode::MigrationFailed => "MIGRATION_FAILED",
+            ErrorCode::AttachmentBlocked => "ATTACHMENT_BLOCKED",
+            ErrorCode::Cancelled => "CANCELLED",
+            ErrorCode::InternalError => "INTERNAL_ERROR",
+        }
+    }
+}
+
+impl std::str::FromStr for ErrorCode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_uppercase().as_str() {
+            "AUTH_REQUIRED" => Ok(Self::AuthRequired),
+            "AUTH_REJECTED" => Ok(Self::AuthRejected),
+            "TOKEN_EXPIRED" => Ok(Self::TokenExpired),
+            "NETWORK_UNAVAILABLE" => Ok(Self::NetworkUnavailable),
+            "TLS_VALIDATION_FAILED" => Ok(Self::TlsValidationFailed),
+            "RATE_LIMITED" => Ok(Self::RateLimited),
+            "IMAP_CONFLICT" => Ok(Self::ImapConflict),
+            "MESSAGE_NOT_FOUND" => Ok(Self::MessageNotFound),
+            "SMTP_REJECTED" => Ok(Self::SmtpRejected),
+            "SMTP_DELIVERY_UNKNOWN" => Ok(Self::SmtpDeliveryUnknown),
+            "STORAGE_LOCKED" => Ok(Self::StorageLocked),
+            "STORAGE_CORRUPT" => Ok(Self::StorageCorrupt),
+            "MIGRATION_FAILED" => Ok(Self::MigrationFailed),
+            "ATTACHMENT_BLOCKED" => Ok(Self::AttachmentBlocked),
+            "CANCELLED" => Ok(Self::Cancelled),
+            "INTERNAL_ERROR" => Ok(Self::InternalError),
+            _ => Err(format!("unknown error code: {s}")),
+        }
+    }
+}
+
 /// Error model — specification section 3.5.
 ///
 /// Errors contain a stable `code`, localization key `message_key`,
@@ -83,6 +156,23 @@ impl CoreError {
             correlation_id: Uuid::new_v4().to_string(),
         }
     }
+
+    /// Create a new error from a typed specification error code.
+    pub fn new_code(code: ErrorCode, message_key: &str) -> Self {
+        Self::new(code.as_str(), message_key)
+    }
+
+    /// Set whether the operation may be retried safely.
+    pub fn retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    /// Set the minimum number of seconds to wait before retrying.
+    pub fn retry_after(mut self, secs: u64) -> Self {
+        self.retry_after = Some(secs);
+        self
+    }
 }
 
 /// Result type used across the facade.
@@ -90,7 +180,7 @@ pub type CoreResult<T> = Result<T, CoreError>;
 
 /// Configuration for EasyMailCore.
 ///
-/// Stage 0: minimal. Will be expanded in later stages.
+/// Stage 1: minimal. Will be expanded in later stages.
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
     /// Path to the encrypted database.
@@ -105,15 +195,134 @@ impl Default for CoreConfig {
     }
 }
 
+/// Thread-safe event queue with bounded wait on poll (section 3.2).
+struct EventQueue {
+    queue: Mutex<VecDeque<EventEnvelope>>,
+    notify: Condvar,
+}
+
+impl EventQueue {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn push(&self, evt: EventEnvelope) {
+        let mut q = self.queue.lock().unwrap();
+        q.push_back(evt);
+        self.notify.notify_one();
+    }
+
+    /// Returns up to `max_items` events. When the queue is empty, blocks at
+    /// most `timeout_ms`; `timeout_ms == 0` returns immediately. After shutdown
+    /// already-delivered events are still returned, but empty polls do not wait.
+    fn poll(
+        &self,
+        max_items: usize,
+        timeout_ms: u64,
+        shutdown: &AtomicBool,
+    ) -> Vec<EventEnvelope> {
+        if max_items == 0 {
+            return Vec::new();
+        }
+        let mut q = self.queue.lock().unwrap();
+        loop {
+            if let Some(evt) = q.pop_front() {
+                let mut result = vec![evt];
+                while result.len() < max_items {
+                    match q.pop_front() {
+                        Some(evt) => result.push(evt),
+                        None => break,
+                    }
+                }
+                return result;
+            }
+            if shutdown.load(Ordering::SeqCst) || timeout_ms == 0 {
+                return Vec::new();
+            }
+            let (guard, waited) = self
+                .notify
+                .wait_timeout(q, Duration::from_millis(timeout_ms))
+                .unwrap();
+            q = guard;
+            if waited.timed_out() {
+                return Vec::new();
+            }
+        }
+    }
+
+    fn wake_all(&self) {
+        self.notify.notify_all();
+    }
+}
+
+/// Tracks running tasks so shutdown can wait a bounded time for them.
+struct InFlight {
+    count: Mutex<usize>,
+    notify: Condvar,
+}
+
+impl InFlight {
+    fn new() -> Self {
+        Self {
+            count: Mutex::new(0),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn increment(&self) {
+        *self.count.lock().unwrap() += 1;
+    }
+
+    fn decrement(&self) {
+        let mut n = self.count.lock().unwrap();
+        *n -= 1;
+        self.notify.notify_all();
+    }
+
+    /// Wait until the count reaches zero or the timeout elapses.
+    fn wait_idle(&self, timeout_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut n = self.count.lock().unwrap();
+        while *n > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, waited) = self
+                .notify
+                .wait_timeout(n, deadline - now)
+                .unwrap();
+            n = guard;
+            if waited.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+/// RAII guard that decrements the in-flight counter when a task ends.
+struct InFlightGuard(Arc<InFlight>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.decrement();
+    }
+}
+
 /// The core application state.
 ///
-/// Owns the Tokio runtime, the event queue, and cancellation state.
-/// All operations are submitted with a unique `request_id` and results
-/// are delivered as events through a thread-safe queue.
+/// Owns the single long-lived Tokio runtime, the event queue, and
+/// cancellation state. All operations are submitted with a unique
+/// `request_id` and results are delivered as events through a
+/// thread-safe queue.
 pub struct EasyMailCore {
     runtime: Option<tokio::runtime::Runtime>,
-    event_queue: Arc<Mutex<VecDeque<EventEnvelope>>>,
+    event_queue: Arc<EventQueue>,
     cancellation_tokens: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    in_flight: Arc<InFlight>,
     shutdown_initiated: Arc<AtomicBool>,
     started: bool,
     _config: CoreConfig,
@@ -124,8 +333,9 @@ impl EasyMailCore {
     pub fn new(config: CoreConfig) -> Self {
         Self {
             runtime: None,
-            event_queue: Arc::new(Mutex::new(VecDeque::new())),
+            event_queue: Arc::new(EventQueue::new()),
             cancellation_tokens: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(InFlight::new()),
             shutdown_initiated: Arc::new(AtomicBool::new(false)),
             started: false,
             _config: config,
@@ -140,7 +350,7 @@ impl EasyMailCore {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .map_err(|_| CoreError::new("INTERNAL_ERROR", "core.start_failed"))?;
+            .map_err(|_| CoreError::new_code(ErrorCode::InternalError, "core.start_failed"))?;
         self.runtime = Some(runtime);
         self.started = true;
         Ok(())
@@ -150,13 +360,13 @@ impl EasyMailCore {
     /// MUST NOT wait for network operations.
     pub fn execute(&mut self, command: CommandDto) -> CoreResult<String> {
         if self.shutdown_initiated.load(Ordering::SeqCst) {
-            return Err(CoreError::new(
-                "INTERNAL_ERROR",
+            return Err(CoreError::new_code(
+                ErrorCode::InternalError,
                 "core.shutdown_in_progress",
             ));
         }
         let runtime = self.runtime.as_ref().ok_or_else(|| {
-            CoreError::new("INTERNAL_ERROR", "core.not_started")
+            CoreError::new_code(ErrorCode::InternalError, "core.not_started")
         })?;
 
         let request_id = Uuid::new_v4().to_string();
@@ -167,22 +377,49 @@ impl EasyMailCore {
             .insert(request_id.clone(), cancel_flag.clone());
 
         let event_queue = self.event_queue.clone();
+        let in_flight = self.in_flight.clone();
         let handle = runtime.handle().clone();
         let command_type = command.command_type.clone();
-        // Clone request_id for use inside the spawned task, so the
-        // original can still be returned to the caller below.
+        // Prototype-only knob: lets tests make the simulated work long enough
+        // to exercise cancellation deterministically.
+        let delay_ms = command
+            .params
+            .get("delay_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10);
+
+        self.in_flight.increment();
         let request_id_task = request_id.clone();
 
         handle.spawn(async move {
-            // Simulate async work. In production this would be IMAP/SMTP/etc.
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _guard = InFlightGuard(in_flight);
+
+            // Simulated async work. Production replaces this with the real
+            // command handler (IMAP, SMTP, storage, ...). Sleep in small steps
+            // so cancellation is observed promptly.
+            let step = Duration::from_millis(5);
+            let total = Duration::from_millis(delay_ms);
+            let mut waited = Duration::ZERO;
+            while waited < total {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    let evt = EventEnvelope::new(
+                        "command.cancelled",
+                        Some(request_id_task.clone()),
+                    );
+                    event_queue.push(evt);
+                    return;
+                }
+                let chunk = step.min(total - waited);
+                tokio::time::sleep(chunk).await;
+                waited = waited + chunk;
+            }
 
             if cancel_flag.load(Ordering::SeqCst) {
                 let evt = EventEnvelope::new(
                     "command.cancelled",
                     Some(request_id_task.clone()),
                 );
-                let _ = event_queue.lock().unwrap().push_back(evt);
+                event_queue.push(evt);
                 return;
             }
 
@@ -190,7 +427,7 @@ impl EasyMailCore {
                 format!("{}.completed", command_type),
                 Some(request_id_task.clone()),
             );
-            let _ = event_queue.lock().unwrap().push_back(evt);
+            event_queue.push(evt);
         });
 
         Ok(request_id)
@@ -203,28 +440,18 @@ impl EasyMailCore {
             flag.store(true, Ordering::SeqCst);
             Ok(())
         } else {
-            Err(CoreError::new(
-                "INTERNAL_ERROR",
+            Err(CoreError::new_code(
+                ErrorCode::InternalError,
                 "core.request_not_found",
             ))
         }
     }
 
     /// Poll events from the queue. Returns up to `max_items` events.
-    ///
-    /// Note: `timeout_ms` is accepted for interface compatibility but
-    /// ignored in this prototype. Production will block up to the timeout.
-    pub fn poll_events(&self, max_items: usize, _timeout_ms: u64) -> Vec<EventEnvelope> {
-        let mut queue = self.event_queue.lock().unwrap();
-        let mut result = Vec::new();
-        for _ in 0..max_items {
-            if let Some(evt) = queue.pop_front() {
-                result.push(evt);
-            } else {
-                break;
-            }
-        }
-        result
+    /// Blocks at most `timeout_ms` when the queue is empty.
+    pub fn poll_events(&self, max_items: usize, timeout_ms: u64) -> Vec<EventEnvelope> {
+        self.event_queue
+            .poll(max_items, timeout_ms, &self.shutdown_initiated)
     }
 
     /// Run a short, bounded query.
@@ -234,13 +461,12 @@ impl EasyMailCore {
         Ok(serde_json::json!({}))
     }
 
-    /// Shutdown: stop accepting commands, persist state, close connections,
-    /// flush DB, stop workers within bounded time.
-    ///
-    /// Note: this prototype drops the runtime. Production will need
-    /// graceful shutdown with bounded wait for in-flight tasks.
-    pub fn shutdown(&mut self, _timeout_ms: u64) -> CoreResult<()> {
+    /// Shutdown: stop accepting commands, wake pollers, wait a bounded time
+    /// for in-flight tasks, then stop workers and release the runtime.
+    pub fn shutdown(&mut self, timeout_ms: u64) -> CoreResult<()> {
         self.shutdown_initiated.store(true, Ordering::SeqCst);
+        self.event_queue.wake_all();
+        self.in_flight.wait_idle(timeout_ms);
 
         if let Some(rt) = self.runtime.take() {
             drop(rt);
@@ -256,5 +482,114 @@ impl EasyMailCore {
 impl Default for EasyMailCore {
     fn default() -> Self {
         Self::new(CoreConfig::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_codes_match_specification_section_3_5() {
+        let expected = [
+            "AUTH_REQUIRED",
+            "AUTH_REJECTED",
+            "TOKEN_EXPIRED",
+            "NETWORK_UNAVAILABLE",
+            "TLS_VALIDATION_FAILED",
+            "RATE_LIMITED",
+            "IMAP_CONFLICT",
+            "MESSAGE_NOT_FOUND",
+            "SMTP_REJECTED",
+            "SMTP_DELIVERY_UNKNOWN",
+            "STORAGE_LOCKED",
+            "STORAGE_CORRUPT",
+            "MIGRATION_FAILED",
+            "ATTACHMENT_BLOCKED",
+            "CANCELLED",
+            "INTERNAL_ERROR",
+        ];
+        let codes = [
+            ErrorCode::AuthRequired,
+            ErrorCode::AuthRejected,
+            ErrorCode::TokenExpired,
+            ErrorCode::NetworkUnavailable,
+            ErrorCode::TlsValidationFailed,
+            ErrorCode::RateLimited,
+            ErrorCode::ImapConflict,
+            ErrorCode::MessageNotFound,
+            ErrorCode::SmtpRejected,
+            ErrorCode::SmtpDeliveryUnknown,
+            ErrorCode::StorageLocked,
+            ErrorCode::StorageCorrupt,
+            ErrorCode::MigrationFailed,
+            ErrorCode::AttachmentBlocked,
+            ErrorCode::Cancelled,
+            ErrorCode::InternalError,
+        ];
+        assert_eq!(codes.len(), expected.len());
+        for (code, name) in codes.iter().zip(expected.iter()) {
+            assert_eq!(code.as_str(), *name);
+            assert_eq!(ErrorCode::from_str(name).unwrap(), *code);
+        }
+    }
+
+    #[test]
+    fn error_code_from_str_is_case_insensitive_and_rejects_unknown() {
+        assert_eq!(
+            ErrorCode::from_str("auth_required").unwrap(),
+            ErrorCode::AuthRequired
+        );
+        assert!(ErrorCode::from_str("NOT_A_CODE").is_err());
+    }
+
+    #[test]
+    fn core_error_has_required_fields() {
+        let e = CoreError::new("INTERNAL_ERROR", "core.test");
+        assert_eq!(e.code, "INTERNAL_ERROR");
+        assert_eq!(e.message_key, "core.test");
+        assert!(!e.retryable);
+        assert!(e.retry_after.is_none());
+        Uuid::parse_str(&e.correlation_id).expect("correlation_id must be a UUID");
+    }
+
+    #[test]
+    fn core_error_typed_constructor_and_builders() {
+        let e = CoreError::new_code(ErrorCode::AuthRequired, "auth.required")
+            .retryable(true)
+            .retry_after(30);
+        assert_eq!(e.code, "AUTH_REQUIRED");
+        assert!(e.retryable);
+        assert_eq!(e.retry_after, Some(30));
+    }
+
+    #[test]
+    fn event_envelope_defaults_and_type_rename() {
+        let evt = EventEnvelope::new("test.event", None);
+        assert_eq!(evt.schema_version, 1);
+        assert!(evt.account_id.is_none());
+        assert_eq!(evt.payload, serde_json::json!({}));
+        let json = serde_json::to_string(&evt).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            value.get("type").is_some(),
+            "field must be named 'type': {json}"
+        );
+    }
+
+    #[test]
+    fn start_and_shutdown_are_idempotent() {
+        let mut core = EasyMailCore::new(CoreConfig::default());
+        core.start().unwrap();
+        core.start().unwrap();
+        core.shutdown(1000).unwrap();
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn poll_events_empty_queue_returns_immediately_when_timeout_zero() {
+        let core = EasyMailCore::new(CoreConfig::default());
+        let events = core.poll_events(10, 0);
+        assert!(events.is_empty());
     }
 }

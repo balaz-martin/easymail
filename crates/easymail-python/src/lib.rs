@@ -4,9 +4,10 @@
 //! and events. Transfers DTOs, never internal Rust objects, database handles
 //! or wx references.
 //!
-//! Stage 0 prototype: proves safe event delivery and shutdown.
+//! Stage 1 slice: full facade per specification section 3.3, structured
+//! errors per section 3.5 (stable `code` attribute, never free-form text).
 
-use easymail_core::{CommandDto, CoreConfig, EasyMailCore, QueryDto};
+use easymail_core::{CommandDto, CoreConfig, CoreError, EasyMailCore, QueryDto};
 use pyo3::prelude::*;
 
 /// Python-facing event envelope.
@@ -43,6 +44,36 @@ impl From<easymail_core::EventEnvelope> for EventEnvelopePy {
     }
 }
 
+/// Convert a CoreError into a Python exception carrying the stable fields
+/// from specification section 3.5, so the UI never compares free-form text.
+fn core_error_to_pyerr(e: &CoreError) -> PyErr {
+    Python::with_gil(|py| {
+        let err = PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+            "{}: {}",
+            e.code, e.message_key
+        ));
+        let value = err.value(py);
+        let _ = value.setattr("code", e.code.as_str());
+        let _ = value.setattr("message_key", e.message_key.as_str());
+        let _ = value.setattr("retryable", e.retryable);
+        let _ = value.setattr("retry_after", e.retry_after);
+        let _ = value.setattr("correlation_id", e.correlation_id.as_str());
+        err
+    })
+}
+
+/// Parse optional JSON params; `None` means empty params.
+fn parse_params(params_json: Option<&str>) -> PyResult<serde_json::Value> {
+    match params_json {
+        Some(s) => serde_json::from_str(s).map_err(|_| {
+            PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "params_json must be a valid JSON value",
+            )
+        }),
+        None => Ok(serde_json::json!({})),
+    }
+}
+
 /// Python-facing facade for EasyMailCore.
 ///
 /// Interface contract per specification section 3.3:
@@ -61,38 +92,33 @@ pub struct EasyMailCorePy {
 #[pymethods]
 impl EasyMailCorePy {
     #[new]
-    fn new() -> Self {
+    #[pyo3(signature = (database_path = None))]
+    fn new(database_path: Option<String>) -> Self {
+        let config = match database_path {
+            Some(path) => CoreConfig { database_path: path },
+            None => CoreConfig::default(),
+        };
         Self {
-            inner: EasyMailCore::new(CoreConfig::default()),
+            inner: EasyMailCore::new(config),
         }
     }
 
     fn start(&mut self) -> PyResult<()> {
-        self.inner.start().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "{}: {}",
-                e.code, e.message_key
-            ))
-        })
+        self.inner.start().map_err(|e| core_error_to_pyerr(&e))
     }
 
-    fn execute(&mut self, command_type: String) -> PyResult<String> {
-        let cmd = CommandDto::new(command_type);
-        self.inner.execute(cmd).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "{}: {}",
-                e.code, e.message_key
-            ))
-        })
+    #[pyo3(signature = (command_type, params_json = None))]
+    fn execute(&mut self, command_type: String, params_json: Option<String>) -> PyResult<String> {
+        let params = parse_params(params_json.as_deref())?;
+        let cmd = CommandDto {
+            command_type,
+            params,
+        };
+        self.inner.execute(cmd).map_err(|e| core_error_to_pyerr(&e))
     }
 
     fn cancel(&mut self, request_id: String) -> PyResult<()> {
-        self.inner.cancel(&request_id).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "{}: {}",
-                e.code, e.message_key
-            ))
-        })
+        self.inner.cancel(&request_id).map_err(|e| core_error_to_pyerr(&e))
     }
 
     fn poll_events(&self, max_items: usize, timeout_ms: u64) -> Vec<EventEnvelopePy> {
@@ -103,24 +129,19 @@ impl EasyMailCorePy {
             .collect()
     }
 
-    fn query(&self, query_type: String) -> PyResult<String> {
-        let q = QueryDto::new(query_type);
-        let result = self.inner.query(q).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "{}: {}",
-                e.code, e.message_key
-            ))
-        })?;
+    #[pyo3(signature = (query_type, params_json = None))]
+    fn query(&self, query_type: String, params_json: Option<String>) -> PyResult<String> {
+        let params = parse_params(params_json.as_deref())?;
+        let q = QueryDto {
+            query_type,
+            params,
+        };
+        let result = self.inner.query(q).map_err(|e| core_error_to_pyerr(&e))?;
         Ok(result.to_string())
     }
 
     fn shutdown(&mut self, timeout_ms: u64) -> PyResult<()> {
-        self.inner.shutdown(timeout_ms).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "{}: {}",
-                e.code, e.message_key
-            ))
-        })
+        self.inner.shutdown(timeout_ms).map_err(|e| core_error_to_pyerr(&e))
     }
 }
 

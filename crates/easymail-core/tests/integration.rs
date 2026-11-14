@@ -1,4 +1,4 @@
-//! Integration tests for Stage 0: safe event delivery and shutdown.
+//! Integration tests for Stage 0/1: safe event delivery, cancellation and shutdown.
 
 use easymail_core::{CommandDto, CoreConfig, EasyMailCore, EventEnvelope, QueryDto};
 
@@ -152,4 +152,86 @@ fn test_query_returns_ok() {
     let result = core.query(q);
     assert!(result.is_ok(), "query should return Ok");
     core.shutdown(1000).unwrap();
+}
+
+#[test]
+fn test_cancel_before_completion_emits_cancelled_event() {
+    let mut core = EasyMailCore::new(CoreConfig::default());
+    core.start().unwrap();
+    let mut cmd = CommandDto::new("test.slow");
+    cmd.params = serde_json::json!({ "delay_ms": 5000 });
+    let request_id = core.execute(cmd).unwrap();
+    core.cancel(&request_id).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut found = None;
+    while std::time::Instant::now() < deadline {
+        for evt in core.poll_events(100, 0) {
+            if evt.request_id.as_deref() == Some(request_id.as_str()) {
+                found = Some(evt);
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let evt = found.expect("expected an event for the cancelled request");
+    assert_eq!(evt.event_type, "command.cancelled");
+    core.shutdown(1000).unwrap();
+}
+
+#[test]
+fn test_poll_events_blocks_until_event_or_timeout() {
+    let mut core = EasyMailCore::new(CoreConfig::default());
+    core.start().unwrap();
+    let start = std::time::Instant::now();
+    let events = core.poll_events(1, 100);
+    let elapsed = start.elapsed();
+    assert!(events.is_empty(), "queue is empty, expected no events");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(100),
+        "poll must wait for the timeout; waited {:?}",
+        elapsed
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(2000),
+        "poll must not hang; waited {:?}",
+        elapsed
+    );
+    core.shutdown(1000).unwrap();
+}
+
+#[test]
+fn test_shutdown_waits_for_in_flight_task() {
+    let mut core = EasyMailCore::new(CoreConfig::default());
+    core.start().unwrap();
+    let mut cmd = CommandDto::new("test.slow");
+    cmd.params = serde_json::json!({ "delay_ms": 200 });
+    let request_id = core.execute(cmd).unwrap();
+
+    let start = std::time::Instant::now();
+    core.shutdown(2000).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(2000),
+        "shutdown must stay bounded; took {:?}",
+        elapsed
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(150),
+        "shutdown must wait for in-flight task; took {:?}",
+        elapsed
+    );
+
+    // The task finished before the runtime was dropped, so its event survives.
+    let events = core.poll_events(100, 0);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.request_id.as_deref() == Some(request_id.as_str())),
+        "expected the in-flight task's event after shutdown"
+    );
 }
