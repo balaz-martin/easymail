@@ -168,6 +168,9 @@ impl EasyMailCore {
         let event_queue = self.event_queue.clone();
         let handle = runtime.handle().clone();
         let command_type = command.command_type.clone();
+        // Clone request_id for use inside the spawned task, so the
+        // original can still be returned to the caller below.
+        let request_id_task = request_id.clone();
 
         handle.spawn(async move {
             // Simulate async work. In production this would be IMAP/SMTP/etc.
@@ -176,7 +179,7 @@ impl EasyMailCore {
             if cancel_flag.load(Ordering::SeqCst) {
                 let evt = EventEnvelope::new(
                     "command.cancelled",
-                    Some(request_id.clone()),
+                    Some(request_id_task.clone()),
                 );
                 let _ = event_queue.lock().unwrap().push_back(evt);
                 return;
@@ -184,7 +187,7 @@ impl EasyMailCore {
 
             let evt = EventEnvelope::new(
                 format!("{}.completed", command_type),
-                Some(request_id.clone()),
+                Some(request_id_task.clone()),
             );
             let _ = event_queue.lock().unwrap().push_back(evt);
         });
