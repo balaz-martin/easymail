@@ -10,6 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -24,8 +25,12 @@ pub mod mime;
 pub mod outbox;
 
 pub use dto::{CommandDto, QueryDto};
-pub use mime::{parse_raw_mime, ParsedMessage};
-pub use outbox::{format_rfc5322_message, DraftItem, OutboxItem, OutboxState};
+pub use mime::{decode_base64_safely, parse_raw_mime, ParsedMessage};
+pub use outbox::{
+    build_outgoing_mime_message, encode_base64_mime, format_rfc5322_message,
+    prepare_forward, prepare_reply, prepare_reply_all, sanitize_attachment_filename,
+    validate_safe_save_path, DraftAttachment, DraftItem, OutboxItem, OutboxState,
+};
 
 /// Event envelope — specification section 3.4.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -821,6 +826,13 @@ impl EasyMailCore {
                     .unwrap_or_default();
                 let subject = params.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let body = params.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let in_reply_to = params.get("in_reply_to").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let references = params.get("references").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+                let attachments: Vec<DraftAttachment> = params
+                    .get("attachments")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
 
                 let mut drafts = drafts_map.lock().unwrap();
                 let revision = if let Some(existing) = drafts.get(&draft_id) {
@@ -839,7 +851,9 @@ impl EasyMailCore {
                     bcc,
                     subject,
                     body,
-                    attachments: Vec::new(),
+                    attachments,
+                    in_reply_to,
+                    references,
                     autosave_at: now.clone(),
                     updated_at: now,
                 };
@@ -857,7 +871,100 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: outbox.enqueue (§7.1, §7.2)
+            // Command: composer.delete_draft (§12)
+            if command_type == "composer.delete_draft" {
+                let draft_id = params.get("draft_id").and_then(|v| v.as_str()).unwrap_or("");
+                drafts_map.lock().unwrap().remove(draft_id);
+                let evt = EventEnvelope::new("draft.deleted", Some(request_id_task.clone()))
+                    .with_payload(serde_json::json!({ "draft_id": draft_id }));
+                event_queue.push(evt);
+                return;
+            }
+
+            // Command: composer.prepare_reply (§12, §14)
+            if command_type == "composer.prepare_reply" {
+                let account_id = params.get("account_id").and_then(|v| v.as_str()).unwrap_or("");
+                let my_address = params.get("my_address").and_then(|v| v.as_str()).unwrap_or("");
+                let sender = params.get("original_sender").and_then(|v| v.as_str()).unwrap_or("");
+                let subject = params.get("original_subject").and_then(|v| v.as_str()).unwrap_or("");
+                let date = params.get("original_date").and_then(|v| v.as_str()).unwrap_or("");
+                let body = params.get("original_body").and_then(|v| v.as_str()).unwrap_or("");
+                let msg_id = params.get("original_message_id").and_then(|v| v.as_str());
+                let refs = params.get("original_references").and_then(|v| v.as_str());
+                let is_reply_all = params.get("is_reply_all").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                let draft = if is_reply_all {
+                    let to: Vec<String> = params
+                        .get("original_to")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+                        .unwrap_or_default();
+                    let cc: Vec<String> = params
+                        .get("original_cc")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+                        .unwrap_or_default();
+
+                    prepare_reply_all(account_id, my_address, sender, &to, &cc, subject, date, body, msg_id, refs)
+                } else {
+                    prepare_reply(account_id, sender, subject, date, body, msg_id, refs)
+                };
+
+                let draft_id = draft.id.clone();
+                drafts_map.lock().unwrap().insert(draft_id.clone(), draft.clone());
+
+                let payload = serde_json::to_value(&draft).unwrap_or(serde_json::json!({}));
+                let evt = EventEnvelope::new("draft.prepared", Some(request_id_task.clone()))
+                    .with_payload(payload);
+                event_queue.push(evt);
+                return;
+            }
+
+            // Command: attachment.save_to_disk (§9.4)
+            if command_type == "attachment.save_to_disk" {
+                let target_dir = params.get("target_directory").and_then(|v| v.as_str()).unwrap_or("");
+                let filename = params.get("filename").and_then(|v| v.as_str()).unwrap_or("priloha.dat");
+                let b64_data = params.get("data_base64").and_then(|v| v.as_str()).unwrap_or("");
+
+                match validate_safe_save_path(Path::new(target_dir), filename) {
+                    Ok(dest_path) => {
+                        let decoded = decode_base64_safely(b64_data);
+                        match std::fs::write(&dest_path, &decoded) {
+                            Ok(_) => {
+                                let payload = serde_json::json!({
+                                    "status": "saved",
+                                    "saved_path": dest_path.to_string_lossy(),
+                                    "bytes_written": decoded.len()
+                                });
+                                let evt = EventEnvelope::new("attachment.saved", Some(request_id_task.clone()))
+                                    .with_payload(payload);
+                                event_queue.push(evt);
+                            }
+                            Err(e) => {
+                                let payload = serde_json::json!({
+                                    "code": "STORAGE_CORRUPT",
+                                    "error": e.to_string()
+                                });
+                                let evt = EventEnvelope::new("attachment.save_failed", Some(request_id_task.clone()))
+                                    .with_payload(payload);
+                                event_queue.push(evt);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let payload = serde_json::json!({
+                            "code": e.code,
+                            "message_key": e.message_key
+                        });
+                        let evt = EventEnvelope::new("attachment.save_failed", Some(request_id_task.clone()))
+                            .with_payload(payload);
+                        event_queue.push(evt);
+                    }
+                }
+                return;
+            }
+
+            // Command: outbox.enqueue (§7.1, §7.2, §9.1)
             if command_type == "outbox.enqueue" {
                 let account_id = params
                     .get("account_id")
@@ -881,10 +988,27 @@ impl EasyMailCore {
                     .unwrap_or_default();
                 let subject = params.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let body = params.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let in_reply_to = params.get("in_reply_to").and_then(|v| v.as_str());
+                let references = params.get("references").and_then(|v| v.as_str());
+                let attachments: Vec<DraftAttachment> = params
+                    .get("attachments")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+
                 let delay = params.get("send_delay_seconds").and_then(|v| v.as_u64()).unwrap_or(5) as u32;
 
-                // Format immutable RFC 5322 bytes
-                let rfc5322_bytes = format_rfc5322_message(&sender, &to, &cc, &subject, &body, None);
+                // Format immutable RFC 5322 & RFC 2045 bytes with attachments
+                let rfc5322_bytes = build_outgoing_mime_message(
+                    &sender,
+                    &to,
+                    &cc,
+                    &subject,
+                    &body,
+                    in_reply_to,
+                    references,
+                    &attachments,
+                    None,
+                );
 
                 let mut outbox_item = OutboxItem::new(
                     account_id.clone(),
@@ -1427,6 +1551,16 @@ impl EasyMailCore {
             }
             return Ok(serde_json::json!(null));
         }
+        if query.query_type == "draft.list" {
+            let account_id = query.params.get("account_id").and_then(|v| v.as_str());
+            let drafts = self.drafts.lock().unwrap();
+            let items: Vec<DraftItem> = drafts
+                .values()
+                .filter(|d| account_id.map_or(true, |acc| d.account_id == acc))
+                .cloned()
+                .collect();
+            return Ok(serde_json::to_value(items).unwrap_or(serde_json::json!([])));
+        }
         if query.query_type == "outbox.get" {
             let id = query.params.get("outbox_id").and_then(|v| v.as_str()).unwrap_or("");
             let ob = self.outbox.lock().unwrap();
@@ -1481,7 +1615,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_save_and_query_works() {
+    fn draft_save_delete_and_query_works() {
         let mut core = EasyMailCore::default();
         core.start().unwrap();
 
@@ -1501,6 +1635,48 @@ mod tests {
         let q = QueryDto::with_params("draft.get", serde_json::json!({ "draft_id": draft_id }));
         let res = core.query(q).unwrap();
         assert_eq!(res.get("subject").unwrap().as_str().unwrap(), "Testovaci koncept");
+
+        // Delete draft
+        let del_req = core.execute(CommandDto::with_params(
+            "composer.delete_draft",
+            serde_json::json!({ "draft_id": draft_id }),
+        )).unwrap();
+        assert!(!del_req.is_empty());
+
+        let del_events = core.poll_events(10, 500);
+        assert!(del_events.iter().any(|e| e.event_type == "draft.deleted"));
+
+        let q_after = QueryDto::with_params("draft.get", serde_json::json!({ "draft_id": draft_id }));
+        let res_after = core.query(q_after).unwrap();
+        assert!(res_after.is_null());
+
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn prepare_reply_generates_correct_draft_via_core() {
+        let mut core = EasyMailCore::default();
+        core.start().unwrap();
+
+        let reply_params = serde_json::json!({
+            "account_id": "acc-1",
+            "original_sender": "kolega@firma.cz",
+            "original_subject": "Dulezite",
+            "original_date": "Dnes",
+            "original_body": "Puvodni text zpravy",
+            "original_message_id": "<msg-orig-123@firma.cz>",
+            "original_references": null,
+            "is_reply_all": false
+        });
+
+        core.execute(CommandDto::with_params("composer.prepare_reply", reply_params)).unwrap();
+        let events = core.poll_events(10, 500);
+        let prep_evt = events.iter().find(|e| e.event_type == "draft.prepared").expect("draft.prepared");
+        assert_eq!(prep_evt.payload.get("subject").unwrap().as_str().unwrap(), "Re: Dulezite");
+        assert_eq!(
+            prep_evt.payload.get("in_reply_to").unwrap().as_str().unwrap(),
+            "<msg-orig-123@firma.cz>"
+        );
 
         core.shutdown(1000).unwrap();
     }

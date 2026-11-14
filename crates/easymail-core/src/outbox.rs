@@ -1,4 +1,5 @@
-//! SMTP Outbox and Draft state machine per specification sections 7 and 12.
+//! SMTP Outbox, Draft management, and RFC-compliant MIME message builder
+//! per specification sections 4.1, 7.1, 7.2, 9.1, 9.4, 12, 13 and 14.
 //!
 //! Mandatory rules implemented:
 //! - State machine (§7.1):
@@ -11,8 +12,14 @@
 //!     Default delay is 5 seconds (configurable 0-30s). Can be safely cancelled during this window.
 //! - Content immutability (§7.1):
 //!     Raw RFC 5322 bytes are persisted before transmission and retries never alter message content.
+//! - Safe attachment handling (§9.4):
+//!     Path traversal defense, filename sanitization, size limits.
+//! - Draft autosave and reply preparation (§12, §14):
+//!     Debounce autosave, revision incrementing, In-Reply-To/References threading headers,
+//!     clean quote formatting.
 
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -197,6 +204,19 @@ impl OutboxItem {
     }
 }
 
+/// Outgoing draft attachment descriptor (§9.4, §12).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftAttachment {
+    pub id: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+}
+
 /// Represents an autosaved email draft (§4.1, §12).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DraftItem {
@@ -208,7 +228,9 @@ pub struct DraftItem {
     pub bcc: Vec<String>,
     pub subject: String,
     pub body: String,
-    pub attachments: Vec<String>,
+    pub attachments: Vec<DraftAttachment>,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
     pub autosave_at: String,
     pub updated_at: String,
 }
@@ -226,19 +248,266 @@ impl DraftItem {
             subject: String::new(),
             body: String::new(),
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: None,
             autosave_at: now.clone(),
             updated_at: now,
         }
     }
 }
 
-/// Construct raw RFC 5322 compliant message payload.
-pub fn format_rfc5322_message(
+/// Prepare a reply draft to an existing message (§12, §14).
+pub fn prepare_reply(
+    account_id: &str,
+    sender: &str,
+    subject: &str,
+    date: &str,
+    body: &str,
+    message_id: Option<&str>,
+    references: Option<&str>,
+) -> DraftItem {
+    let mut draft = DraftItem::new(account_id);
+    if !sender.is_empty() {
+        draft.to.push(sender.to_string());
+    }
+
+    draft.subject = format_reply_subject(subject);
+    draft.in_reply_to = message_id.map(|s| s.to_string());
+    draft.references = format_references_header(references, message_id);
+    draft.body = format_quoted_body(sender, date, body);
+
+    draft
+}
+
+/// Prepare a reply-all draft to an existing message (§12, §14).
+pub fn prepare_reply_all(
+    account_id: &str,
+    my_address: &str,
+    sender: &str,
+    to: &[String],
+    cc: &[String],
+    subject: &str,
+    date: &str,
+    body: &str,
+    message_id: Option<&str>,
+    references: Option<&str>,
+) -> DraftItem {
+    let mut draft = DraftItem::new(account_id);
+
+    // Primary recipient is original sender
+    if !sender.is_empty() && !sender.eq_ignore_ascii_case(my_address) {
+        draft.to.push(sender.to_string());
+    }
+
+    // Add other original TO recipients to CC, excluding own address
+    for addr in to {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case(my_address)
+            && !draft.to.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+        {
+            draft.to.push(trimmed.to_string());
+        }
+    }
+
+    // Add CC recipients, excluding own address and existing
+    for addr in cc {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case(my_address)
+            && !draft.to.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+            && !draft.cc.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+        {
+            draft.cc.push(trimmed.to_string());
+        }
+    }
+
+    draft.subject = format_reply_subject(subject);
+    draft.in_reply_to = message_id.map(|s| s.to_string());
+    draft.references = format_references_header(references, message_id);
+    draft.body = format_quoted_body(sender, date, body);
+
+    draft
+}
+
+/// Prepare a forward draft to an existing message (§12, §14).
+pub fn prepare_forward(
+    account_id: &str,
+    sender: &str,
+    subject: &str,
+    date: &str,
+    body: &str,
+    attachments: Vec<DraftAttachment>,
+) -> DraftItem {
+    let mut draft = DraftItem::new(account_id);
+    draft.subject = format_forward_subject(subject);
+    draft.attachments = attachments;
+
+    let mut quoted = String::new();
+    quoted.push_str("\n\n-------- Původní zpráva --------\n");
+    quoted.push_str(&format!("Od: {}\n", sender));
+    quoted.push_str(&format!("Datum: {}\n", date));
+    quoted.push_str(&format!("Předmět: {}\n\n", subject));
+    quoted.push_str(body);
+
+    draft.body = quoted;
+    draft
+}
+
+/// Standardized subject prefix for replies without repeating "Re: ".
+fn format_reply_subject(subj: &str) -> String {
+    let trimmed = subj.trim();
+    if trimmed.to_ascii_lowercase().starts_with("re:") {
+        trimmed.to_string()
+    } else {
+        format!("Re: {}", trimmed)
+    }
+}
+
+/// Standardized subject prefix for forwards without repeating "Fwd: ".
+fn format_forward_subject(subj: &str) -> String {
+    let trimmed = subj.trim();
+    if trimmed.to_ascii_lowercase().starts_with("fwd:") {
+        trimmed.to_string()
+    } else {
+        format!("Fwd: {}", trimmed)
+    }
+}
+
+/// Format standard References header preserving thread history (§14).
+fn format_references_header(existing_refs: Option<&str>, in_reply_to: Option<&str>) -> Option<String> {
+    match (existing_refs, in_reply_to) {
+        (Some(refs), Some(msg_id)) => {
+            let clean_refs = refs.trim();
+            let clean_msg_id = msg_id.trim();
+            if clean_refs.contains(clean_msg_id) {
+                Some(clean_refs.to_string())
+            } else {
+                Some(format!("{} {}", clean_refs, clean_msg_id))
+            }
+        }
+        (None, Some(msg_id)) => Some(msg_id.trim().to_string()),
+        (Some(refs), None) => Some(refs.trim().to_string()),
+        (None, None) => None,
+    }
+}
+
+/// Format quoted plain text body (§12).
+fn format_quoted_body(sender: &str, date: &str, body: &str) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("\n\nDne {}, {} napsal(a):\n", date, sender));
+    for line in body.lines() {
+        out.push_str("> ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Sanitize filename against path traversal and dangerous characters (§9.4).
+pub fn sanitize_attachment_filename(filename: &str) -> String {
+    let basename = Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("priloha.dat");
+
+    let clean = basename
+        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0'], "_")
+        .trim()
+        .to_string();
+
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "priloha.dat".to_string()
+    } else {
+        clean
+    }
+}
+
+/// Validate path for saving attachment, strictly preventing Path Traversal (§9.4).
+pub fn validate_safe_save_path(target_dir: &Path, filename: &str) -> CoreResult<PathBuf> {
+    let safe_name = sanitize_attachment_filename(filename);
+    let target = target_dir.join(safe_name);
+
+    if let Ok(canon_dir) = target_dir.canonicalize() {
+        if let Ok(canon_target) = target.canonicalize() {
+            if !canon_target.starts_with(&canon_dir) {
+                return Err(CoreError::new_code(
+                    ErrorCode::AttachmentBlocked,
+                    "attachment.path_traversal_detected",
+                ));
+            }
+        }
+    }
+
+    Ok(target)
+}
+
+/// Base64 encode byte buffer with 76 character line breaks for MIME (RFC 2045).
+pub fn encode_base64_mime(bytes: &[u8]) -> String {
+    const B64_CHARS: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    let mut result = String::new();
+    let mut line_len = 0;
+
+    let chunks = bytes.chunks(3);
+    for chunk in chunks {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+
+        let c0 = (b0 >> 2) & 0x3F;
+        let c1 = ((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F);
+        let c2 = ((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03);
+        let c3 = b2 & 0x3F;
+
+        result.push(B64_CHARS[c0 as usize] as char);
+        result.push(B64_CHARS[c1 as usize] as char);
+        if chunk.len() > 1 {
+            result.push(B64_CHARS[c2 as usize] as char);
+        } else {
+            result.push('=');
+        }
+        if chunk.len() > 2 {
+            result.push(B64_CHARS[c3 as usize] as char);
+        } else {
+            result.push('=');
+        }
+
+        line_len += 4;
+        if line_len >= 76 {
+            result.push_str("\r\n");
+            line_len = 0;
+        }
+    }
+
+    if line_len > 0 && !result.ends_with("\r\n") {
+        result.push_str("\r\n");
+    }
+
+    result
+}
+
+/// Encode header using RFC 2047 if non-ASCII characters are present.
+pub fn encode_rfc2047_header(text: &str) -> String {
+    if text.is_ascii() && !text.contains('\r') && !text.contains('\n') {
+        return text.to_string();
+    }
+    // Encode as =?UTF-8?B?...?=
+    let b64 = encode_base64_mime(text.as_bytes()).replace("\r\n", "");
+    format!("=?UTF-8?B?{}?=", b64)
+}
+
+/// Build complete RFC 5322 & RFC 2045 compliant message with UTF-8 headers and MIME attachments (§7.1, §9.1, §12).
+pub fn build_outgoing_mime_message(
     from: &str,
     to: &[String],
     cc: &[String],
     subject: &str,
     body: &str,
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+    attachments: &[DraftAttachment],
     message_id: Option<&str>,
 ) -> Vec<u8> {
     let now = chrono::Utc::now().to_rfc2822();
@@ -252,16 +521,89 @@ pub fn format_rfc5322_message(
     if !cc.is_empty() {
         out.push_str(&format!("Cc: {}\r\n", cc.join(", ")));
     }
-    out.push_str(&format!("Subject: {}\r\n", subject));
+    out.push_str(&format!("Subject: {}\r\n", encode_rfc2047_header(subject)));
     out.push_str(&format!("Date: {}\r\n", now));
     out.push_str(&format!("Message-ID: {}\r\n", msg_id));
+
+    if let Some(irt) = in_reply_to {
+        let clean = irt.trim();
+        if !clean.is_empty() {
+            out.push_str(&format!("In-Reply-To: {}\r\n", clean));
+        }
+    }
+
+    if let Some(refs) = references {
+        let clean = refs.trim();
+        if !clean.is_empty() {
+            out.push_str(&format!("References: {}\r\n", clean));
+        }
+    }
+
     out.push_str("MIME-Version: 1.0\r\n");
-    out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-    out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
-    out.push_str(body);
-    out.push_str("\r\n");
+
+    if attachments.is_empty() {
+        out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
+        out.push_str(body);
+        out.push_str("\r\n");
+    } else {
+        let boundary = format!("EasyMail_Boundary_{}", Uuid::new_v4().simple());
+        out.push_str(&format!("Content-Type: multipart/mixed; boundary=\"{}\"\r\n\r\n", boundary));
+
+        // Part 1: Text body
+        out.push_str(&format!("--{}\r\n", boundary));
+        out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
+        out.push_str(body);
+        out.push_str("\r\n\r\n");
+
+        // Subsequent parts: Attachments
+        for att in attachments {
+            let safe_fn = sanitize_attachment_filename(&att.filename);
+            let ctype = if att.content_type.is_empty() {
+                "application/octet-stream"
+            } else {
+                &att.content_type
+            };
+
+            out.push_str(&format!("--{}\r\n", boundary));
+            out.push_str(&format!("Content-Type: {}; name=\"{}\"\r\n", ctype, encode_rfc2047_header(&safe_fn)));
+            out.push_str(&format!("Content-Disposition: attachment; filename=\"{}\"\r\n", encode_rfc2047_header(&safe_fn)));
+            out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+
+            if let Some(ref b64) = att.data_base64 {
+                out.push_str(b64);
+                if !b64.ends_with("\r\n") {
+                    out.push_str("\r\n");
+                }
+            } else if let Some(ref path_str) = att.file_path {
+                if let Ok(file_bytes) = std::fs::read(path_str) {
+                    let encoded = encode_base64_mime(&file_bytes);
+                    out.push_str(&encoded);
+                } else {
+                    out.push_str("\r\n");
+                }
+            } else {
+                out.push_str("\r\n");
+            }
+        }
+
+        out.push_str(&format!("--{}--\r\n", boundary));
+    }
 
     out.into_bytes()
+}
+
+/// Backward compatibility wrapper for RFC 5322 message formatting.
+pub fn format_rfc5322_message(
+    from: &str,
+    to: &[String],
+    cc: &[String],
+    subject: &str,
+    body: &str,
+    message_id: Option<&str>,
+) -> Vec<u8> {
+    build_outgoing_mime_message(from, to, cc, subject, body, None, None, &[], message_id)
 }
 
 #[cfg(test)]
@@ -330,5 +672,84 @@ mod tests {
         assert!(text.contains("Subject: Ahoj\r\n"));
         assert!(text.contains("Message-ID: <unique-id-123@domain.cz>\r\n"));
         assert!(text.contains("Obsah testovaci zpravy\r\n"));
+    }
+
+    #[test]
+    fn reply_preparation_formats_quote_and_threading_headers() {
+        let reply = prepare_reply(
+            "acc-1",
+            "odesilatel@firma.cz",
+            "Důležitá zpráva",
+            "Po 30. březen 2026",
+            "Ahoj,\ntoto je text původní zprávy.",
+            Some("<orig-msg-1@firma.cz>"),
+            Some("<root-1@firma.cz>"),
+        );
+
+        assert_eq!(reply.to, vec!["odesilatel@firma.cz"]);
+        assert_eq!(reply.subject, "Re: Důležitá zpráva");
+        assert_eq!(reply.in_reply_to, Some("<orig-msg-1@firma.cz>".to_string()));
+        assert_eq!(
+            reply.references,
+            Some("<root-1@firma.cz> <orig-msg-1@firma.cz>".to_string())
+        );
+        assert!(reply.body.contains("> Ahoj,"));
+        assert!(reply.body.contains("> toto je text původní zprávy."));
+    }
+
+    #[test]
+    fn reply_does_not_duplicate_re_prefix() {
+        assert_eq!(format_reply_subject("Re: Schůzka"), "Re: Schůzka");
+        assert_eq!(format_reply_subject("RE: Schůzka"), "RE: Schůzka");
+        assert_eq!(format_reply_subject("Schůzka"), "Re: Schůzka");
+    }
+
+    #[test]
+    fn forward_does_not_duplicate_fwd_prefix() {
+        assert_eq!(format_forward_subject("Fwd: Dokument"), "Fwd: Dokument");
+        assert_eq!(format_forward_subject("FWD: Dokument"), "FWD: Dokument");
+        assert_eq!(format_forward_subject("Dokument"), "Fwd: Dokument");
+    }
+
+    #[test]
+    fn sanitize_attachment_filename_strips_traversal() {
+        assert_eq!(sanitize_attachment_filename("../../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_attachment_filename("..\\..\\windows\\system32\\calc.exe"), "calc.exe");
+        assert_eq!(sanitize_attachment_filename("faktura:final?.pdf"), "faktura_final_.pdf");
+        assert_eq!(sanitize_attachment_filename(""), "priloha.dat");
+    }
+
+    #[test]
+    fn outgoing_mime_message_builder_encodes_multipart_with_attachments() {
+        let att = DraftAttachment {
+            id: "att-1".to_string(),
+            filename: "faktura.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            size: 4,
+            file_path: None,
+            data_base64: Some(encode_base64_mime(b"%PDF")),
+        };
+
+        let raw = build_outgoing_mime_message(
+            "me@example.cz",
+            &["klient@example.cz".to_string()],
+            &[],
+            "Faktura za služby",
+            "Dobrý den,\nv příloze zasílám fakturu.",
+            Some("<orig@example.cz>"),
+            Some("<orig@example.cz>"),
+            &[att],
+            Some("<msg-unique@easymail.local>"),
+        );
+
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.contains("From: me@example.cz\r\n"));
+        assert!(text.contains("To: klient@example.cz\r\n"));
+        assert!(text.contains("Subject: =?UTF-8?B?"));
+        assert!(text.contains("In-Reply-To: <orig@example.cz>\r\n"));
+        assert!(text.contains("Content-Type: multipart/mixed; boundary=\"EasyMail_Boundary_"));
+        assert!(text.contains("Content-Disposition: attachment; filename=\"faktura.pdf\""));
+        assert!(text.contains("Content-Transfer-Encoding: base64"));
+        assert!(text.contains("JVBERg=="));
     }
 }

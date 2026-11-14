@@ -82,6 +82,9 @@ pub struct EnqueueOutboxParams {
     pub bcc: Vec<String>,
     pub subject: String,
     pub body: String,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+    pub attachments: Option<Vec<crate::outbox::DraftAttachment>>,
     pub send_delay_seconds: Option<u32>,
     pub draft_id: Option<String>,
 }
@@ -96,5 +99,31 @@ pub struct SaveDraftParams {
     pub bcc: Vec<String>,
     pub subject: String,
     pub body: String,
-    pub attachments: Vec<String>,
+    pub attachments: Vec<crate::outbox::DraftAttachment>,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+}
+
+/// Parameters for preparing a reply or forward draft (§12, §14).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepareReplyParams {
+    pub account_id: String,
+    pub my_address: Option<String>,
+    pub original_sender: String,
+    pub original_to: Option<Vec<String>>,
+    pub original_cc: Option<Vec<String>>,
+    pub original_subject: String,
+    pub original_date: String,
+    pub original_body: String,
+    pub original_message_id: Option<String>,
+    pub original_references: Option<String>,
+    pub is_reply_all: bool,
+}
+
+/// Parameters for saving attachment to disk safely (§9.4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveAttachmentParams {
+    pub target_directory: String,
+    pub filename: String,
+    pub data_base64: String,
 }
