@@ -15,7 +15,6 @@
 #![deny(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -543,17 +542,17 @@ mod tests {
         assert_eq!(codes.len(), expected.len());
         for (code, name) in codes.iter().zip(expected.iter()) {
             assert_eq!(code.as_str(), *name);
-            assert_eq!(ErrorCode::from_str(name).unwrap(), *code);
+            assert_eq!(<ErrorCode as std::str::FromStr>::from_str(name).unwrap(), *code);
         }
     }
 
     #[test]
     fn error_code_from_str_is_case_insensitive_and_rejects_unknown() {
         assert_eq!(
-            ErrorCode::from_str("auth_required").unwrap(),
+            <ErrorCode as std::str::FromStr>::from_str("auth_required").unwrap(),
             ErrorCode::AuthRequired
         );
-        assert!(ErrorCode::from_str("NOT_A_CODE").is_err());
+        assert!(<ErrorCode as std::str::FromStr>::from_str("NOT_A_CODE").is_err());
     }
 
     #[test]
