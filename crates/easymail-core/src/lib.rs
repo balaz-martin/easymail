@@ -1,8 +1,9 @@
 //! EasyMail core — application and domain logic.
 //!
 //! Handles accounts, IMAP folder discovery, message header and body synchronization,
-//! RFC-compliant MIME parsing and sanitization, event emission, credential delegation
-//! to SecretStore, and threading boundaries per specification sections 3, 4, 5, 6, 8, 9, 10, 16, 27 and 30.
+//! RFC-compliant MIME parsing and sanitization, SMTP outbox state machine,
+//! durable draft autosave, event emission, credential delegation to SecretStore,
+//! and threading boundaries per specification sections 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 27 and 30.
 
 #![deny(unsafe_code)]
 
@@ -20,8 +21,11 @@ use uuid::Uuid;
 pub mod dto;
 pub mod logging;
 pub mod mime;
+pub mod outbox;
+
 pub use dto::{CommandDto, QueryDto};
 pub use mime::{parse_raw_mime, ParsedMessage};
+pub use outbox::{format_rfc5322_message, DraftItem, OutboxItem, OutboxState};
 
 /// Event envelope — specification section 3.4.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -710,6 +714,8 @@ pub struct EasyMailCore {
     secret_store: Arc<dyn SecretStore>,
     accounts: Arc<Mutex<HashMap<String, AccountItem>>>,
     cached_bodies: Arc<Mutex<HashMap<String, ParsedMessage>>>,
+    drafts: Arc<Mutex<HashMap<String, DraftItem>>>,
+    outbox: Arc<Mutex<HashMap<String, OutboxItem>>>,
     _config: CoreConfig,
 }
 
@@ -725,6 +731,8 @@ impl EasyMailCore {
             secret_store: Arc::new(InMemorySecretStore::new()),
             accounts: Arc::new(Mutex::new(HashMap::new())),
             cached_bodies: Arc::new(Mutex::new(HashMap::new())),
+            drafts: Arc::new(Mutex::new(HashMap::new())),
+            outbox: Arc::new(Mutex::new(HashMap::new())),
             _config: config,
         }
     }
@@ -773,12 +781,204 @@ impl EasyMailCore {
         let secret_store = self.secret_store.clone();
         let accounts_map = self.accounts.clone();
         let cached_bodies = self.cached_bodies.clone();
+        let drafts_map = self.drafts.clone();
+        let outbox_map = self.outbox.clone();
 
         self.in_flight.increment();
         let request_id_task = request_id.clone();
 
         handle.spawn(async move {
             let _guard = InFlightGuard(in_flight);
+
+            // Command: composer.save_draft (§12)
+            if command_type == "composer.save_draft" {
+                let draft_id = params
+                    .get("draft_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let account_id = params
+                    .get("account_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                let to: Vec<String> = params
+                    .get("to")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+                    .unwrap_or_default();
+                let cc: Vec<String> = params
+                    .get("cc")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+                    .unwrap_or_default();
+                let bcc: Vec<String> = params
+                    .get("bcc")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+                    .unwrap_or_default();
+                let subject = params.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let body = params.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+                let mut drafts = drafts_map.lock().unwrap();
+                let revision = if let Some(existing) = drafts.get(&draft_id) {
+                    existing.revision + 1
+                } else {
+                    1
+                };
+
+                let now = chrono::Utc::now().to_rfc3339();
+                let draft_item = DraftItem {
+                    id: draft_id.clone(),
+                    account_id: account_id.clone(),
+                    revision,
+                    to,
+                    cc,
+                    bcc,
+                    subject,
+                    body,
+                    attachments: Vec::new(),
+                    autosave_at: now.clone(),
+                    updated_at: now,
+                };
+                drafts.insert(draft_id.clone(), draft_item.clone());
+
+                let payload = serde_json::json!({
+                    "draft_id": draft_id,
+                    "account_id": account_id,
+                    "revision": revision,
+                    "autosaved": true
+                });
+                let evt = EventEnvelope::new("draft.saved", Some(request_id_task.clone()))
+                    .with_payload(payload);
+                event_queue.push(evt);
+                return;
+            }
+
+            // Command: outbox.enqueue (§7.1, §7.2)
+            if command_type == "outbox.enqueue" {
+                let account_id = params
+                    .get("account_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let sender = params
+                    .get("sender")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let to: Vec<String> = params
+                    .get("to")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+                    .unwrap_or_default();
+                let cc: Vec<String> = params
+                    .get("cc")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+                    .unwrap_or_default();
+                let subject = params.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let body = params.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let delay = params.get("send_delay_seconds").and_then(|v| v.as_u64()).unwrap_or(5) as u32;
+
+                // Format immutable RFC 5322 bytes
+                let rfc5322_bytes = format_rfc5322_message(&sender, &to, &cc, &subject, &body, None);
+
+                let mut outbox_item = OutboxItem::new(
+                    account_id.clone(),
+                    sender,
+                    to.clone(),
+                    subject.clone(),
+                    rfc5322_bytes,
+                    delay,
+                );
+                let outbox_id = outbox_item.id.clone();
+                let idempotency_key = outbox_item.idempotency_key.clone();
+
+                outbox_map.lock().unwrap().insert(outbox_id.clone(), outbox_item.clone());
+
+                let payload = serde_json::json!({
+                    "outbox_id": outbox_id,
+                    "account_id": account_id,
+                    "idempotency_key": idempotency_key,
+                    "send_delay_seconds": delay,
+                    "status": "QUEUED"
+                });
+                let evt = EventEnvelope::new("outbox.enqueued", Some(request_id_task.clone()))
+                    .with_payload(payload);
+                event_queue.push(evt);
+
+                // Start undo-send delay countdown (§7.2)
+                let eq_clone = event_queue.clone();
+                let ob_map_clone = outbox_map.clone();
+                let outbox_id_c = outbox_id.clone();
+                let cancel_c = cancel_flag.clone();
+
+                tokio::spawn(async move {
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_secs(delay as u64)).await;
+                    }
+
+                    if cancel_c.load(Ordering::SeqCst) {
+                        return;
+                    }
+
+                    // Check if cancelled
+                    let should_send = {
+                        let mut map = ob_map_clone.lock().unwrap();
+                        if let Some(item) = map.get_mut(&outbox_id_c) {
+                            if item.state == OutboxState::Queued {
+                                let _ = item.mark_sending();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+
+                    if should_send {
+                        let evt_send = EventEnvelope::new("outbox.sending", None)
+                            .with_payload(serde_json::json!({ "outbox_id": outbox_id_c }));
+                        eq_clone.push(evt_send);
+
+                        // Simulated transmission / completion event
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        {
+                            let mut map = ob_map_clone.lock().unwrap();
+                            if let Some(item) = map.get_mut(&outbox_id_c) {
+                                let _ = item.mark_sent();
+                            }
+                        }
+                        let evt_sent = EventEnvelope::new("outbox.sent", None)
+                            .with_payload(serde_json::json!({ "outbox_id": outbox_id_c, "status": "SENT" }));
+                        eq_clone.push(evt_sent);
+                    }
+                });
+
+                return;
+            }
+
+            // Command: outbox.cancel_send (§7.2)
+            if command_type == "outbox.cancel_send" {
+                let outbox_id = params.get("outbox_id").and_then(|v| v.as_str()).unwrap_or("");
+                let mut map = outbox_map.lock().unwrap();
+                if let Some(item) = map.get_mut(outbox_id) {
+                    if item.cancel().is_ok() {
+                        let evt = EventEnvelope::new("outbox.cancelled", Some(request_id_task.clone()))
+                            .with_payload(serde_json::json!({ "outbox_id": outbox_id, "status": "CANCELLED" }));
+                        event_queue.push(evt);
+                        return;
+                    }
+                }
+                let evt = EventEnvelope::new("outbox.cancel_failed", Some(request_id_task.clone()))
+                    .with_payload(serde_json::json!({ "outbox_id": outbox_id, "code": "DELIVERY_UNKNOWN" }));
+                event_queue.push(evt);
+                return;
+            }
 
             // Command: message.get_body (§6.1 step 5, §9.1, §9.2)
             if command_type == "message.get_body" {
@@ -1219,6 +1419,22 @@ impl EasyMailCore {
             let parsed = parse_raw_mime(raw);
             return Ok(serde_json::to_value(parsed).unwrap_or(serde_json::json!({})));
         }
+        if query.query_type == "draft.get" {
+            let id = query.params.get("draft_id").and_then(|v| v.as_str()).unwrap_or("");
+            let drafts = self.drafts.lock().unwrap();
+            if let Some(draft) = drafts.get(id) {
+                return Ok(serde_json::to_value(draft).unwrap_or(serde_json::json!({})));
+            }
+            return Ok(serde_json::json!(null));
+        }
+        if query.query_type == "outbox.get" {
+            let id = query.params.get("outbox_id").and_then(|v| v.as_str()).unwrap_or("");
+            let ob = self.outbox.lock().unwrap();
+            if let Some(item) = ob.get(id) {
+                return Ok(serde_json::to_value(item).unwrap_or(serde_json::json!({})));
+            }
+            return Ok(serde_json::json!(null));
+        }
         Ok(serde_json::json!({}))
     }
 
@@ -1260,6 +1476,31 @@ mod tests {
         let events = core.poll_events(10, 500);
         assert!(events.iter().any(|e| e.event_type == "folder.sync_progress"));
         assert!(events.iter().any(|e| e.event_type == "sync.completed"));
+
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn draft_save_and_query_works() {
+        let mut core = EasyMailCore::default();
+        core.start().unwrap();
+
+        let save_params = serde_json::json!({
+            "account_id": "acc-1",
+            "to": ["prijemce@example.cz"],
+            "subject": "Testovaci koncept",
+            "body": "Ahoj, toto je rozepsany koncept."
+        });
+        let req_id = core.execute(CommandDto::with_params("composer.save_draft", save_params)).unwrap();
+        assert!(!req_id.is_empty());
+
+        let events = core.poll_events(10, 500);
+        let save_evt = events.iter().find(|e| e.event_type == "draft.saved").expect("draft.saved event");
+        let draft_id = save_evt.payload.get("draft_id").unwrap().as_str().unwrap();
+
+        let q = QueryDto::with_params("draft.get", serde_json::json!({ "draft_id": draft_id }));
+        let res = core.query(q).unwrap();
+        assert_eq!(res.get("subject").unwrap().as_str().unwrap(), "Testovaci koncept");
 
         core.shutdown(1000).unwrap();
     }

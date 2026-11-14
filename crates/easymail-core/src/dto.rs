@@ -71,3 +71,30 @@ pub struct UpdateFlagsParams {
     pub message_id: String,
     pub is_read: bool,
 }
+
+/// Parameters for enqueuing an outgoing message in the outbox (§7.1, §7.2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnqueueOutboxParams {
+    pub account_id: String,
+    pub sender: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub send_delay_seconds: Option<u32>,
+    pub draft_id: Option<String>,
+}
+
+/// Parameters for saving or autosaving a draft (§12).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveDraftParams {
+    pub draft_id: Option<String>,
+    pub account_id: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub attachments: Vec<String>,
+}

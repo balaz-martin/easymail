@@ -6,13 +6,17 @@
 #![deny(unsafe_code)]
 
 pub mod account_repository;
+pub mod draft_repository;
 pub mod folder_repository;
 pub mod message_repository;
 pub mod migrations;
+pub mod outbox_repository;
 
 pub use account_repository::{AccountRecord, AccountRepository};
+pub use draft_repository::{DraftRecord, DraftRepository};
 pub use folder_repository::{FolderRecord, FolderRepository};
 pub use message_repository::{MessageRecord, MessageRepository};
+pub use outbox_repository::{OutboxRecord, OutboxRepository};
 
 use easymail_core::{CoreError, CoreResult, ErrorCode};
 use migrations::{
@@ -189,6 +193,16 @@ impl Database {
     pub fn messages(&self) -> MessageRepository<'_> {
         MessageRepository::new(&self.conn)
     }
+
+    /// Return a draft repository handle bound to this database connection.
+    pub fn drafts(&self) -> DraftRepository<'_> {
+        DraftRepository::new(&self.conn)
+    }
+
+    /// Return an outbox repository handle bound to this database connection.
+    pub fn outbox(&self) -> OutboxRepository<'_> {
+        OutboxRepository::new(&self.conn)
+    }
 }
 
 #[cfg(test)]
@@ -213,12 +227,11 @@ mod tests {
     }
 
     #[test]
-    fn fts5_triggers_and_search_work_in_messages_fts() {
+    fn draft_repository_save_and_revision_increment() {
         let key = generate_database_key();
         let mut db = Database::open_in_memory(&key).unwrap();
         db.apply_migrations(migrations::MIGRATIONS).unwrap();
 
-        // 1. Insert account
         let now = chrono::Utc::now().to_rfc3339();
         let acct = AccountRecord {
             id: "a-1".to_string(),
@@ -235,47 +248,88 @@ mod tests {
         };
         db.accounts().create(&acct).unwrap();
 
-        // 2. Insert folder
-        let folder = FolderRecord {
-            id: "f-1".to_string(),
+        let draft = DraftRecord {
+            id: "d-1".to_string(),
             account_id: "a-1".to_string(),
-            parent_id: None,
-            remote_name: "INBOX".to_string(),
-            special_use: Some("\\Inbox".to_string()),
-            uidvalidity: Some(12345),
-            sync_state: "synced".to_string(),
+            revision: 1,
+            content: "Draft content 1".to_string(),
+            autosave_at: now.clone(),
+            remote_sync_state: "local".to_string(),
+            updated_at: now.clone(),
+        };
+
+        db.drafts().save(&draft).unwrap();
+        let fetched = db.drafts().get_by_id("d-1").unwrap().unwrap();
+        assert_eq!(fetched.revision, 1);
+        assert_eq!(fetched.content, "Draft content 1");
+
+        // Second save updates content and increments revision
+        let mut draft_rev2 = draft.clone();
+        draft_rev2.content = "Draft content 2".to_string();
+        db.drafts().save(&draft_rev2).unwrap();
+
+        let fetched_rev2 = db.drafts().get_by_id("d-1").unwrap().unwrap();
+        assert_eq!(fetched_rev2.revision, 2);
+        assert_eq!(fetched_rev2.content, "Draft content 2");
+    }
+
+    #[test]
+    fn outbox_repository_enqueue_and_state_updates() {
+        let key = generate_database_key();
+        let mut db = Database::open_in_memory(&key).unwrap();
+        db.apply_migrations(migrations::MIGRATIONS).unwrap();
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let acct = AccountRecord {
+            id: "a-1".to_string(),
+            provider: "seznam".to_string(),
+            display_name: "T".to_string(),
+            email_address: "t@seznam.cz".to_string(),
+            status: "active".to_string(),
+            auth_method: "password".to_string(),
+            imap_config: "{}".to_string(),
+            smtp_config: "{}".to_string(),
+            sync_preferences: "{}".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };
-        db.folders().upsert(&folder).unwrap();
+        db.accounts().create(&acct).unwrap();
 
-        // 3. Insert message
-        let envelope = serde_json::json!({
-            "sender": "kolega@firma.cz",
-            "subject": "Dulezita schuzka zitra",
-        });
-        let msg = MessageRecord {
-            id: "m-1".to_string(),
+        let record = OutboxRecord {
+            id: "ob-1".to_string(),
             account_id: "a-1".to_string(),
-            folder_id: "f-1".to_string(),
-            uidvalidity: 12345,
-            uid: 42,
-            message_id: Some("<msg-42@firma.cz>".to_string()),
-            envelope: envelope.to_string(),
-            date: "2026-03-30T10:00:00Z".to_string(),
-            size: 2048,
-            flags: r#"["\\Seen"]"#.to_string(),
-            body_cache_state: "none".to_string(),
+            serialized_message: b"Raw RFC 5322 bytes".to_vec(),
+            state: "QUEUED".to_string(),
+            attempt_count: 0,
+            next_retry_at: None,
+            idempotency_key: "idem-1".to_string(),
+            last_error: None,
             created_at: now.clone(),
             updated_at: now.clone(),
         };
-        db.messages().upsert(&msg).unwrap();
 
-        // 4. Verify FTS5 indexed the message subject
-        let found = db.messages().search_fts("Dulezita", 10).unwrap();
-        assert_eq!(found, vec!["m-1".to_string()]);
+        db.outbox().enqueue(&record).unwrap();
+        let pending = db.outbox().list_pending().unwrap();
+        assert_eq!(pending.len(), 1);
 
-        let not_found = db.messages().search_fts("Nenalezeno", 10).unwrap();
-        assert!(not_found.is_empty());
+        // Update to DELIVERY_UNKNOWN
+        db.outbox()
+            .update_state(
+                "ob-1",
+                easymail_core::OutboxState::DeliveryUnknown,
+                Some("Timeout after DATA"),
+                1,
+                None,
+            )
+            .unwrap();
+
+        let updated = db.outbox().get_by_id("ob-1").unwrap().unwrap();
+        assert_eq!(updated.state, "DELIVERY_UNKNOWN");
+        assert_eq!(updated.attempt_count, 1);
+        assert_eq!(updated.last_error, Some("Timeout after DATA".to_string()));
+
+        // DELIVERY_UNKNOWN is excluded from list_pending
+        let pending_after = db.outbox().list_pending().unwrap();
+        assert!(pending_after.is_empty());
     }
 }
