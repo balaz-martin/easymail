@@ -12,6 +12,9 @@ dependencies = [
     "wxPython>=4.2.1",
 ]
 
+[tool.maturin]
+manifest-path = "crates/easymail-python/Cargo.toml"
+
 [tool.pytest.ini_options]
 minversion = "7.0"
 testpaths = ["tests/python"]
