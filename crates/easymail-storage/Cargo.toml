@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 easymail-core = { path = "../easymail-core" }
 easymail-crypto = { path = "../easymail-crypto" }
-rusqlite = { version = "0.31", features = ["bundled-sqlcipher"] }
+rusqlite = { version = "0.31", features = ["bundled-sqlcipher-vendored-openssl"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4" }
 serde = { version = "1", features = ["derive"] }
