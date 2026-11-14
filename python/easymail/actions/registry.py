@@ -450,6 +450,8 @@ class ActionRegistry:
         self.validate()
 
     def register(self, action: Action) -> None:
+        if action.action_id in self._actions:
+            raise ValueError(f"Duplicate action_id in registry: {action.action_id}")
         if action.current_shortcut is None:
             action.current_shortcut = action.default_shortcut
         self._actions[action.action_id] = action
@@ -461,13 +463,7 @@ class ActionRegistry:
         return list(self._actions.values())
 
     def validate(self) -> None:
-        """Validate registry consistency: no duplicate IDs, no conflicting shortcuts."""
-        seen_ids: Set[str] = set()
-        for action_id, action in self._actions.items():
-            if action_id in seen_ids:
-                raise ValueError(f"Duplicate action_id in registry: {action_id}")
-            seen_ids.add(action_id)
-
+        """Validate registry consistency: no conflicting shortcuts."""
         # Check for shortcut collisions within the same or overlapping scopes
         # GLOBAL overlaps with all other scopes.
         active_shortcuts: Dict[str, List[Action]] = {}
