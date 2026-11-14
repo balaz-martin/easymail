@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 import wx
 
 from easymail.actions.registry import ActionRegistry, get_default_registry
+from easymail.ui.account_manager_dialog import AccountManagerDialog
 from easymail.ui.account_wizard import AddAccountDialog
 from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
 from easymail.ui.settings_dialog import SettingsDialog
@@ -131,7 +132,7 @@ class EasyMailMainWindow(wx.Frame):
         """Timer to safely poll events from EasyMailCore on the GUI thread (§3.2)."""
         self.event_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self.on_poll_events, self.event_timer)
-        self.event_timer.Start(50)  # poll every 50ms
+        self.event_timer.Start(50)
 
     def on_poll_events(self, _event: wx.TimerEvent) -> None:
         """Poll backend events and dispatch UI updates on GUI thread."""
@@ -158,7 +159,6 @@ class EasyMailMainWindow(wx.Frame):
             self.SetStatusText(f"Účet {email} byl úspěšně připojen a ověřen", 0)
             self._add_account_to_tree(payload)
 
-            # Load downloaded messages if any
             inbox_msgs = payload.get("messages", [])
             if inbox_msgs:
                 self.messages = inbox_msgs
@@ -185,6 +185,14 @@ class EasyMailMainWindow(wx.Frame):
             self.SetStatusText(f"Chyba přihlášení: {code}", 0)
             wx.MessageBox(msg, "Chyba ověření účtu", wx.OK | wx.ICON_ERROR, self)
 
+        elif event_type == "account.test_ok":
+            self.SetStatusText("Test spojení proběhl úspěšně", 0)
+            wx.MessageBox("Spojení se serverem a ověření účtu proběhlo úspěšně.", "Test účtu", wx.OK | wx.ICON_INFORMATION, self)
+        elif event_type == "account.test_failed":
+            code = payload.get("code", "CHYBA")
+            self.SetStatusText(f"Test spojení selhal: {code}", 0)
+            wx.MessageBox(f"Test spojení selhal: {code}", "Test účtu", wx.OK | wx.ICON_ERROR, self)
+
         elif event_type == "message.sync.progress":
             self.SetStatusText("Probíhá synchronizace pošty...", 0)
         elif event_type.endswith(".completed"):
@@ -196,7 +204,6 @@ class EasyMailMainWindow(wx.Frame):
         display = account_data.get("display_name") or account_data.get("email_address", "Účet")
         acct_node = self.tree_folders.AppendItem(self.tree_root, display)
 
-        # Standard folders per section 10.2 (Czech labels)
         self.tree_folders.AppendItem(acct_node, "Doručená pošta")
         self.tree_folders.AppendItem(acct_node, "Odeslaná pošta")
         self.tree_folders.AppendItem(acct_node, "Koncepty")
@@ -303,6 +310,14 @@ class EasyMailMainWindow(wx.Frame):
         finally:
             dlg.Destroy()
 
+    def show_account_manager(self) -> None:
+        """Open Account Manager per section 27.5."""
+        dlg = AccountManagerDialog(self, core=self.core)
+        try:
+            dlg.ShowModal()
+        finally:
+            dlg.Destroy()
+
     def on_action(self, action_id: str) -> None:
         """Central action dispatcher."""
         if action_id == "app.exit":
@@ -312,7 +327,7 @@ class EasyMailMainWindow(wx.Frame):
         elif action_id == "tools.settings":
             self.show_settings_dialog()
         elif action_id == "tools.accounts":
-            self.show_account_wizard()
+            self.show_account_manager()
         elif action_id == "sync.all":
             if self.core:
                 try:

@@ -1,15 +1,17 @@
 //! EasyMail storage — repository layer over SQLCipher/SQLite (specification §3.1, §4, §5).
 //!
 //! Handles encrypted database connection, verification of cipher and FTS5,
-//! transactional schema migration execution, and data access.
+//! transactional schema migration execution, and account persistence.
 
 #![deny(unsafe_code)]
 
+pub mod account_repository;
 pub mod migrations;
 
+pub use account_repository::{AccountRecord, AccountRepository};
 use easymail_core::{CoreError, CoreResult, ErrorCode};
 use migrations::{
-    plan_migrations, Migration, AppliedMigration, INSERT_MIGRATION_RECORD_SQL,
+    plan_migrations, Migration, INSERT_MIGRATION_RECORD_SQL,
     SCHEMA_MIGRATIONS_DDL, SELECT_APPLIED_VERSIONS_SQL,
 };
 use rusqlite::{params, Connection, OpenFlags};
@@ -168,6 +170,11 @@ impl Database {
     /// Access the underlying connection reference (for internal storage operations).
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Return an account repository handle bound to this database connection.
+    pub fn accounts(&self) -> AccountRepository<'_> {
+        AccountRepository::new(&self.conn)
     }
 }
 

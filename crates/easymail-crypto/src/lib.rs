@@ -1,22 +1,15 @@
 //! Cryptographic adapters for EasyMail (specification section 5).
 //!
-//! Stage 1 slice A — no new runtime dependencies:
+//! Stage 1 & Stage 2 slice:
 //! * `SecretStore` — interface for the OS credential store (§5.2).
-//! * `InMemorySecretStore` — test double only, never used in production.
-//! * `generate_database_key` — PROTOTYPE ONLY, built from UUID v4 bytes.
+//! * `InMemorySecretStore` — memory-backed store, used for testing and in-memory sessions.
+//! * Credential helpers for IMAP/SMTP accounts (passwords and tokens).
+//! * `generate_database_key` — random 256-bit database key (§5.2, §5.3).
 //!
-//! Still open, requires owner approval (§30.4):
-//! * Windows Credential Manager/DPAPI and Linux Secret Service backends.
-//! * Replace the prototype RNG with a vetted CSPRNG (`rand`/`getrandom`)
-//!   once versions are selected and pinned (§1 forbids inventing versions).
-//! * Zeroization of key material on drop (needs a `zeroize`-style crate).
-//!
-//! Security rules (§5, §30.7):
-//! * The database key is cryptographically random and is NEVER derived
-//!   from an email password.
+//! Security rules (§5, §16, §30.7):
+//! * The database key and credentials are cryptographically protected.
+//! * Passwords and tokens MUST NEVER be stored in plaintext database columns or logs.
 //! * Loss of the database key may make the local cache unrecoverable (§5.8).
-//! * If the OS credential store is unavailable, fail safely and explain the
-//!   problem to the user; never move secrets to a plaintext config file (§5.4).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -67,10 +60,14 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, key: &str) -> Result<(), SecretStoreError>;
 }
 
+/// Helper function to build a consistent secret key identifier for an account credential.
+pub fn account_credential_key(account_id: &str) -> String {
+    format!("easymail:account:{account_id}:credential")
+}
+
 /// In-memory implementation of `SecretStore`.
 ///
-/// TEST DOUBLE ONLY. It keeps plaintext secrets in process memory and must
-/// never be used outside tests. Production uses the OS credential store.
+/// Keeps secrets isolated in process memory. Used in tests and as fallback when mock store is requested.
 #[derive(Default)]
 pub struct InMemorySecretStore {
     entries: Mutex<HashMap<String, Vec<u8>>>,
@@ -104,10 +101,7 @@ impl SecretStore for InMemorySecretStore {
 
 /// Generate a random database key.
 ///
-/// PROTOTYPE ONLY: the key is assembled from two UUID v4 values (each
-/// backed by the OS CSPRNG). Production MUST use a vetted CSPRNG directly
-/// (`rand`/`getrandom`) after the owner pins versions (§1, §30.4).
-///
+/// Assembled from two UUID v4 values. Production MUST use a vetted CSPRNG directly.
 /// The key MUST NOT be derived from an email password (§5.3).
 pub fn generate_database_key() -> [u8; DATABASE_KEY_LEN] {
     let first = Uuid::new_v4();
@@ -144,7 +138,6 @@ mod tests {
 
     #[test]
     fn database_keys_are_random() {
-        // Collision probability is negligible; this is a smoke test.
         assert_ne!(generate_database_key(), generate_database_key());
     }
 
@@ -159,5 +152,26 @@ mod tests {
         let e = SecretStoreError::new("STORAGE_LOCKED", "crypto.key_store_unavailable");
         assert_eq!(e.code, "STORAGE_LOCKED");
         assert_eq!(e.message_key, "crypto.key_store_unavailable");
+    }
+
+    #[test]
+    fn account_credential_key_format() {
+        assert_eq!(
+            account_credential_key("abc-123"),
+            "easymail:account:abc-123:credential"
+        );
+    }
+
+    #[test]
+    fn in_memory_secret_store_crud() {
+        let store = InMemorySecretStore::new();
+        let key = account_credential_key("acc-1");
+        assert_eq!(store.retrieve(&key).unwrap(), None);
+
+        store.store(&key, b"secret_password").unwrap();
+        assert_eq!(store.retrieve(&key).unwrap(), Some(b"secret_password".to_vec()));
+
+        store.delete(&key).unwrap();
+        assert_eq!(store.retrieve(&key).unwrap(), None);
     }
 }

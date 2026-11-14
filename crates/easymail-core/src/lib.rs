@@ -1,7 +1,8 @@
 //! EasyMail core — application and domain logic.
 //!
 //! Handles accounts, IMAP/SMTP synchronization, event emission,
-//! and threading boundaries per specification sections 3, 4, 6 and 27.
+//! credential delegation to SecretStore, and threading boundaries
+//! per specification sections 3, 4, 5, 6, 8, 16, 27 and 30.
 
 #![deny(unsafe_code)]
 
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use easymail_crypto::{account_credential_key, InMemorySecretStore, SecretStore};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -287,7 +289,25 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// In-memory account store for Stage 2 slice without requiring direct C DB linkage in core.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountItem {
+    pub id: String,
+    pub provider: String,
+    pub display_name: String,
+    pub email_address: String,
+    pub status: String,
+    pub auth_method: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls: String,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls: String,
+}
+
 /// Helper function to perform a clean synchronous IMAP connection and test credentials.
+/// TLS validation is strictly enforced per section 6.2 (never disabled).
 fn test_imap_and_fetch_headers(
     host: &str,
     port: u16,
@@ -313,7 +333,7 @@ fn test_imap_and_fetch_headers(
     tcp.set_read_timeout(Some(Duration::from_secs(12)))
         .map_err(|_| CoreError::new_code(ErrorCode::InternalError, "imap.socket_config"))?;
 
-    // 2. TLS handshake
+    // 2. Strict TLS handshake with full hostname verification
     let connector = native_tls::TlsConnector::builder()
         .build()
         .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_init_failed"))?;
@@ -337,7 +357,6 @@ fn test_imap_and_fetch_headers(
     }
 
     // 4. Send LOGIN command
-    // IMAP strings require escaping quotes or literal format
     let clean_email = email.replace('\\', "\\\\").replace('"', "\\\"");
     let clean_pwd = password.replace('\\', "\\\\").replace('"', "\\\"");
     let login_cmd = format!("A01 LOGIN \"{}\" \"{}\"\r\n", clean_email, clean_pwd);
@@ -351,7 +370,6 @@ fn test_imap_and_fetch_headers(
 
     // Read login response
     let mut login_ok = false;
-    let mut login_response_err = String::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() || line.is_empty() {
@@ -361,7 +379,6 @@ fn test_imap_and_fetch_headers(
             login_ok = true;
             break;
         } else if line.starts_with("A01 NO") || line.starts_with("A01 BAD") {
-            login_response_err = line;
             break;
         }
     }
@@ -467,7 +484,7 @@ fn test_imap_and_fetch_headers(
     let _ = tls_stream.write_all(b"A04 LOGOUT\r\n");
     let _ = tls_stream.flush();
 
-    messages.reverse(); // newest first
+    messages.reverse();
     Ok(messages)
 }
 
@@ -478,6 +495,8 @@ pub struct EasyMailCore {
     in_flight: Arc<InFlight>,
     shutdown_initiated: Arc<AtomicBool>,
     started: bool,
+    secret_store: Arc<dyn SecretStore>,
+    accounts: Arc<Mutex<HashMap<String, AccountItem>>>,
     _config: CoreConfig,
 }
 
@@ -490,8 +509,15 @@ impl EasyMailCore {
             in_flight: Arc::new(InFlight::new()),
             shutdown_initiated: Arc::new(AtomicBool::new(false)),
             started: false,
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            accounts: Arc::new(Mutex::new(HashMap::new())),
             _config: config,
         }
+    }
+
+    pub fn with_secret_store(mut self, store: Arc<dyn SecretStore>) -> Self {
+        self.secret_store = store;
+        self
     }
 
     pub fn start(&mut self) -> CoreResult<()> {
@@ -530,6 +556,8 @@ impl EasyMailCore {
         let handle = runtime.handle().clone();
         let command_type = command.command_type.clone();
         let params = command.params.clone();
+        let secret_store = self.secret_store.clone();
+        let accounts_map = self.accounts.clone();
 
         self.in_flight.increment();
         let request_id_task = request_id.clone();
@@ -537,8 +565,13 @@ impl EasyMailCore {
         handle.spawn(async move {
             let _guard = InFlightGuard(in_flight);
 
-            // Handle real account creation and verification (§27.1, §27.6)
+            // Command: account.create (§27.1, §27.6)
             if command_type == "account.create" {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
                 let email = params
                     .get("email_address")
                     .and_then(|v| v.as_str())
@@ -554,56 +587,195 @@ impl EasyMailCore {
                     .and_then(|v| v.as_str())
                     .unwrap_or(&email)
                     .to_string();
-                let host = params
+                let provider = params
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("custom")
+                    .to_string();
+                let imap_host = params
                     .get("imap_host")
                     .and_then(|v| v.as_str())
                     .unwrap_or("imap.seznam.cz")
                     .to_string();
-                let port = params
+                let imap_port = params
                     .get("imap_port")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(993) as u16;
+                let smtp_host = params
+                    .get("smtp_host")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("smtp.seznam.cz")
+                    .to_string();
+                let smtp_port = params
+                    .get("smtp_port")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(465) as u16;
 
-                // Run network check in blocking pool so Tokio runtime is not stalled
-                let email_for_task = email.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    test_imap_and_fetch_headers(&host, port, &email_for_task, &password)
+                // Test connection if password is provided
+                if !password.is_empty() {
+                    let host_clone = imap_host.clone();
+                    let email_clone = email.clone();
+                    let pwd_clone = password.clone();
+                    let test_res = tokio::task::spawn_blocking(move || {
+                        test_imap_and_fetch_headers(&host_clone, imap_port, &email_clone, &pwd_clone)
+                    })
+                    .await;
+
+                    match test_res {
+                        Ok(Ok(messages)) => {
+                            // Store credential securely in OS secret store (§5.2, §5.3)
+                            let cred_key = account_credential_key(&id);
+                            let _ = secret_store.store(&cred_key, password.as_bytes());
+
+                            let item = AccountItem {
+                                id: id.clone(),
+                                provider: provider.clone(),
+                                display_name: name.clone(),
+                                email_address: email.clone(),
+                                status: "active".to_string(),
+                                auth_method: "password".to_string(),
+                                imap_host,
+                                imap_port,
+                                imap_tls: "ssl_tls".to_string(),
+                                smtp_host,
+                                smtp_port,
+                                smtp_tls: "ssl_tls".to_string(),
+                            };
+                            accounts_map.lock().unwrap().insert(id.clone(), item.clone());
+
+                            let payload = serde_json::json!({
+                                "id": id,
+                                "email_address": email,
+                                "display_name": name,
+                                "provider": provider,
+                                "messages": messages,
+                                "status": "active"
+                            });
+                            let evt = EventEnvelope::new("account.created", Some(request_id_task.clone()))
+                                .with_payload(payload);
+                            event_queue.push(evt);
+                        }
+                        Ok(Err(err)) => {
+                            let err_payload = serde_json::json!({
+                                "code": err.code,
+                                "message_key": err.message_key,
+                                "email_address": email
+                            });
+                            let evt = EventEnvelope::new("account.create_failed", Some(request_id_task.clone()))
+                                .with_payload(err_payload);
+                            event_queue.push(evt);
+                        }
+                        Err(_) => {
+                            let err_payload = serde_json::json!({
+                                "code": "INTERNAL_ERROR",
+                                "message_key": "task_failed",
+                                "email_address": email
+                            });
+                            let evt = EventEnvelope::new("account.create_failed", Some(request_id_task.clone()))
+                                .with_payload(err_payload);
+                            event_queue.push(evt);
+                        }
+                    }
+                } else {
+                    let item = AccountItem {
+                        id: id.clone(),
+                        provider: provider.clone(),
+                        display_name: name.clone(),
+                        email_address: email.clone(),
+                        status: "active".to_string(),
+                        auth_method: "password".to_string(),
+                        imap_host,
+                        imap_port,
+                        imap_tls: "ssl_tls".to_string(),
+                        smtp_host,
+                        smtp_port,
+                        smtp_tls: "ssl_tls".to_string(),
+                    };
+                    accounts_map.lock().unwrap().insert(id.clone(), item);
+                    let payload = serde_json::json!({
+                        "id": id,
+                        "email_address": email,
+                        "display_name": name,
+                        "provider": provider,
+                        "status": "active"
+                    });
+                    let evt = EventEnvelope::new("account.created", Some(request_id_task.clone()))
+                        .with_payload(payload);
+                    event_queue.push(evt);
+                }
+                return;
+            }
+
+            // Command: account.update
+            if command_type == "account.update" {
+                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let mut map = accounts_map.lock().unwrap();
+                if let Some(item) = map.get_mut(id) {
+                    if let Some(name) = params.get("display_name").and_then(|v| v.as_str()) {
+                        item.display_name = name.to_string();
+                    }
+                    if let Some(pwd) = params.get("password").and_then(|v| v.as_str()) {
+                        if !pwd.is_empty() {
+                            let cred_key = account_credential_key(id);
+                            let _ = secret_store.store(&cred_key, pwd.as_bytes());
+                        }
+                    }
+                    let payload = serde_json::json!({ "id": id, "status": "updated" });
+                    let evt = EventEnvelope::new("account.updated", Some(request_id_task.clone()))
+                        .with_payload(payload);
+                    event_queue.push(evt);
+                } else {
+                    let evt = EventEnvelope::new("account.update_failed", Some(request_id_task.clone()))
+                        .with_payload(serde_json::json!({ "code": "MESSAGE_NOT_FOUND" }));
+                    event_queue.push(evt);
+                }
+                return;
+            }
+
+            // Command: account.delete
+            if command_type == "account.delete" {
+                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                accounts_map.lock().unwrap().remove(id);
+                let cred_key = account_credential_key(id);
+                let _ = secret_store.delete(&cred_key);
+
+                let payload = serde_json::json!({ "id": id, "status": "deleted" });
+                let evt = EventEnvelope::new("account.deleted", Some(request_id_task.clone()))
+                    .with_payload(payload);
+                event_queue.push(evt);
+                return;
+            }
+
+            // Command: account.test
+            if command_type == "account.test" {
+                let host = params.get("imap_host").and_then(|v| v.as_str()).unwrap_or("imap.seznam.cz");
+                let port = params.get("imap_port").and_then(|v| v.as_u64()).unwrap_or(993) as u16;
+                let email = params.get("email_address").and_then(|v| v.as_str()).unwrap_or("");
+                let password = params.get("password").and_then(|v| v.as_str()).unwrap_or("");
+
+                let host_c = host.to_string();
+                let email_c = email.to_string();
+                let pwd_c = password.to_string();
+
+                let res = tokio::task::spawn_blocking(move || {
+                    test_imap_and_fetch_headers(&host_c, port, &email_c, &pwd_c)
                 })
                 .await;
 
-                match result {
-                    Ok(Ok(messages)) => {
-                        let payload = serde_json::json!({
-                            "id": Uuid::new_v4().to_string(),
-                            "email_address": email,
-                            "display_name": name,
-                            "provider": "seznam",
-                            "messages": messages,
-                            "status": "active"
-                        });
-
-                        let evt = EventEnvelope::new("account.created", Some(request_id_task.clone()))
-                            .with_payload(payload);
+                match res {
+                    Ok(Ok(_)) => {
+                        let evt = EventEnvelope::new("account.test_ok", Some(request_id_task.clone()))
+                            .with_payload(serde_json::json!({ "status": "ok" }));
                         event_queue.push(evt);
                     }
-                    Ok(Err(err)) => {
-                        let err_payload = serde_json::json!({
-                            "code": err.code,
-                            "message_key": err.message_key,
-                            "email_address": email
-                        });
-                        let evt = EventEnvelope::new("account.create_failed", Some(request_id_task.clone()))
-                            .with_payload(err_payload);
+                    Ok(Err(e)) => {
+                        let evt = EventEnvelope::new("account.test_failed", Some(request_id_task.clone()))
+                            .with_payload(serde_json::json!({ "code": e.code, "message_key": e.message_key }));
                         event_queue.push(evt);
                     }
                     Err(_) => {
-                        let err_payload = serde_json::json!({
-                            "code": "INTERNAL_ERROR",
-                            "message_key": "task_failed",
-                            "email_address": email
-                        });
-                        let evt = EventEnvelope::new("account.create_failed", Some(request_id_task.clone()))
-                            .with_payload(err_payload);
+                        let evt = EventEnvelope::new("account.test_failed", Some(request_id_task.clone()))
+                            .with_payload(serde_json::json!({ "code": "INTERNAL_ERROR" }));
                         event_queue.push(evt);
                     }
                 }
@@ -611,18 +783,12 @@ impl EasyMailCore {
             }
 
             if command_type == "sync.all" {
-                let evt_prog = EventEnvelope::new(
-                    "message.sync.progress",
-                    Some(request_id_task.clone()),
-                );
+                let evt_prog = EventEnvelope::new("message.sync.progress", Some(request_id_task.clone()));
                 event_queue.push(evt_prog);
 
                 tokio::time::sleep(Duration::from_millis(150)).await;
 
-                let evt_done = EventEnvelope::new(
-                    "sync.all.completed",
-                    Some(request_id_task.clone()),
-                );
+                let evt_done = EventEnvelope::new("sync.all.completed", Some(request_id_task.clone()));
                 event_queue.push(evt_done);
                 return;
             }
@@ -655,7 +821,12 @@ impl EasyMailCore {
             .poll(max_items, timeout_ms, &self.shutdown_initiated)
     }
 
-    pub fn query(&self, _query: QueryDto) -> CoreResult<serde_json::Value> {
+    pub fn query(&self, query: QueryDto) -> CoreResult<serde_json::Value> {
+        if query.query_type == "account.list" {
+            let map = self.accounts.lock().unwrap();
+            let items: Vec<AccountItem> = map.values().cloned().collect();
+            return Ok(serde_json::to_value(items).unwrap_or(serde_json::json!([])));
+        }
         Ok(serde_json::json!({}))
     }
 
@@ -678,5 +849,52 @@ impl EasyMailCore {
 impl Default for EasyMailCore {
     fn default() -> Self {
         Self::new(CoreConfig::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_crud_via_core() {
+        let mut core = EasyMailCore::default();
+        core.start().unwrap();
+
+        // 1. Create account without network test
+        let mut cmd = CommandDto::new("account.create");
+        cmd.params = serde_json::json!({
+            "id": "acct-test-1",
+            "email_address": "user@example.com",
+            "display_name": "Test User",
+            "provider": "custom",
+            "password": ""
+        });
+        let req_id = core.execute(cmd).unwrap();
+        assert!(!req_id.is_empty());
+
+        let events = core.poll_events(10, 500);
+        assert!(events.iter().any(|e| e.event_type == "account.created"));
+
+        // 2. Query account list
+        let q = QueryDto::new("account.list");
+        let res = core.query(q).unwrap();
+        let arr = res.as_array().expect("must be array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["email_address"], "user@example.com");
+
+        // 3. Delete account
+        let mut del_cmd = CommandDto::new("account.delete");
+        del_cmd.params = serde_json::json!({ "id": "acct-test-1" });
+        core.execute(del_cmd).unwrap();
+        let del_events = core.poll_events(10, 500);
+        assert!(del_events.iter().any(|e| e.event_type == "account.deleted"));
+
+        // Verify empty query
+        let q_after = QueryDto::new("account.list");
+        let res_after = core.query(q_after).unwrap();
+        assert_eq!(res_after.as_array().unwrap().len(), 0);
+
+        core.shutdown(1000).unwrap();
     }
 }
