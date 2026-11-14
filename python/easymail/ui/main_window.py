@@ -108,7 +108,7 @@ class EasyMailMainWindow(wx.Frame):
 
         self.preview_visible = True
 
-    def _setup_shortcuts() -> None:
+    def _setup_shortcuts(self) -> None:
         """Register accelerators for Ctrl+1, Ctrl+2, Ctrl+3, F8, etc. (§10.1)."""
         accel_entries = [
             (wx.ACCEL_CTRL, ord("1"), wx.NewIdRef()),
