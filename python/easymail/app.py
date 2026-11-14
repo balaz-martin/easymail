@@ -2,7 +2,18 @@
 
 import sys
 from typing import Optional
-import wx
+
+try:
+    import wx
+except ImportError:
+    print(
+        "Chyba: Knihovna wxPython nebyla nalezena.\n"
+        "Ujistěte se, že spouštíte skript z aktivovaného virtuálního prostředí (.venv),\n"
+        "nebo nainstalujte závislosti příkazem:\n"
+        "    pip install wxPython",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 from easymail.ui.main_window import EasyMailMainWindow
 
