@@ -3,12 +3,12 @@
 Prerequisite: the Rust extension must be built and installed into this
 virtual environment first:
 
-    cd crates\easymail-python
-    ..\..\.venv\Scripts\python.exe -m maturin develop
+    cd crates/easymail-python
+    ../../.venv/Scripts/python.exe -m maturin develop
 
 Run from the repository root:
 
-    .venv\Scripts\python.exe -m pytest tests\python
+    .venv/Scripts/python.exe -m pytest tests/python
 """
 
 import json
