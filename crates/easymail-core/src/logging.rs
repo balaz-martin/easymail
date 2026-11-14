@@ -21,7 +21,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::CoreError;
+use crate::{CoreError, CoreResult};
 
 /// Substrings that mark a parameter key as a potential secret carrier or as
 /// protected message metadata. Matching is case-insensitive and
