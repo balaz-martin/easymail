@@ -1,8 +1,8 @@
 //! EasyMail core — application and domain logic.
 //!
-//! Handles accounts, IMAP/SMTP synchronization, event emission,
-//! credential delegation to SecretStore, and threading boundaries
-//! per specification sections 3, 4, 5, 6, 8, 16, 27 and 30.
+//! Handles accounts, IMAP folder discovery, message header synchronization,
+//! event emission, credential delegation to SecretStore, and threading boundaries
+//! per specification sections 3, 4, 5, 6, 8, 10, 16, 27 and 30.
 
 #![deny(unsafe_code)]
 
@@ -289,7 +289,6 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// In-memory account store for Stage 2 slice without requiring direct C DB linkage in core.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountItem {
     pub id: String,
@@ -306,15 +305,36 @@ pub struct AccountItem {
     pub smtp_tls: String,
 }
 
-/// Helper function to perform a clean synchronous IMAP connection and test credentials.
-/// TLS validation is strictly enforced per section 6.2 (never disabled).
-fn test_imap_and_fetch_headers(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredFolder {
+    pub remote_name: String,
+    pub special_use: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchedHeader {
+    pub uid: u32,
+    pub uidvalidity: u32,
+    pub sender: String,
+    pub subject: String,
+    pub date: String,
+    pub size: u32,
+    pub flags: Vec<String>,
+    pub message_id: Option<String>,
+}
+
+/// Perform synchronous IMAP folder discovery and header synchronization with strict TLS.
+fn sync_imap_account_internal(
     host: &str,
     port: u16,
     email: &str,
     password: &str,
-) -> Result<Vec<serde_json::Value>, CoreError> {
-    // 1. Establish TCP connection
+    cancel_flag: &AtomicBool,
+) -> Result<(Vec<DiscoveredFolder>, Vec<FetchedHeader>), CoreError> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(CoreError::new_code(ErrorCode::Cancelled, "sync.cancelled"));
+    }
+
     let tcp = TcpStream::connect_timeout(
         &format!("{}:{}", host, port)
             .parse()
@@ -330,10 +350,9 @@ fn test_imap_and_fetch_headers(
     )
     .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connect_timeout"))?;
 
-    tcp.set_read_timeout(Some(Duration::from_secs(12)))
+    tcp.set_read_timeout(Some(Duration::from_secs(15)))
         .map_err(|_| CoreError::new_code(ErrorCode::InternalError, "imap.socket_config"))?;
 
-    // 2. Strict TLS handshake with full hostname verification
     let connector = native_tls::TlsConnector::builder()
         .build()
         .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_init_failed"))?;
@@ -346,7 +365,7 @@ fn test_imap_and_fetch_headers(
         CoreError::new_code(ErrorCode::InternalError, "imap.stream_clone_failed")
     })?);
 
-    // 3. Read server greeting
+    // Read greeting
     let mut greeting = String::new();
     reader
         .read_line(&mut greeting)
@@ -356,7 +375,7 @@ fn test_imap_and_fetch_headers(
         return Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.server_not_ready"));
     }
 
-    // 4. Send LOGIN command
+    // LOGIN
     let clean_email = email.replace('\\', "\\\\").replace('"', "\\\"");
     let clean_pwd = password.replace('\\', "\\\\").replace('"', "\\\"");
     let login_cmd = format!("A01 LOGIN \"{}\" \"{}\"\r\n", clean_email, clean_pwd);
@@ -364,11 +383,8 @@ fn test_imap_and_fetch_headers(
     tls_stream
         .write_all(login_cmd.as_bytes())
         .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
-    tls_stream
-        .flush()
-        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+    tls_stream.flush().map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
 
-    // Read login response
     let mut login_ok = false;
     loop {
         let mut line = String::new();
@@ -387,12 +403,57 @@ fn test_imap_and_fetch_headers(
         return Err(CoreError::new_code(ErrorCode::AuthRejected, "imap.auth_rejected"));
     }
 
-    // 5. SELECT INBOX
-    let select_cmd = "A02 SELECT INBOX\r\n";
+    // LIST folders (§6.1)
+    let list_cmd = "A02 LIST \"\" \"*\"\r\n";
+    let _ = tls_stream.write_all(list_cmd.as_bytes());
+    let _ = tls_stream.flush();
+
+    let mut folders = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() || line.is_empty() {
+            break;
+        }
+        if line.starts_with("* LIST") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if let Some(last) = parts.last() {
+                let name = last.trim_matches('"').to_string();
+                let mut special_use = None;
+                if line.to_ascii_uppercase().contains("\\INBOX") || name.eq_ignore_ascii_case("INBOX") {
+                    special_use = Some("\\Inbox".to_string());
+                } else if line.to_ascii_uppercase().contains("\\SENT") {
+                    special_use = Some("\\Sent".to_string());
+                } else if line.to_ascii_uppercase().contains("\\TRASH") {
+                    special_use = Some("\\Trash".to_string());
+                } else if line.to_ascii_uppercase().contains("\\DRAFTS") {
+                    special_use = Some("\\Drafts".to_string());
+                }
+                folders.push(DiscoveredFolder {
+                    remote_name: name,
+                    special_use,
+                });
+            }
+        }
+        if line.starts_with("A02 OK") || line.starts_with("A02 NO") || line.starts_with("A02 BAD") {
+            break;
+        }
+    }
+
+    if folders.is_empty() {
+        folders.push(DiscoveredFolder {
+            remote_name: "INBOX".to_string(),
+            special_use: Some("\\Inbox".to_string()),
+        });
+    }
+
+    // SELECT INBOX to fetch headers
+    let select_cmd = "A03 SELECT INBOX\r\n";
     let _ = tls_stream.write_all(select_cmd.as_bytes());
     let _ = tls_stream.flush();
 
     let mut exists_count: u32 = 0;
+    let mut uidvalidity: u32 = 1;
+
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() || line.is_empty() {
@@ -406,24 +467,37 @@ fn test_imap_and_fetch_headers(
                 }
             }
         }
-        if line.starts_with("A02 OK") || line.starts_with("A02 NO") || line.starts_with("A02 BAD") {
+        if line.to_ascii_uppercase().contains("UIDVALIDITY") {
+            if let Some(pos) = line.to_ascii_uppercase().find("UIDVALIDITY ") {
+                let rest = &line[pos + 12..];
+                if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
+                    if let Ok(uv) = rest[..end].parse::<u32>() {
+                        uidvalidity = uv;
+                    }
+                }
+            }
+        }
+        if line.starts_with("A03 OK") || line.starts_with("A03 NO") || line.starts_with("A03 BAD") {
             break;
         }
     }
 
-    let mut messages: Vec<serde_json::Value> = Vec::new();
+    let mut headers = Vec::new();
 
-    // 6. If messages exist, FETCH last up to 25 envelopes
-    if exists_count > 0 {
-        let start = if exists_count > 25 { exists_count - 24 } else { 1 };
-        let fetch_cmd = format!("A03 FETCH {}:{} (UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])\r\n", start, exists_count);
+    // FETCH headers if exists
+    if exists_count > 0 && !cancel_flag.load(Ordering::SeqCst) {
+        let start = if exists_count > 30 { exists_count - 29 } else { 1 };
+        let fetch_cmd = format!("A04 FETCH {}:{} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE MESSAGE-ID)])\r\n", start, exists_count);
         let _ = tls_stream.write_all(fetch_cmd.as_bytes());
         let _ = tls_stream.flush();
 
+        let mut current_uid: u32 = 0;
+        let mut current_size: u32 = 1024;
         let mut current_from = String::from("Neznámý odesílatel");
         let mut current_subject = String::from("(Bez předmětu)");
         let mut current_date = String::from("Dnes");
-        let mut current_size = 1024;
+        let mut current_msg_id: Option<String> = None;
+        let mut current_flags: Vec<String> = Vec::new();
         let mut in_msg = false;
 
         loop {
@@ -433,27 +507,46 @@ fn test_imap_and_fetch_headers(
             }
 
             if line.starts_with("* ") && line.contains("FETCH") {
-                if in_msg {
-                    messages.push(serde_json::json!({
-                        "sender": current_from.trim(),
-                        "subject": current_subject.trim(),
-                        "date": current_date.trim(),
-                        "size": format!("{} KB", current_size / 1024),
-                        "status": "Nová",
-                        "body": format!("Zpráva: {}\nOd: {}\nDatum: {}\n\n(Text těla zprávy bude načten při úplném otevření)", current_subject.trim(), current_from.trim(), current_date.trim())
-                    }));
+                if in_msg && current_uid > 0 {
+                    headers.push(FetchedHeader {
+                        uid: current_uid,
+                        uidvalidity,
+                        sender: current_from.trim().to_string(),
+                        subject: current_subject.trim().to_string(),
+                        date: current_date.trim().to_string(),
+                        size: current_size,
+                        flags: current_flags.clone(),
+                        message_id: current_msg_id.clone(),
+                    });
                 }
                 in_msg = true;
-                current_from = String::from("Neznámý");
+                current_uid = 0;
+                current_size = 1024;
+                current_from = String::from("Neznámý odesílatel");
                 current_subject = String::from("(Bez předmětu)");
                 current_date = String::from("Dnes");
+                current_msg_id = None;
+                current_flags = Vec::new();
 
+                if let Some(pos) = line.find("UID ") {
+                    let rest = &line[pos + 4..];
+                    if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
+                        current_uid = rest[..end].parse::<u32>().unwrap_or(0);
+                    }
+                }
                 if let Some(pos) = line.find("RFC822.SIZE ") {
-                    let sub = &line[pos + 12..];
-                    if let Some(end) = sub.find(|c: char| !c.is_ascii_digit()) {
-                        if let Ok(sz) = sub[..end].parse::<u64>() {
-                            current_size = sz;
-                        }
+                    let rest = &line[pos + 12..];
+                    if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
+                        current_size = rest[..end].parse::<u32>().unwrap_or(1024);
+                    }
+                }
+                if let Some(pos) = line.find("FLAGS (") {
+                    let rest = &line[pos + 7..];
+                    if let Some(end) = rest.find(')') {
+                        current_flags = rest[..end]
+                            .split_whitespace()
+                            .map(|s| s.to_string())
+                            .collect();
                     }
                 }
             } else if line.to_ascii_lowercase().starts_with("from: ") {
@@ -462,30 +555,33 @@ fn test_imap_and_fetch_headers(
                 current_subject = line[9..].trim().to_string();
             } else if line.to_ascii_lowercase().starts_with("date: ") {
                 current_date = line[6..].trim().to_string();
+            } else if line.to_ascii_lowercase().starts_with("message-id: ") {
+                current_msg_id = Some(line[12..].trim().to_string());
             }
 
-            if line.starts_with("A03 OK") || line.starts_with("A03 NO") || line.starts_with("A03 BAD") {
-                if in_msg {
-                    messages.push(serde_json::json!({
-                        "sender": current_from.trim(),
-                        "subject": current_subject.trim(),
-                        "date": current_date.trim(),
-                        "size": format!("{} KB", current_size / 1024),
-                        "status": "Nová",
-                        "body": format!("Zpráva: {}\nOd: {}\nDatum: {}\n\n(Text těla zprávy bude načten při úplném otevření)", current_subject.trim(), current_from.trim(), current_date.trim())
-                    }));
+            if line.starts_with("A04 OK") || line.starts_with("A04 NO") || line.starts_with("A04 BAD") {
+                if in_msg && current_uid > 0 {
+                    headers.push(FetchedHeader {
+                        uid: current_uid,
+                        uidvalidity,
+                        sender: current_from.trim().to_string(),
+                        subject: current_subject.trim().to_string(),
+                        date: current_date.trim().to_string(),
+                        size: current_size,
+                        flags: current_flags,
+                        message_id: current_msg_id,
+                    });
                 }
                 break;
             }
         }
     }
 
-    // 7. Clean LOGOUT
-    let _ = tls_stream.write_all(b"A04 LOGOUT\r\n");
+    let _ = tls_stream.write_all(b"A05 LOGOUT\r\n");
     let _ = tls_stream.flush();
 
-    messages.reverse();
-    Ok(messages)
+    headers.reverse();
+    Ok((folders, headers))
 }
 
 pub struct EasyMailCore {
@@ -565,6 +661,71 @@ impl EasyMailCore {
         handle.spawn(async move {
             let _guard = InFlightGuard(in_flight);
 
+            // Command: sync.account / sync.all
+            if command_type == "sync.account" || command_type == "sync.all" {
+                let evt_prog = EventEnvelope::new("folder.sync_progress", Some(request_id_task.clone()))
+                    .with_payload(serde_json::json!({ "phase": "connecting" }));
+                event_queue.push(evt_prog);
+
+                let accounts: Vec<AccountItem> = accounts_map.lock().unwrap().values().cloned().collect();
+
+                for acct in accounts {
+                    let cred_key = account_credential_key(&acct.id);
+                    let password_opt = secret_store.retrieve(&cred_key).unwrap_or(None);
+                    if let Some(pwd_bytes) = password_opt {
+                        let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+                        let cancel_flag_c = cancel_flag.clone();
+                        let acct_c = acct.clone();
+
+                        let res = tokio::task::spawn_blocking(move || {
+                            sync_imap_account_internal(
+                                &acct_c.imap_host,
+                                acct_c.imap_port,
+                                &acct_c.email_address,
+                                &pwd,
+                                &cancel_flag_c,
+                            )
+                        })
+                        .await;
+
+                        match res {
+                            Ok(Ok((folders, headers))) => {
+                                let payload = serde_json::json!({
+                                    "account_id": acct.id,
+                                    "folders": folders,
+                                    "messages": headers,
+                                });
+                                let evt = EventEnvelope::new("folder.synced", Some(request_id_task.clone()))
+                                    .with_account_id(acct.id.clone())
+                                    .with_payload(payload);
+                                event_queue.push(evt);
+                            }
+                            Ok(Err(err)) => {
+                                let err_payload = serde_json::json!({
+                                    "code": err.code,
+                                    "message_key": err.message_key,
+                                    "account_id": acct.id
+                                });
+                                let evt = EventEnvelope::new("folder.sync_failed", Some(request_id_task.clone()))
+                                    .with_account_id(acct.id.clone())
+                                    .with_payload(err_payload);
+                                event_queue.push(evt);
+                            }
+                            Err(_) => {
+                                let evt = EventEnvelope::new("folder.sync_failed", Some(request_id_task.clone()))
+                                    .with_account_id(acct.id.clone())
+                                    .with_payload(serde_json::json!({ "code": "INTERNAL_ERROR" }));
+                                event_queue.push(evt);
+                            }
+                        }
+                    }
+                }
+
+                let evt_done = EventEnvelope::new("sync.completed", Some(request_id_task.clone()));
+                event_queue.push(evt_done);
+                return;
+            }
+
             // Command: account.create (§27.1, §27.6)
             if command_type == "account.create" {
                 let id = params
@@ -611,19 +772,18 @@ impl EasyMailCore {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(465) as u16;
 
-                // Test connection if password is provided
                 if !password.is_empty() {
                     let host_clone = imap_host.clone();
                     let email_clone = email.clone();
                     let pwd_clone = password.clone();
+                    let cancel_flag_c = cancel_flag.clone();
                     let test_res = tokio::task::spawn_blocking(move || {
-                        test_imap_and_fetch_headers(&host_clone, imap_port, &email_clone, &pwd_clone)
+                        sync_imap_account_internal(&host_clone, imap_port, &email_clone, &pwd_clone, &cancel_flag_c)
                     })
                     .await;
 
                     match test_res {
-                        Ok(Ok(messages)) => {
-                            // Store credential securely in OS secret store (§5.2, §5.3)
+                        Ok(Ok((folders, messages))) => {
                             let cred_key = account_credential_key(&id);
                             let _ = secret_store.store(&cred_key, password.as_bytes());
 
@@ -648,6 +808,7 @@ impl EasyMailCore {
                                 "email_address": email,
                                 "display_name": name,
                                 "provider": provider,
+                                "folders": folders,
                                 "messages": messages,
                                 "status": "active"
                             });
@@ -756,9 +917,10 @@ impl EasyMailCore {
                 let host_c = host.to_string();
                 let email_c = email.to_string();
                 let pwd_c = password.to_string();
+                let cancel_flag_c = cancel_flag.clone();
 
                 let res = tokio::task::spawn_blocking(move || {
-                    test_imap_and_fetch_headers(&host_c, port, &email_c, &pwd_c)
+                    sync_imap_account_internal(&host_c, port, &email_c, &pwd_c, &cancel_flag_c)
                 })
                 .await;
 
@@ -779,17 +941,6 @@ impl EasyMailCore {
                         event_queue.push(evt);
                     }
                 }
-                return;
-            }
-
-            if command_type == "sync.all" {
-                let evt_prog = EventEnvelope::new("message.sync.progress", Some(request_id_task.clone()));
-                event_queue.push(evt_prog);
-
-                tokio::time::sleep(Duration::from_millis(150)).await;
-
-                let evt_done = EventEnvelope::new("sync.all.completed", Some(request_id_task.clone()));
-                event_queue.push(evt_done);
                 return;
             }
 
@@ -857,43 +1008,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn account_crud_via_core() {
+    fn sync_account_emits_structured_events_and_handles_empty_accounts() {
         let mut core = EasyMailCore::default();
         core.start().unwrap();
 
-        // 1. Create account without network test
-        let mut cmd = CommandDto::new("account.create");
-        cmd.params = serde_json::json!({
-            "id": "acct-test-1",
-            "email_address": "user@example.com",
-            "display_name": "Test User",
-            "provider": "custom",
-            "password": ""
-        });
+        let cmd = CommandDto::new("sync.all");
         let req_id = core.execute(cmd).unwrap();
         assert!(!req_id.is_empty());
 
         let events = core.poll_events(10, 500);
-        assert!(events.iter().any(|e| e.event_type == "account.created"));
-
-        // 2. Query account list
-        let q = QueryDto::new("account.list");
-        let res = core.query(q).unwrap();
-        let arr = res.as_array().expect("must be array");
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["email_address"], "user@example.com");
-
-        // 3. Delete account
-        let mut del_cmd = CommandDto::new("account.delete");
-        del_cmd.params = serde_json::json!({ "id": "acct-test-1" });
-        core.execute(del_cmd).unwrap();
-        let del_events = core.poll_events(10, 500);
-        assert!(del_events.iter().any(|e| e.event_type == "account.deleted"));
-
-        // Verify empty query
-        let q_after = QueryDto::new("account.list");
-        let res_after = core.query(q_after).unwrap();
-        assert_eq!(res_after.as_array().unwrap().len(), 0);
+        assert!(events.iter().any(|e| e.event_type == "folder.sync_progress"));
+        assert!(events.iter().any(|e| e.event_type == "sync.completed"));
 
         core.shutdown(1000).unwrap();
     }

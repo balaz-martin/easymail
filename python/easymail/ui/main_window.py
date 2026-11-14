@@ -185,6 +185,17 @@ class EasyMailMainWindow(wx.Frame):
             self.SetStatusText(f"Chyba přihlášení: {code}", 0)
             wx.MessageBox(msg, "Chyba ověření účtu", wx.OK | wx.ICON_ERROR, self)
 
+        elif event_type == "folder.synced":
+            synced_msgs = payload.get("messages", [])
+            if synced_msgs:
+                self.messages = synced_msgs
+                self._populate_message_list()
+            self.SetStatusText(f"Synchronizace dokončena ({len(self.messages)} zpráv)", 0)
+
+        elif event_type == "folder.sync_failed":
+            code = payload.get("code", "INTERNAL_ERROR")
+            self.SetStatusText(f"Synchronizace složek selhala: {code}", 0)
+
         elif event_type == "account.test_ok":
             self.SetStatusText("Test spojení proběhl úspěšně", 0)
             wx.MessageBox("Spojení se serverem a ověření účtu proběhlo úspěšně.", "Test účtu", wx.OK | wx.ICON_INFORMATION, self)
@@ -193,10 +204,10 @@ class EasyMailMainWindow(wx.Frame):
             self.SetStatusText(f"Test spojení selhal: {code}", 0)
             wx.MessageBox(f"Test spojení selhal: {code}", "Test účtu", wx.OK | wx.ICON_ERROR, self)
 
-        elif event_type == "message.sync.progress":
+        elif event_type == "folder.sync_progress":
             self.SetStatusText("Probíhá synchronizace pošty...", 0)
-        elif event_type.endswith(".completed"):
-            self.SetStatusText("Operace dokončena", 0)
+        elif event_type == "sync.completed":
+            self.SetStatusText("Synchronizace všech složek dokončena", 0)
 
     def _add_account_to_tree(self, account_data: Dict[str, Any]) -> None:
         """Add account and standard folders to the folder tree (§10.2)."""
@@ -220,7 +231,7 @@ class EasyMailMainWindow(wx.Frame):
             self.list_messages.SetItem(index, 1, m.get("sender", ""))
             self.list_messages.SetItem(index, 2, m.get("subject", ""))
             self.list_messages.SetItem(index, 3, m.get("date", ""))
-            self.list_messages.SetItem(index, 4, m.get("size", ""))
+            self.list_messages.SetItem(index, 4, str(m.get("size", "")))
 
         if self.messages:
             self.list_messages.Select(0)

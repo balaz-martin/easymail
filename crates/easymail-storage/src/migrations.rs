@@ -26,7 +26,7 @@ pub const INSERT_MIGRATION_RECORD_SQL: &str =
 pub const DELETE_MIGRATION_RECORD_SQL: &str =
     "DELETE FROM schema_migrations WHERE version = ?1;";
 
-/// DDL for initial core entities per specification section 4.1.
+/// DDL for initial core entities per specification section 4.1 and FTS5 search index.
 pub const INITIAL_SCHEMA_DDL: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY,
@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS folders (
     uidvalidity INTEGER,
     sync_state TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    UNIQUE(account_id, remote_name)
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -70,6 +71,31 @@ CREATE TABLE IF NOT EXISTS messages (
     updated_at TEXT NOT NULL,
     UNIQUE(account_id, folder_id, uidvalidity, uid)
 );
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    message_id UNINDEXED,
+    account_id UNINDEXED,
+    folder_id UNINDEXED,
+    sender,
+    subject,
+    date
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(message_id, account_id, folder_id, sender, subject, date)
+    VALUES (
+        new.id,
+        new.account_id,
+        new.folder_id,
+        json_extract(new.envelope, '$.sender'),
+        json_extract(new.envelope, '$.subject'),
+        new.date
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_ad AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE message_id = old.id;
+END;
 
 CREATE TABLE IF NOT EXISTS message_bodies (
     message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -158,35 +184,22 @@ CREATE TABLE IF NOT EXISTS sync_state (
 ";
 
 /// One schema migration.
-///
-/// `up` and `down` must each be a single transaction; the runner executes
-/// them inside `BEGIN`/`COMMIT` and keeps a verified backup before applying.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Migration {
-    /// Stable human-readable identifier, e.g. `"0001_initial_core_schema"`.
     pub id: &'static str,
-    /// Monotonically increasing version; the primary key of `schema_migrations`.
     pub version: u32,
-    /// Forward DDL/DML.
     pub up: &'static str,
-    /// Rollback DDL/DML.
     pub down: &'static str,
 }
 
-/// Record of an applied migration from the `schema_migrations` table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppliedMigration {
-    pub version: u32,
-    pub id: String,
-    pub applied_at: String,
-}
-
-/// Initial migration definition containing the required entities from section 4.1.
 pub const MIGRATION_0001: Migration = Migration {
     id: "0001_initial_core_schema",
     version: 1,
     up: INITIAL_SCHEMA_DDL,
     down: "
+        DROP TRIGGER IF EXISTS trg_messages_ad;
+        DROP TRIGGER IF EXISTS trg_messages_ai;
+        DROP TABLE IF EXISTS messages_fts;
         DROP TABLE IF EXISTS sync_state;
         DROP TABLE IF EXISTS rules;
         DROP TABLE IF EXISTS keybindings;
@@ -201,12 +214,8 @@ pub const MIGRATION_0001: Migration = Migration {
     ",
 };
 
-/// Migration registry per specification section 4.1.
 pub const MIGRATIONS: &[Migration] = &[MIGRATION_0001];
 
-/// Validate a migration registry.
-///
-/// Rejects duplicate ids, duplicate versions and non-increasing order.
 pub fn validate_registry(migrations: &[Migration]) -> Result<(), String> {
     for pair in migrations.windows(2) {
         let prev = &pair[0];
@@ -226,10 +235,6 @@ pub fn validate_registry(migrations: &[Migration]) -> Result<(), String> {
     Ok(())
 }
 
-/// Return the migrations not yet applied, in registry order.
-///
-/// `applied` lists versions already recorded in `schema_migrations`.
-/// An applied version that is absent from the registry is an error.
 pub fn plan_migrations<'a>(
     migrations: &'a [Migration],
     applied: &[u32],

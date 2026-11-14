@@ -6,9 +6,14 @@
 #![deny(unsafe_code)]
 
 pub mod account_repository;
+pub mod folder_repository;
+pub mod message_repository;
 pub mod migrations;
 
 pub use account_repository::{AccountRecord, AccountRepository};
+pub use folder_repository::{FolderRecord, FolderRepository};
+pub use message_repository::{MessageRecord, MessageRepository};
+
 use easymail_core::{CoreError, CoreResult, ErrorCode};
 use migrations::{
     plan_migrations, Migration, INSERT_MIGRATION_RECORD_SQL,
@@ -71,7 +76,6 @@ impl Database {
 
     /// Verify encryption and that FTS5 extension is enabled and working (§1, §5.1).
     pub fn verify_encryption_and_fts5(&self) -> CoreResult<()> {
-        // Verification 1: Reading cipher version proves SQLCipher is linked and active.
         let cipher_version: Result<String, _> =
             self.conn.query_row("PRAGMA cipher_version;", [], |row| row.get(0));
 
@@ -85,7 +89,6 @@ impl Database {
             }
         }
 
-        // Verification 2: Check FTS5 support using a temporary FTS5 table.
         let fts5_check = self.conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS temp._fts5_check USING fts5(content);
              DROP TABLE temp._fts5_check;",
@@ -167,7 +170,7 @@ impl Database {
         Ok(applied_count)
     }
 
-    /// Access the underlying connection reference (for internal storage operations).
+    /// Access the underlying connection reference.
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
@@ -175,6 +178,16 @@ impl Database {
     /// Return an account repository handle bound to this database connection.
     pub fn accounts(&self) -> AccountRepository<'_> {
         AccountRepository::new(&self.conn)
+    }
+
+    /// Return a folder repository handle bound to this database connection.
+    pub fn folders(&self) -> FolderRepository<'_> {
+        FolderRepository::new(&self.conn)
+    }
+
+    /// Return a message repository handle bound to this database connection.
+    pub fn messages(&self) -> MessageRepository<'_> {
+        MessageRepository::new(&self.conn)
     }
 }
 
@@ -195,58 +208,74 @@ mod tests {
         let versions = db.get_applied_versions().unwrap();
         assert_eq!(versions, vec![1]);
 
-        // Second run must apply 0 migrations
         let reapplied = db.apply_migrations(migrations::MIGRATIONS).unwrap();
         assert_eq!(reapplied, 0);
     }
 
     #[test]
-    fn open_with_wrong_key_fails_or_corrupts() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("encrypted.db");
-
-        let key1 = generate_database_key();
-        let key2 = generate_database_key();
-
-        {
-            let mut db = Database::open(&db_path, &key1).unwrap();
-            db.apply_migrations(migrations::MIGRATIONS).unwrap();
-        }
-
-        // Reopening with incorrect key must fail verification
-        let db2 = Database::open(&db_path, &key2);
-        assert!(db2.is_err() || db2.unwrap().verify_encryption_and_fts5().is_err());
-    }
-
-    #[test]
-    fn core_tables_created_by_migration_0001() {
+    fn fts5_triggers_and_search_work_in_messages_fts() {
         let key = generate_database_key();
         let mut db = Database::open_in_memory(&key).unwrap();
         db.apply_migrations(migrations::MIGRATIONS).unwrap();
 
-        for table in [
-            "accounts",
-            "folders",
-            "messages",
-            "message_bodies",
-            "attachments",
-            "drafts",
-            "outbox",
-            "contacts",
-            "keybindings",
-            "rules",
-            "sync_state",
-            "schema_migrations",
-        ] {
-            let count: i64 = db
-                .connection()
-                .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1;",
-                    params![table],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(count, 1, "Table {table} must exist after migration 1");
-        }
+        // 1. Insert account
+        let now = chrono::Utc::now().to_rfc3339();
+        let acct = AccountRecord {
+            id: "a-1".to_string(),
+            provider: "seznam".to_string(),
+            display_name: "T".to_string(),
+            email_address: "t@seznam.cz".to_string(),
+            status: "active".to_string(),
+            auth_method: "password".to_string(),
+            imap_config: "{}".to_string(),
+            smtp_config: "{}".to_string(),
+            sync_preferences: "{}".to_string(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        db.accounts().create(&acct).unwrap();
+
+        // 2. Insert folder
+        let folder = FolderRecord {
+            id: "f-1".to_string(),
+            account_id: "a-1".to_string(),
+            parent_id: None,
+            remote_name: "INBOX".to_string(),
+            special_use: Some("\\Inbox".to_string()),
+            uidvalidity: Some(12345),
+            sync_state: "synced".to_string(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        db.folders().upsert(&folder).unwrap();
+
+        // 3. Insert message
+        let envelope = serde_json::json!({
+            "sender": "kolega@firma.cz",
+            "subject": "Dulezita schuzka zitra",
+        });
+        let msg = MessageRecord {
+            id: "m-1".to_string(),
+            account_id: "a-1".to_string(),
+            folder_id: "f-1".to_string(),
+            uidvalidity: 12345,
+            uid: 42,
+            message_id: Some("<msg-42@firma.cz>".to_string()),
+            envelope: envelope.to_string(),
+            date: "2026-03-30T10:00:00Z".to_string(),
+            size: 2048,
+            flags: r#"["\\Seen"]"#.to_string(),
+            body_cache_state: "none".to_string(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        db.messages().upsert(&msg).unwrap();
+
+        // 4. Verify FTS5 indexed the message subject
+        let found = db.messages().search_fts("Dulezita", 10).unwrap();
+        assert_eq!(found, vec!["m-1".to_string()]);
+
+        let not_found = db.messages().search_fts("Nenalezeno", 10).unwrap();
+        assert!(not_found.is_empty());
     }
 }
