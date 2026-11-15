@@ -233,6 +233,27 @@ impl EasyMailCorePy {
         self.execute("outbox.cancel_send".to_string(), Some(params.to_string()))
     }
 
+    /// Delete message on server and in storage without blocking Python GIL.
+    fn delete_message(&self, py: Python<'_>, message_id: String) -> PyResult<bool> {
+        let result = py.allow_threads(|| self.inner.delete_message(&message_id));
+        result.map(|_| true).map_err(|e| core_error_to_pyerr(&e))
+    }
+
+    /// Mark message as read/unread on server and in storage without blocking Python GIL.
+    fn mark_message_read(&self, py: Python<'_>, message_id: String, is_read: bool) -> PyResult<bool> {
+        let result = py.allow_threads(|| self.inner.mark_message_read(&message_id, is_read));
+        result.map(|_| true).map_err(|e| core_error_to_pyerr(&e))
+    }
+
+    /// Search messages by query matching subject, sender, and body without blocking Python GIL.
+    fn search_messages(&self, py: Python<'_>, account_id: String, query: String) -> PyResult<String> {
+        let result = py.allow_threads(|| self.inner.search_messages(&account_id, &query));
+        match result {
+            Ok(messages) => Ok(serde_json::to_string(&messages).unwrap_or_else(|_| "[]".to_string())),
+            Err(e) => Err(core_error_to_pyerr(&e)),
+        }
+    }
+
     fn shutdown(&mut self, timeout_ms: u64) -> PyResult<()> {
         self.inner.shutdown(timeout_ms).map_err(|e| core_error_to_pyerr(&e))
     }

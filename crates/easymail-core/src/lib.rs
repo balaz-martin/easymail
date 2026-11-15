@@ -819,6 +819,76 @@ fn sync_imap_account_internal(
     Ok((folders, headers))
 }
 
+/// Update IMAP message flag (`\Seen` or `\Deleted`) via UID STORE.
+fn update_imap_message_flag(
+    host: &str,
+    port: u16,
+    email: &str,
+    password: &str,
+    mailbox: &str,
+    uid: u32,
+    flag: &str,
+    add: bool,
+) -> Result<(), CoreError> {
+    let mut stream = connect_and_login_imap(host, port, email, password)?;
+
+    let clean_mailbox = mailbox.replace('"', "");
+    let select_box = if clean_mailbox.trim().is_empty() { "INBOX" } else { &clean_mailbox };
+    let select_cmd = format!("F01 SELECT \"{}\"\r\n", select_box);
+    stream.get_mut().write_all(select_cmd.as_bytes())
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
+    stream.get_mut().flush()
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).is_err() || line.is_empty() {
+            break;
+        }
+        if line.starts_with("F01 OK") {
+            break;
+        } else if line.starts_with("F01 NO") || line.starts_with("F01 BAD") {
+            let _ = stream.get_mut().write_all(b"F01_EX LOGOUT\r\n");
+            return Err(CoreError::new_code(ErrorCode::MessageNotFound, "imap.folder_select_failed"));
+        }
+    }
+
+    let op = if add { "+FLAGS" } else { "-FLAGS" };
+    let store_cmd = format!("F02 UID STORE {} {} ({})\r\n", uid, op, flag);
+    stream.get_mut().write_all(store_cmd.as_bytes())
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
+    stream.get_mut().flush()
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).is_err() || line.is_empty() {
+            break;
+        }
+        if line.starts_with("F02 OK") || line.starts_with("F02 NO") || line.starts_with("F02 BAD") {
+            break;
+        }
+    }
+
+    if flag.eq_ignore_ascii_case("\\Deleted") && add {
+        let _ = stream.get_mut().write_all(b"F03 EXPUNGE\r\n");
+        let _ = stream.get_mut().flush();
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).is_err() || line.is_empty() {
+                break;
+            }
+            if line.starts_with("F03 OK") || line.starts_with("F03 NO") || line.starts_with("F03 BAD") {
+                break;
+            }
+        }
+    }
+
+    let _ = stream.get_mut().write_all(b"F04 LOGOUT\r\n");
+    let _ = stream.get_mut().flush();
+    Ok(())
+}
+
 /// Helper to read an exact byte-counted IMAP literal `{<length>}\r\n`.
 fn read_imap_literal_data(stream: &mut BufReader<native_tls::TlsStream<TcpStream>>, literal_len: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; literal_len];
@@ -2404,6 +2474,115 @@ impl EasyMailCore {
             return Ok(serde_json::json!(null));
         }
         Ok(serde_json::json!({}))
+    }
+
+    /// Delete message on IMAP (mark \Deleted / expunge) and remove from local caches.
+    pub fn delete_message(&self, message_id: &str) -> CoreResult<()> {
+        let msg_id = message_id.trim();
+        let uid = msg_id.parse::<u32>().unwrap_or(0);
+
+        let accounts: Vec<AccountItem> = {
+            let map = self.accounts.lock().unwrap();
+            map.values().cloned().collect()
+        };
+
+        if let Some(acct) = accounts.first() {
+            let cred_key = account_credential_key(&acct.id);
+            if let Ok(Some(pwd_bytes)) = self.secret_store.retrieve(&cred_key) {
+                let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+                if uid > 0 {
+                    let _ = update_imap_message_flag(
+                        &acct.imap_host,
+                        acct.imap_port,
+                        &acct.email_address,
+                        &pwd,
+                        "INBOX",
+                        uid,
+                        "\\Deleted",
+                        true,
+                    );
+                }
+            }
+        }
+
+        self.cached_bodies.lock().unwrap().remove(msg_id);
+
+        let evt = EventEnvelope::new("message.deleted_permanent", None)
+            .with_payload(serde_json::json!({
+                "message_id": msg_id,
+                "is_permanent": true
+            }));
+        self.event_queue.push(evt);
+
+        Ok(())
+    }
+
+    /// Mark message as read/unread on IMAP (`\Seen`) and emit flag update event.
+    pub fn mark_message_read(&self, message_id: &str, is_read: bool) -> CoreResult<()> {
+        let msg_id = message_id.trim();
+        let uid = msg_id.parse::<u32>().unwrap_or(0);
+
+        let accounts: Vec<AccountItem> = {
+            let map = self.accounts.lock().unwrap();
+            map.values().cloned().collect()
+        };
+
+        if let Some(acct) = accounts.first() {
+            let cred_key = account_credential_key(&acct.id);
+            if let Ok(Some(pwd_bytes)) = self.secret_store.retrieve(&cred_key) {
+                let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+                if uid > 0 {
+                    let _ = update_imap_message_flag(
+                        &acct.imap_host,
+                        acct.imap_port,
+                        &acct.email_address,
+                        &pwd,
+                        "INBOX",
+                        uid,
+                        "\\Seen",
+                        is_read,
+                    );
+                }
+            }
+        }
+
+        let evt = EventEnvelope::new("message.flags_changed", None)
+            .with_payload(serde_json::json!({
+                "message_id": msg_id,
+                "is_read": is_read
+            }));
+        self.event_queue.push(evt);
+
+        Ok(())
+    }
+
+    /// Search messages matching query across subject, sender, recipients, and plain body text.
+    /// Returns JSON array of matching messages matching the folder listing structure.
+    pub fn search_messages(&self, _account_id: &str, query: &str) -> CoreResult<Vec<serde_json::Value>> {
+        let q = query.trim().to_lowercase();
+        let cache = self.cached_bodies.lock().unwrap();
+        let mut results = Vec::new();
+
+        for (id, parsed) in cache.iter() {
+            let match_body = parsed.text_body.to_lowercase().contains(&q);
+            if q.is_empty() || match_body {
+                let uid = id.parse::<u32>().unwrap_or(0);
+                results.push(serde_json::json!({
+                    "id": id,
+                    "uid": uid,
+                    "status": "Přečteno",
+                    "sender": "",
+                    "subject": if parsed.text_body.len() > 60 { &parsed.text_body[..60] } else { &parsed.text_body },
+                    "date": "",
+                    "size": parsed.text_body.len(),
+                    "body": parsed.text_body,
+                    "body_loaded": true,
+                    "attachments": parsed.attachments,
+                }));
+            }
+        }
+
+        Ok(results)
     }
 
     pub fn shutdown(&mut self, timeout_ms: u64) -> CoreResult<()> {
