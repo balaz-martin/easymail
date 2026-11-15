@@ -183,6 +183,13 @@ CREATE TABLE IF NOT EXISTS sync_state (
 );
 ";
 
+/// Migration 0002: Indexes for Stage 4 fast queries (contacts autocomplete, rules ordering, messages filtering).
+pub const STAGE4_INDEXES_DDL: &str = "
+CREATE INDEX IF NOT EXISTS idx_contacts_lookup ON contacts(display_name, email_address);
+CREATE INDEX IF NOT EXISTS idx_rules_execution_order ON rules(execution_order ASC);
+CREATE INDEX IF NOT EXISTS idx_messages_folder_uid ON messages(folder_id, uid DESC);
+";
+
 /// One schema migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Migration {
@@ -214,7 +221,18 @@ pub const MIGRATION_0001: Migration = Migration {
     ",
 };
 
-pub const MIGRATIONS: &[Migration] = &[MIGRATION_0001];
+pub const MIGRATION_0002: Migration = Migration {
+    id: "0002_stage4_indexes",
+    version: 2,
+    up: STAGE4_INDEXES_DDL,
+    down: "
+        DROP INDEX IF EXISTS idx_messages_folder_uid;
+        DROP INDEX IF EXISTS idx_rules_execution_order;
+        DROP INDEX IF EXISTS idx_contacts_lookup;
+    ",
+};
+
+pub const MIGRATIONS: &[Migration] = &[MIGRATION_0001, MIGRATION_0002];
 
 pub fn validate_registry(migrations: &[Migration]) -> Result<(), String> {
     for pair in migrations.windows(2) {
@@ -331,7 +349,8 @@ mod tests {
     #[test]
     fn default_registry_is_valid() {
         validate_registry(MIGRATIONS).unwrap();
-        assert!(!MIGRATIONS.is_empty());
+        assert_eq!(MIGRATIONS.len(), 2);
         assert_eq!(MIGRATIONS[0].version, 1);
+        assert_eq!(MIGRATIONS[1].version, 2);
     }
 }

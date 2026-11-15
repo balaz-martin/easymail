@@ -1,4 +1,4 @@
-//! Repository for messages table per specification sections 4.1, 4.2 and 14.
+//! Repository for messages table per specification sections 4.1, 4.2, 4.3 and 14.
 //!
 //! Message identity rule (§4.2):
 //! The persistent remote message identifier is at least `(account_id, folder_id, uidvalidity, uid)`.
@@ -87,15 +87,58 @@ impl<'a> MessageRepository<'a> {
         Ok(messages.len())
     }
 
-    /// Update message read/seen flag.
+    /// Update message flags JSON array.
     pub fn update_flags(&self, message_id: &str, flags_json: &str) -> CoreResult<()> {
-        self.conn
+        let updated = self
+            .conn
             .execute(
                 "UPDATE messages SET flags = ?1, updated_at = ?2 WHERE id = ?3;",
                 params![flags_json, chrono::Utc::now().to_rfc3339(), message_id],
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.update_flags_failed"))?;
+
+        if updated == 0 {
+            return Err(CoreError::new_code(ErrorCode::MessageNotFound, "message.not_found"));
+        }
         Ok(())
+    }
+
+    /// Move message to a different local folder (§4.3, §13).
+    pub fn move_to_folder(&self, message_id: &str, target_folder_id: &str) -> CoreResult<()> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE messages SET folder_id = ?1, updated_at = ?2 WHERE id = ?3;",
+                params![target_folder_id, chrono::Utc::now().to_rfc3339(), message_id],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.move_failed"))?;
+
+        if updated == 0 {
+            return Err(CoreError::new_code(ErrorCode::MessageNotFound, "message.not_found"));
+        }
+        Ok(())
+    }
+
+    /// Permanently delete message from local database cache (§4.3).
+    pub fn delete_permanent(&self, message_id: &str) -> CoreResult<()> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM messages WHERE id = ?1;", params![message_id])
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.delete_failed"))?;
+
+        if deleted == 0 {
+            return Err(CoreError::new_code(ErrorCode::MessageNotFound, "message.not_found"));
+        }
+        Ok(())
+    }
+
+    /// Delete all messages in a folder (Empty Trash §26.5).
+    pub fn delete_all_in_folder(&self, folder_id: &str) -> CoreResult<usize> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM messages WHERE folder_id = ?1;", params![folder_id])
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "folder.empty_trash_failed"))?;
+        Ok(deleted)
     }
 
     /// Store cached message body (§4.1, §6.1 step 5).
@@ -121,7 +164,6 @@ impl<'a> MessageRepository<'a> {
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.save_body_failed"))?;
 
-        // Update body_cache_state on message
         let _ = self.conn.execute(
             "UPDATE messages SET body_cache_state = 'full', updated_at = ?1 WHERE id = ?2;",
             params![chrono::Utc::now().to_rfc3339(), body.message_id],
@@ -160,6 +202,45 @@ impl<'a> MessageRepository<'a> {
         }
     }
 
+    /// Retrieve a message by ID.
+    pub fn get_by_id(&self, message_id: &str) -> CoreResult<Option<MessageRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, account_id, folder_id, uidvalidity, uid,
+                        message_id, envelope, date, size, flags,
+                        body_cache_state, created_at, updated_at
+                 FROM messages WHERE id = ?1;",
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+
+        let mut rows = stmt
+            .query(params![message_id])
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+
+        if let Some(row) = rows.next().map_err(|_| {
+            CoreError::new_code(ErrorCode::StorageCorrupt, "message.read_failed")
+        })? {
+            Ok(Some(MessageRecord {
+                id: row.get(0).unwrap(),
+                account_id: row.get(1).unwrap(),
+                folder_id: row.get(2).unwrap(),
+                uidvalidity: row.get(3).unwrap(),
+                uid: row.get(4).unwrap(),
+                message_id: row.get(5).unwrap(),
+                envelope: row.get(6).unwrap(),
+                date: row.get(7).unwrap(),
+                size: row.get(8).unwrap(),
+                flags: row.get(9).unwrap(),
+                body_cache_state: row.get(10).unwrap(),
+                created_at: row.get(11).unwrap(),
+                updated_at: row.get(12).unwrap(),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// List messages in a folder ordered by UID descending.
     pub fn list_by_folder(&self, folder_id: &str, limit: usize) -> CoreResult<Vec<MessageRecord>> {
         let mut stmt = self
@@ -191,6 +272,72 @@ impl<'a> MessageRepository<'a> {
                 })
             })
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+
+        let mut list = Vec::new();
+        for m in rows {
+            list.push(
+                m.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.read_failed"))?,
+            );
+        }
+        Ok(list)
+    }
+
+    /// Filtered search over locally cached messages (§14).
+    pub fn search_filtered(
+        &self,
+        folder_id: Option<&str>,
+        term: &str,
+        only_unread: bool,
+        only_starred: bool,
+        limit: usize,
+    ) -> CoreResult<Vec<MessageRecord>> {
+        let pattern = format!("%{}%", term.trim());
+        let mut query = String::from(
+            "SELECT id, account_id, folder_id, uidvalidity, uid,
+                    message_id, envelope, date, size, flags,
+                    body_cache_state, created_at, updated_at
+             FROM messages WHERE 1=1",
+        );
+
+        if folder_id.is_some() {
+            query.push_str(" AND folder_id = ?1");
+        }
+        if !term.trim().is_empty() {
+            query.push_str(" AND (envelope LIKE ?2 OR date LIKE ?2)");
+        }
+        if only_unread {
+            query.push_str(" AND flags NOT LIKE '%\\Seen%'");
+        }
+        if only_starred {
+            query.push_str(" AND flags LIKE '%\\Flagged%'");
+        }
+        query.push_str(" ORDER BY uid DESC LIMIT ?3;");
+
+        let mut stmt = self
+            .conn
+            .prepare(&query)
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.search_failed"))?;
+
+        let fid_str = folder_id.unwrap_or("").to_string();
+        let rows = stmt
+            .query_map(params![fid_str, pattern, limit as i64], |row| {
+                Ok(MessageRecord {
+                    id: row.get(0)?,
+                    account_id: row.get(1)?,
+                    folder_id: row.get(2)?,
+                    uidvalidity: row.get(3)?,
+                    uid: row.get(4)?,
+                    message_id: row.get(5)?,
+                    envelope: row.get(6)?,
+                    date: row.get(7)?,
+                    size: row.get(8)?,
+                    flags: row.get(9)?,
+                    body_cache_state: row.get(10)?,
+                    created_at: row.get(11)?,
+                    updated_at: row.get(12)?,
+                })
+            })
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.search_failed"))?;
 
         let mut list = Vec::new();
         for m in rows {
