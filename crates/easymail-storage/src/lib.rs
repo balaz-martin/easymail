@@ -252,7 +252,15 @@ mod tests {
             id: "d-1".to_string(),
             account_id: "a-1".to_string(),
             revision: 1,
-            content: "Draft content 1".to_string(),
+            to_addresses: r#"["prijemce@example.cz"]"#.to_string(),
+            cc_addresses: "[]".to_string(),
+            bcc_addresses: "[]".to_string(),
+            subject: "Predmet konceptu".to_string(),
+            body_plain: "Draft content 1".to_string(),
+            body_html: None,
+            in_reply_to: None,
+            references_header: None,
+            attachments_json: "[]".to_string(),
             autosave_at: now.clone(),
             remote_sync_state: "local".to_string(),
             updated_at: now.clone(),
@@ -261,16 +269,17 @@ mod tests {
         db.drafts().save(&draft).unwrap();
         let fetched = db.drafts().get_by_id("d-1").unwrap().unwrap();
         assert_eq!(fetched.revision, 1);
-        assert_eq!(fetched.content, "Draft content 1");
+        assert_eq!(fetched.body_plain, "Draft content 1");
+        assert_eq!(fetched.subject, "Predmet konceptu");
 
         // Second save updates content and increments revision
         let mut draft_rev2 = draft.clone();
-        draft_rev2.content = "Draft content 2".to_string();
+        draft_rev2.body_plain = "Draft content 2".to_string();
         db.drafts().save(&draft_rev2).unwrap();
 
         let fetched_rev2 = db.drafts().get_by_id("d-1").unwrap().unwrap();
         assert_eq!(fetched_rev2.revision, 2);
-        assert_eq!(fetched_rev2.content, "Draft content 2");
+        assert_eq!(fetched_rev2.body_plain, "Draft content 2");
     }
 
     #[test]
