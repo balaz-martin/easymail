@@ -1,4 +1,4 @@
-"""Main application window per specification sections 10, 11, 13, 14, 26 and 27.
+"""Main application window per specification sections 10, 11, 13, 14, 15, 26 and 27.
 
 Layout:
   1. Folder and account tree (Ctrl+1)
@@ -6,7 +6,7 @@ Layout:
   3. Message preview (Ctrl+3, toggle F8)
   4. Separate Message Reader Window (Enter/Escape)
   5. Message Composer Window (Ctrl+N, Ctrl+R, Ctrl+Shift+R, Ctrl+L)
-  6. Stage 4 Productivity Dialogs (Contacts, Move/Copy, Rules, Event Log, Shortcuts)
+  6. Stage 4 & 5 Productivity Dialogs (Contacts, Move/Copy, Rules, Event Log, Shortcuts, Import/Export)
 """
 
 import email.header
@@ -21,6 +21,7 @@ from easymail.ui.account_wizard import AddAccountDialog
 from easymail.ui.composer_window import MessageComposerWindow
 from easymail.ui.contacts_dialog import ContactsDialog
 from easymail.ui.event_log_dialog import EventLogDialog
+from easymail.ui.import_export_dialog import ImportExportDialog
 from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
 from easymail.ui.move_dialog import MoveMessageDialog
 from easymail.ui.reader_window import MessageReaderWindow, clean_header_text
@@ -235,6 +236,14 @@ class EasyMailMainWindow(wx.Frame):
                 self.messages = list(synced_msgs)
                 self._populate_message_list()
             self.SetStatusText(f"Synchronizace dokončena ({len(self.messages)} zpráv)", 0)
+
+        elif event_type == "vcf.imported":
+            count = payload.get("imported_count", 0)
+            self.SetStatusText(f"Importováno {count} kontaktů z vCard", 0)
+
+        elif event_type == "mbox.imported":
+            count = payload.get("imported_count", 0)
+            self.SetStatusText(f"Importováno {count} zpráv z MBOX", 0)
 
         elif event_type == "message.moved":
             msg_id = payload.get("message_id")
@@ -666,6 +675,19 @@ class EasyMailMainWindow(wx.Frame):
         finally:
             dlg.Destroy()
 
+    def show_import_export_dialog(self) -> None:
+        cur_msg = self._get_selected_message()
+        dlg = ImportExportDialog(
+            self,
+            core=self.core,
+            current_message=cur_msg,
+            current_messages=self.messages,
+        )
+        try:
+            dlg.ShowModal()
+        finally:
+            dlg.Destroy()
+
     def show_event_log_dialog(self) -> None:
         dlg = EventLogDialog(self)
         try:
@@ -717,6 +739,8 @@ class EasyMailMainWindow(wx.Frame):
             show_about_dialog(self)
         elif action_id == "help.event_log":
             self.show_event_log_dialog()
+        elif action_id == "file.import_export":
+            self.show_import_export_dialog()
         elif action_id == "msg.new":
             self.open_new_composer()
         elif action_id == "msg.reply":

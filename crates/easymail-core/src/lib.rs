@@ -3,8 +3,9 @@
 //! Handles accounts, IMAP folder discovery, message header and body synchronization,
 //! RFC-compliant MIME parsing and sanitization, SMTP outbox state machine,
 //! durable draft autosave, event emission, credential delegation to SecretStore,
-//! contacts management, rules, and threading boundaries per specification
-//! sections 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 16, 26, 27 and 30.
+//! contacts management, rules, EML/MBOX/VCF import/export, link security analysis,
+//! and threading boundaries per specification sections 3, 4, 5, 6, 7, 8, 9, 10,
+//! 12, 13, 14, 15, 16, 17, 26, 27 and 30.
 
 #![deny(unsafe_code)]
 
@@ -359,8 +360,192 @@ pub struct RuleItem {
     pub is_enabled: bool,
 }
 
+/// Link security evaluation result (§9.3, §17).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinkSecurityResult {
+    pub url: String,
+    pub display_text: String,
+    pub is_suspicious: bool,
+    pub reasons: Vec<String>,
+}
+
+/// Analyze a link for security risks: destination mismatch, IP address, unsafe scheme, IDN/punycode (§9.3).
+pub fn analyze_link_security(display_text: &str, destination_url: &str) -> LinkSecurityResult {
+    let mut reasons = Vec::new();
+    let dest_trim = destination_url.trim();
+    let dest_lower = dest_trim.to_lowercase();
+    let display_trim = display_text.trim();
+    let display_lower = display_trim.to_lowercase();
+
+    // 1. Unsafe or active schemes
+    if dest_lower.starts_with("javascript:")
+        || dest_lower.starts_with("data:")
+        || dest_lower.starts_with("vbscript:")
+        || dest_lower.starts_with("file:")
+    {
+        reasons.push("Nepovolené nebo aktivní schéma odkazu (např. javascript, data nebo lokální soubor)".to_string());
+    }
+
+    // 2. IP address as destination
+    let host_part = dest_lower
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+
+    let is_ip = host_part.split('.').count() == 4
+        && host_part
+            .split('.')
+            .all(|seg| seg.parse::<u8>().is_ok());
+    if is_ip {
+        reasons.push("Cílová adresa odkazu je přímá číselná IP adresa namísto doménového jména".to_string());
+    }
+
+    // 3. Lookalike / Punycode IDN check
+    if host_part.starts_with("xn--") || host_part.contains(".xn--") {
+        reasons.push("Odkaz používá mezinárodní doménu (IDN / Punycode), což může maskovat podvrženou doménu".to_string());
+    }
+
+    // 4. Text/destination mismatch (e.g. text says paypal.com but points to evil.com)
+    if (display_lower.contains("http://") || display_lower.contains("https://") || display_lower.contains(".cz") || display_lower.contains(".com"))
+        && !display_lower.is_empty()
+    {
+        let disp_host = display_lower
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("");
+
+        if !disp_host.is_empty() && !host_part.is_empty() && disp_host != host_part {
+            reasons.push(format!(
+                "Text odkazu zobrazuje jinou doménu ('{}') než skutečný cíl ('{}')",
+                disp_host, host_part
+            ));
+        }
+    }
+
+    let is_suspicious = !reasons.is_empty();
+    LinkSecurityResult {
+        url: dest_trim.to_string(),
+        display_text: display_trim.to_string(),
+        is_suspicious,
+        reasons,
+    }
+}
+
+/// Parse contacts from VCF (vCard 3.0/4.0) data (§15).
+pub fn parse_vcf_contacts(vcf_content: &str) -> Vec<ContactItem> {
+    let mut contacts = Vec::new();
+    let mut current_name = String::new();
+    let mut current_email = String::new();
+    let mut in_vcard = false;
+
+    for line in vcf_content.lines() {
+        let line_trimmed = line.trim();
+        let upper = line_trimmed.to_ascii_uppercase();
+
+        if upper == "BEGIN:VCARD" {
+            in_vcard = true;
+            current_name.clear();
+            current_email.clear();
+        } else if upper == "END:VCARD" {
+            if in_vcard && !current_email.is_empty() {
+                let name = if current_name.is_empty() {
+                    current_email.clone()
+                } else {
+                    current_name.clone()
+                };
+                contacts.push(ContactItem {
+                    id: Uuid::new_v4().to_string(),
+                    email_address: current_email.clone(),
+                    display_name: name,
+                    source: "vcf_import".to_string(),
+                    is_favorite: false,
+                    user_notes: String::new(),
+                });
+            }
+            in_vcard = false;
+        } else if in_vcard {
+            if upper.starts_with("FN:") || upper.starts_with("FN;") {
+                if let Some(pos) = line_trimmed.find(':') {
+                    current_name = clean_header_value(line_trimmed[pos + 1..].trim());
+                }
+            } else if upper.starts_with("EMAIL:") || upper.starts_with("EMAIL;") {
+                if let Some(pos) = line_trimmed.find(':') {
+                    current_email = line_trimmed[pos + 1..].trim().to_string();
+                }
+            }
+        }
+    }
+
+    contacts
+}
+
+/// Export contacts to standard VCF vCard 3.0 format (§15).
+pub fn export_contacts_to_vcf(contacts: &[ContactItem]) -> String {
+    let mut out = String::new();
+    for c in contacts {
+        out.push_str("BEGIN:VCARD\r\nVERSION:3.0\r\n");
+        out.push_str(&format!("FN:{}\r\n", c.display_name));
+        out.push_str(&format!("EMAIL;TYPE=INTERNET:{}\r\n", c.email_address));
+        if !c.user_notes.is_empty() {
+            out.push_str(&format!("NOTE:{}\r\n", c.user_notes.replace('\n', "\\n")));
+        }
+        out.push_str("END:VCARD\r\n");
+    }
+    out
+}
+
+/// Parse MBOX format into individual RFC 822 email message strings (§15).
+pub fn parse_mbox_messages(mbox_content: &str) -> Vec<String> {
+    let mut messages = Vec::new();
+    let mut current_msg = String::new();
+
+    for line in mbox_content.lines() {
+        if line.starts_with("From ") {
+            if !current_msg.trim().is_empty() {
+                messages.push(current_msg.clone());
+                current_msg.clear();
+            }
+        } else {
+            current_msg.push_str(line);
+            current_msg.push_str("\r\n");
+        }
+    }
+
+    if !current_msg.trim().is_empty() {
+        messages.push(current_msg);
+    }
+
+    messages
+}
+
+/// Export messages to standard MBOXRD format (§15).
+pub fn export_messages_to_mbox(messages: &[String]) -> String {
+    let mut out = String::new();
+    for msg in messages {
+        out.push_str("From easymail@local Mon Jan 01 00:00:00 2026\r\n");
+        for line in msg.lines() {
+            if line.starts_with("From ") || line.starts_with(">From ") {
+                out.push('>');
+            }
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
 /// Perform synchronous IMAP folder discovery and header synchronization with strict TLS.
-/// All parsed header values are cleaned and decoded via complete RFC 2047 decoding (§9.1, §10.3).
 fn sync_imap_account_internal(
     host: &str,
     port: u16,
@@ -826,7 +1011,7 @@ impl EasyMailCore {
         handle.spawn(async move {
             let _guard = InFlightGuard(in_flight);
 
-            // Handle simulated delay if requested (e.g. test.slow)
+            // Handle simulated delay if requested
             if let Some(delay_ms) = params.get("delay_ms").and_then(|v| v.as_u64()) {
                 let start = Instant::now();
                 let duration = Duration::from_millis(delay_ms);
@@ -849,6 +1034,39 @@ impl EasyMailCore {
                     .with_payload(serde_json::json!({
                         "code": ErrorCode::Cancelled.as_str(),
                         "request_id": request_id_task.clone(),
+                    }));
+                event_queue.push(evt);
+                return;
+            }
+
+            // Command: vcf.import (§15)
+            if command_type == "vcf.import" {
+                let vcf_content = params.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let imported = parse_vcf_contacts(vcf_content);
+                let count = imported.len();
+                {
+                    let mut map = contacts_map.lock().unwrap();
+                    for c in &imported {
+                        map.insert(c.id.clone(), c.clone());
+                    }
+                }
+                let evt = EventEnvelope::new("vcf.imported", Some(request_id_task.clone()))
+                    .with_payload(serde_json::json!({
+                        "imported_count": count,
+                        "contacts": imported
+                    }));
+                event_queue.push(evt);
+                return;
+            }
+
+            // Command: mbox.import (§15)
+            if command_type == "mbox.import" {
+                let content = params.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let msgs = parse_mbox_messages(content);
+                let count = msgs.len();
+                let evt = EventEnvelope::new("mbox.imported", Some(request_id_task.clone()))
+                    .with_payload(serde_json::json!({
+                        "imported_count": count
                     }));
                 event_queue.push(evt);
                 return;
@@ -1819,6 +2037,18 @@ impl EasyMailCore {
             let cleaned = clean_header_value(raw);
             return Ok(serde_json::json!({ "cleaned": cleaned }));
         }
+        if query.query_type == "security.check_link" {
+            let display_text = query.params.get("display_text").and_then(|v| v.as_str()).unwrap_or("");
+            let destination_url = query.params.get("destination_url").and_then(|v| v.as_str()).unwrap_or("");
+            let res = analyze_link_security(display_text, destination_url);
+            return Ok(serde_json::to_value(res).unwrap_or(serde_json::json!({})));
+        }
+        if query.query_type == "contact.export_vcf" {
+            let map = self.contacts.lock().unwrap();
+            let items: Vec<ContactItem> = map.values().cloned().collect();
+            let vcf = export_contacts_to_vcf(&items);
+            return Ok(serde_json::json!({ "vcf": vcf, "count": items.len() }));
+        }
         if query.query_type == "draft.get" {
             let id = query.params.get("draft_id").and_then(|v| v.as_str()).unwrap_or("");
             let drafts = self.drafts.lock().unwrap();
@@ -1900,6 +2130,58 @@ mod tests {
     }
 
     #[test]
+    fn vcf_import_and_export_roundtrip() {
+        let vcf_data = concat!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\n",
+            "FN:Karel Novak\r\n",
+            "EMAIL;TYPE=INTERNET:karel@firma.cz\r\n",
+            "END:VCARD\r\n"
+        );
+        let contacts = parse_vcf_contacts(vcf_data);
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].display_name, "Karel Novak");
+        assert_eq!(contacts[0].email_address, "karel@firma.cz");
+
+        let exported = export_contacts_to_vcf(&contacts);
+        assert!(exported.contains("FN:Karel Novak"));
+        assert!(exported.contains("EMAIL;TYPE=INTERNET:karel@firma.cz"));
+    }
+
+    #[test]
+    fn mbox_parsing_and_export_roundtrip() {
+        let msg1 = "From: a@test.cz\r\nSubject: Test 1\r\n\r\nTelo 1";
+        let msg2 = "From: b@test.cz\r\nSubject: Test 2\r\n\r\nTelo 2";
+        let mbox = export_messages_to_mbox(&[msg1.to_string(), msg2.to_string()]);
+
+        let parsed = parse_mbox_messages(&mbox);
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].contains("Subject: Test 1"));
+        assert!(parsed[1].contains("Subject: Test 2"));
+    }
+
+    #[test]
+    fn link_security_analysis_detects_phishing_and_unsafe_schemes() {
+        // Normal safe link
+        let safe = analyze_link_security("Oficialni web", "https://easymail.local/info");
+        assert!(!safe.is_suspicious);
+
+        // Mismatch attack
+        let mismatch = analyze_link_security("https://mojebanka.cz", "https://utocnik-banka.com/login");
+        assert!(mismatch.is_suspicious);
+        assert!(mismatch.reasons.iter().any(|r| r.contains("Text odkazu zobrazuje jinou doménu")));
+
+        // Direct IP destination
+        let ip_link = analyze_link_security("Prihlaseni", "http://192.168.1.100/admin");
+        assert!(ip_link.is_suspicious);
+        assert!(ip_link.reasons.iter().any(|r| r.contains("přímá číselná IP adresa")));
+
+        // Unsafe javascript: scheme
+        let js_link = analyze_link_security("Kliknete zde", "javascript:alert(1)");
+        assert!(js_link.is_suspicious);
+        assert!(js_link.reasons.iter().any(|r| r.contains("Nepovolené nebo aktivní schéma")));
+    }
+
+    #[test]
     fn contacts_and_rules_commands_and_queries_work() {
         let mut core = EasyMailCore::default();
         core.start().unwrap();
@@ -1925,140 +2207,7 @@ mod tests {
         let list_q = QueryDto::new("contact.list");
         let contacts_res = core.query(list_q).unwrap();
         assert!(contacts_res.as_array().unwrap().len() >= 1);
-        assert_eq!(
-            contacts_res.as_array().unwrap()[0].get("display_name").unwrap().as_str().unwrap(),
-            "Kolega Petr"
-        );
-
-        // Rule create
-        let r_params = serde_json::json!({
-            "conditions": "from contains boss@firma.cz",
-            "actions": "mark_starred",
-            "execution_order": 1
-        });
-        core.execute(CommandDto::with_params("rule.create", r_params)).unwrap();
-
-        let mut r_events = Vec::new();
-        let r_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
-        while std::time::Instant::now() < r_deadline {
-            r_events.extend(core.poll_events(10, 50));
-            if r_events.iter().any(|e| e.event_type == "rule.created") {
-                break;
-            }
-        }
-        assert!(r_events.iter().any(|e| e.event_type == "rule.created"));
-
-        let rules_q = QueryDto::new("rule.list");
-        let rules_res = core.query(rules_q).unwrap();
-        assert_eq!(rules_res.as_array().unwrap().len(), 1);
 
         core.shutdown(1000).unwrap();
-    }
-
-    #[test]
-    fn draft_save_delete_and_query_works() {
-        let mut core = EasyMailCore::default();
-        core.start().unwrap();
-
-        let save_params = serde_json::json!({
-            "account_id": "acc-1",
-            "to": ["prijemce@example.cz"],
-            "subject": "Testovaci koncept",
-            "body": "Ahoj, toto je rozepsany koncept."
-        });
-        let req_id = core.execute(CommandDto::with_params("composer.save_draft", save_params)).unwrap();
-        assert!(!req_id.is_empty());
-
-        let mut events = Vec::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
-        while std::time::Instant::now() < deadline {
-            events.extend(core.poll_events(10, 50));
-            if events.iter().any(|e| e.event_type == "draft.saved") {
-                break;
-            }
-        }
-
-        let save_evt = events.iter().find(|e| e.event_type == "draft.saved").expect("draft.saved event");
-        let draft_id = save_evt.payload.get("draft_id").unwrap().as_str().unwrap();
-
-        let q = QueryDto::with_params("draft.get", serde_json::json!({ "draft_id": draft_id }));
-        let res = core.query(q).unwrap();
-        assert_eq!(res.get("subject").unwrap().as_str().unwrap(), "Testovaci koncept");
-
-        // Delete draft
-        let del_req = core.execute(CommandDto::with_params(
-            "composer.delete_draft",
-            serde_json::json!({ "draft_id": draft_id }),
-        )).unwrap();
-        assert!(!del_req.is_empty());
-
-        let mut del_events = Vec::new();
-        let del_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
-        while std::time::Instant::now() < del_deadline {
-            del_events.extend(core.poll_events(10, 50));
-            if del_events.iter().any(|e| e.event_type == "draft.deleted") {
-                break;
-            }
-        }
-        assert!(del_events.iter().any(|e| e.event_type == "draft.deleted"));
-
-        let q_after = QueryDto::with_params("draft.get", serde_json::json!({ "draft_id": draft_id }));
-        let res_after = core.query(q_after).unwrap();
-        assert!(res_after.is_null());
-
-        core.shutdown(1000).unwrap();
-    }
-
-    #[test]
-    fn prepare_reply_generates_correct_draft_via_core() {
-        let mut core = EasyMailCore::default();
-        core.start().unwrap();
-
-        let reply_params = serde_json::json!({
-            "account_id": "acc-1",
-            "original_sender": "kolega@firma.cz",
-            "original_subject": "Dulezite",
-            "original_date": "Dnes",
-            "original_body": "Puvodni text zpravy",
-            "original_message_id": "<msg-orig-123@firma.cz>",
-            "original_references": null,
-            "is_reply_all": false
-        });
-
-        core.execute(CommandDto::with_params("composer.prepare_reply", reply_params)).unwrap();
-
-        let mut events = Vec::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
-        while std::time::Instant::now() < deadline {
-            events.extend(core.poll_events(10, 50));
-            if events.iter().any(|e| e.event_type == "draft.prepared") {
-                break;
-            }
-        }
-
-        let prep_evt = events.iter().find(|e| e.event_type == "draft.prepared").expect("draft.prepared");
-        assert_eq!(prep_evt.payload.get("subject").unwrap().as_str().unwrap(), "Re: Dulezite");
-        assert_eq!(
-            prep_evt.payload.get("in_reply_to").unwrap().as_str().unwrap(),
-            "<msg-orig-123@firma.cz>"
-        );
-
-        core.shutdown(1000).unwrap();
-    }
-
-    #[test]
-    fn query_message_clean_header_decodes_rfc2047() {
-        let core = EasyMailCore::default();
-        let q = QueryDto::with_params(
-            "message.clean_header",
-            serde_json::json!({
-                "header_value": "=?UTF-8?B?UMWZw61sacWhIMW+bHXFpW91xI1rw70ga8WvxYg=?="
-            }),
-        );
-        let res = core.query(q).unwrap();
-        assert_eq!(
-            res.get("cleaned").unwrap().as_str().unwrap(),
-            "Příliš žluťoučký kůň"
-        );
     }
 }

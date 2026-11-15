@@ -5,7 +5,7 @@ Accessibility & screen reader design (§10.4, §11):
   - Closes predictably on Escape key
   - Reads security warnings first without stealing user focus
   - Alt+1 focuses attachments list
-  - Alt+2 extracts and displays links
+  - Alt+2 extracts and displays links with phishing check (§9.3)
   - Ctrl+Q toggles read/unread state
   - Ctrl+R opens reply, Ctrl+Shift+R opens reply-all, Ctrl+L opens forward (§13)
 """
@@ -15,6 +15,8 @@ import json
 import re
 from typing import Any, Dict, List, Optional
 import wx
+
+from easymail.ui.link_security_dialog import SuspiciousLinkDialog
 
 
 def clean_header_text(header_val: str) -> str:
@@ -44,9 +46,7 @@ def clean_header_text(header_val: str) -> str:
             parts.append(part_str)
 
         res = "".join(parts) if all(p.startswith(" ") or p.endswith(" ") for p in parts[1:]) else " ".join(parts)
-        # Strip control characters
         res = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", res)
-        # Normalize all spaces including NBSP and multiple whitespace
         return re.sub(r"[\s\u00a0]+", " ", res).strip()
     except Exception:
         return re.sub(r"[\s\u00a0]+", " ", raw_val).strip()
@@ -206,7 +206,6 @@ class MessageReaderWindow(wx.Frame):
 
         panel.SetSizer(main_sizer)
 
-        # Initially focus the body for screen readers
         wx.CallAfter(self.txt_body.SetFocus)
 
     def _setup_shortcuts(self) -> None:
@@ -340,7 +339,7 @@ class MessageReaderWindow(wx.Frame):
             wx.Bell()
 
     def show_extracted_links(self) -> None:
-        """Display extracted link list dialog (§9.3, §26.3)."""
+        """Display extracted link list dialog with phishing check (§9.3, §26.3)."""
         body = self.txt_body.GetValue()
         links = re.findall(r"https?://[^\s<>\"']+", body)
         if not links:
@@ -363,6 +362,30 @@ class MessageReaderWindow(wx.Frame):
             if dlg.ShowModal() == wx.ID_OK:
                 sel = dlg.GetSelection()
                 chosen_url = links[sel]
+
+                # Check security of link (§9.3)
+                is_suspicious = False
+                reasons = []
+                if self.core:
+                    try:
+                        q_res = self.core.query(
+                            "security.check_link",
+                            json.dumps({"display_text": chosen_url, "destination_url": chosen_url}),
+                        )
+                        parsed = json.loads(q_res) if isinstance(q_res, str) else q_res
+                        is_suspicious = parsed.get("is_suspicious", False)
+                        reasons = parsed.get("reasons", [])
+                    except Exception:
+                        pass
+
+                if is_suspicious:
+                    sec_dlg = SuspiciousLinkDialog(self, chosen_url, chosen_url, warning_reasons=reasons)
+                    try:
+                        if sec_dlg.ShowModal() != wx.ID_OK:
+                            return
+                    finally:
+                        sec_dlg.Destroy()
+
                 import webbrowser
                 webbrowser.open(chosen_url)
         finally:
