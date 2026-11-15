@@ -622,14 +622,24 @@ fn connect_and_login_imap(
     Ok(stream)
 }
 
-/// Perform synchronous IMAP folder discovery and header synchronization with strict TLS.
+/// Sync batch result containing discovered folders, fetched headers, and remaining count.
+#[derive(Debug, Clone)]
+pub struct ImapSyncResult {
+    pub folders: Vec<DiscoveredFolder>,
+    pub headers: Vec<FetchedHeader>,
+    pub remaining_count: usize,
+    pub has_more: bool,
+}
+
+/// Perform synchronous IMAP folder discovery and header synchronization with progressive 200-message batching.
 fn sync_imap_account_internal(
     host: &str,
     port: u16,
     email: &str,
     password: &str,
+    known_uids: Option<&std::collections::HashSet<u32>>,
     cancel_flag: &AtomicBool,
-) -> Result<(Vec<DiscoveredFolder>, Vec<FetchedHeader>), CoreError> {
+) -> Result<ImapSyncResult, CoreError> {
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(CoreError::new_code(ErrorCode::Cancelled, "sync.cancelled"));
     }
@@ -716,11 +726,59 @@ fn sync_imap_account_internal(
     }
 
     let mut headers = Vec::new();
+    let mut server_uids: Vec<u32> = Vec::new();
 
-    // FETCH headers if exists
+    // Query all server UIDs using UID SEARCH ALL
     if exists_count > 0 && !cancel_flag.load(Ordering::SeqCst) {
-        let start = if exists_count > 30 { exists_count - 29 } else { 1 };
-        let fetch_cmd = format!("A04 FETCH {}:{} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE MESSAGE-ID)])\r\n", start, exists_count);
+        let search_cmd = "A04 UID SEARCH ALL\r\n";
+        let _ = stream.get_mut().write_all(search_cmd.as_bytes());
+        let _ = stream.get_mut().flush();
+
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).is_err() || line.is_empty() {
+                break;
+            }
+            if line.starts_with("* SEARCH") {
+                for token in line[8..].split_whitespace() {
+                    if let Ok(uid) = token.parse::<u32>() {
+                        server_uids.push(uid);
+                    }
+                }
+            }
+            if line.starts_with("A04 OK") || line.starts_with("A04 NO") || line.starts_with("A04 BAD") {
+                break;
+            }
+        }
+    }
+
+    // Filter out UIDs already cached in local storage
+    let mut missing_uids: Vec<u32> = if let Some(known) = known_uids {
+        server_uids.into_iter().filter(|u| !known.contains(u)).collect()
+    } else {
+        server_uids
+    };
+
+    // Sort missing UIDs from newest (highest UID) to oldest
+    missing_uids.sort_unstable_by(|a, b| b.cmp(a));
+
+    const MAX_SYNC_BATCH: usize = 200;
+    let total_missing = missing_uids.len();
+    let batch_uids: Vec<u32> = missing_uids.into_iter().take(MAX_SYNC_BATCH).collect();
+    let remaining_count = total_missing.saturating_sub(batch_uids.len());
+    let has_more = remaining_count > 0;
+
+    if !batch_uids.is_empty() && !cancel_flag.load(Ordering::SeqCst) {
+        let uid_set: String = batch_uids
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<String>>()
+            .join(",");
+
+        let fetch_cmd = format!(
+            "A05 UID FETCH {} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE MESSAGE-ID)])\r\n",
+            uid_set
+        );
         let _ = stream.get_mut().write_all(fetch_cmd.as_bytes());
         let _ = stream.get_mut().flush();
 
@@ -793,7 +851,7 @@ fn sync_imap_account_internal(
                 current_msg_id = Some(line[12..].trim().to_string());
             }
 
-            if line.starts_with("A04 OK") || line.starts_with("A04 NO") || line.starts_with("A04 BAD") {
+            if line.starts_with("A05 OK") || line.starts_with("A05 NO") || line.starts_with("A05 BAD") {
                 if in_msg && current_uid > 0 {
                     headers.push(FetchedHeader {
                         uid: current_uid,
@@ -812,11 +870,17 @@ fn sync_imap_account_internal(
         }
     }
 
-    let _ = stream.get_mut().write_all(b"A05 LOGOUT\r\n");
+    let _ = stream.get_mut().write_all(b"A06 LOGOUT\r\n");
     let _ = stream.get_mut().flush();
 
-    headers.reverse();
-    Ok((folders, headers))
+    // Keep messages ordered newest to oldest
+    headers.sort_unstable_by(|a, b| b.uid.cmp(&a.uid));
+    Ok(ImapSyncResult {
+        folders,
+        headers,
+        remaining_count,
+        has_more,
+    })
 }
 
 /// Update IMAP message flag (`\Seen` or `\Deleted`) via UID STORE.
@@ -2119,17 +2183,20 @@ impl EasyMailCore {
                                 acct_c.imap_port,
                                 &acct_c.email_address,
                                 &pwd,
+                                None,
                                 &cancel_flag_c,
                             )
                         })
                         .await;
 
                         match res {
-                            Ok(Ok((folders, headers))) => {
+                            Ok(Ok(sync_res)) => {
                                 let payload = serde_json::json!({
                                     "account_id": acct.id,
-                                    "folders": folders,
-                                    "messages": headers,
+                                    "folders": sync_res.folders,
+                                    "messages": sync_res.headers,
+                                    "remaining_count": sync_res.remaining_count,
+                                    "has_more": sync_res.has_more,
                                 });
                                 let evt = EventEnvelope::new("folder.synced", Some(request_id_task.clone()))
                                     .with_account_id(acct.id.clone())
@@ -2214,12 +2281,12 @@ impl EasyMailCore {
                     let pwd_clone = password.clone();
                     let cancel_flag_c = cancel_flag.clone();
                     let test_res = tokio::task::spawn_blocking(move || {
-                        sync_imap_account_internal(&host_clone, imap_port, &email_clone, &pwd_clone, &cancel_flag_c)
+                        sync_imap_account_internal(&host_clone, imap_port, &email_clone, &pwd_clone, None, &cancel_flag_c)
                     })
                     .await;
 
                     match test_res {
-                        Ok(Ok((folders, messages))) => {
+                        Ok(Ok(sync_res)) => {
                             let cred_key = account_credential_key(&id);
                             let _ = secret_store.store(&cred_key, password.as_bytes());
 
@@ -2244,8 +2311,10 @@ impl EasyMailCore {
                                 "email_address": email,
                                 "display_name": name,
                                 "provider": provider,
-                                "folders": folders,
-                                "messages": messages,
+                                "folders": sync_res.folders,
+                                "messages": sync_res.headers,
+                                "remaining_count": sync_res.remaining_count,
+                                "has_more": sync_res.has_more,
                                 "status": "active"
                             });
                             let evt = EventEnvelope::new("account.created", Some(request_id_task.clone()))
@@ -2356,7 +2425,7 @@ impl EasyMailCore {
                 let cancel_flag_c = cancel_flag.clone();
 
                 let res = tokio::task::spawn_blocking(move || {
-                    sync_imap_account_internal(&host_c, port, &email_c, &pwd_c, &cancel_flag_c)
+                    sync_imap_account_internal(&host_c, port, &email_c, &pwd_c, None, &cancel_flag_c)
                 })
                 .await;
 
