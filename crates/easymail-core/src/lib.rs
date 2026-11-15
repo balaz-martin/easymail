@@ -913,7 +913,6 @@ fn fetch_imap_message_body_internal(
                     if let Ok(len) = size_str.parse::<usize>() {
                         if let Ok(data) = read_imap_literal_data(&mut stream, len) {
                             body_bytes = data;
-                            got_body = true;
                         }
                     }
                 }
@@ -1221,9 +1220,10 @@ impl EasyMailCore {
                 draft_attachments.push(DraftAttachment {
                     id: Uuid::new_v4().to_string(),
                     filename,
+                    file_path: Some(path_str.clone()),
                     size,
                     content_type: "application/octet-stream".to_string(),
-                    data_base64: b64,
+                    data_base64: Some(b64),
                 });
             }
         }
