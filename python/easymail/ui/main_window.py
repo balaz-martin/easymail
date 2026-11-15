@@ -220,13 +220,13 @@ class EasyMailMainWindow(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[12][2])
         self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[13][2])
         self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=False), id=accel_entries[14][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=True), id=accel_entries[14][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.show_contacts_dialog(), id=accel_entries[15][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.show_shortcuts_manager(), id=accel_entries[16][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.quick_filter(), id=accel_entries[17][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.search_messages(), id=accel_entries[18][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=False), id=accel_entries[19][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=True), id=accel_entries[20][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=True), id=accel_entries[15][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.show_contacts_dialog(), id=accel_entries[16][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.show_shortcuts_manager(), id=accel_entries[17][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.quick_filter(), id=accel_entries[18][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.search_messages(), id=accel_entries[19][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=False), id=accel_entries[20][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=True), id=accel_entries[21][2])
 
         accel_table = wx.AcceleratorTable(
             [wx.AcceleratorEntry(f, k, i) for f, k, i in accel_entries]
