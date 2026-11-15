@@ -1904,6 +1904,16 @@ mod tests {
         });
         core.execute(CommandDto::with_params("contact.create", c_params)).unwrap();
 
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+        while std::time::Instant::now() < deadline {
+            events.extend(core.poll_events(10, 50));
+            if events.iter().any(|e| e.event_type == "contact.created") {
+                break;
+            }
+        }
+        assert!(events.iter().any(|e| e.event_type == "contact.created"));
+
         let list_q = QueryDto::new("contact.list");
         let contacts_res = core.query(list_q).unwrap();
         assert!(contacts_res.as_array().unwrap().len() >= 1);
@@ -1919,6 +1929,16 @@ mod tests {
             "execution_order": 1
         });
         core.execute(CommandDto::with_params("rule.create", r_params)).unwrap();
+
+        let mut r_events = Vec::new();
+        let r_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+        while std::time::Instant::now() < r_deadline {
+            r_events.extend(core.poll_events(10, 50));
+            if r_events.iter().any(|e| e.event_type == "rule.created") {
+                break;
+            }
+        }
+        assert!(r_events.iter().any(|e| e.event_type == "rule.created"));
 
         let rules_q = QueryDto::new("rule.list");
         let rules_res = core.query(rules_q).unwrap();
