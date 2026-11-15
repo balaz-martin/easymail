@@ -19,28 +19,37 @@ import wx
 
 def clean_header_text(header_val: str) -> str:
     """Decode any raw RFC 2047 encoded words in header strings to clean UTF-8 text."""
-    if not header_val or "=?" not in header_val:
-        return re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", header_val).strip() if header_val else ""
+    if not header_val:
+        return ""
+
+    raw_val = str(header_val)
+    if "=?" not in raw_val:
+        cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", raw_val)
+        return re.sub(r"[\s\u00a0]+", " ", cleaned).strip()
 
     try:
-        decoded_chunks = email.header.decode_header(header_val)
-        normalized_chunks = []
+        decoded_chunks = email.header.decode_header(raw_val)
+        parts: List[str] = []
         for bytes_or_str, encoding in decoded_chunks:
             if isinstance(bytes_or_str, bytes):
                 enc = encoding or "utf-8"
-                if enc.lower() in ["iso-8859-2", "latin2", "latin-2"]:
+                enc_l = enc.lower()
+                if enc_l in ["iso-8859-2", "latin2", "latin-2"]:
                     enc = "iso-8859-2"
-                elif enc.lower() in ["windows-1250", "cp1250"]:
+                elif enc_l in ["windows-1250", "cp1250", "win-1250"]:
                     enc = "cp1250"
-                normalized_chunks.append((bytes_or_str, enc))
+                part_str = bytes_or_str.decode(enc, errors="replace")
             else:
-                normalized_chunks.append((bytes_or_str, encoding))
-        res = str(email.header.make_header(normalized_chunks))
-        # Normalize whitespace and strip residual control chars
+                part_str = str(bytes_or_str)
+            parts.append(part_str)
+
+        res = "".join(parts) if all(p.startswith(" ") or p.endswith(" ") for p in parts[1:]) else " ".join(parts)
+        # Strip control characters
         res = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", res)
-        return re.sub(r"\s+", " ", res).strip()
+        # Normalize all spaces including NBSP and multiple whitespace
+        return re.sub(r"[\s\u00a0]+", " ", res).strip()
     except Exception:
-        return header_val.strip()
+        return re.sub(r"[\s\u00a0]+", " ", raw_val).strip()
 
 
 class MessageReaderWindow(wx.Frame):
