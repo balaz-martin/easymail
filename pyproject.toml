@@ -18,8 +18,7 @@ easymail = "easymail.app:main"
 [tool.maturin]
 manifest-path = "crates/easymail-python/Cargo.toml"
 python-source = "python"
-python-packages = ["easymail"]
-module-name = "easymail_python"
+module-name = "easymail.easymail_python"
 
 [tool.pytest.ini_options]
 minversion = "7.0"
