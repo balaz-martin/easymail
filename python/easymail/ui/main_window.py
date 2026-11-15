@@ -230,9 +230,14 @@ class EasyMailMainWindow(wx.Frame):
 
     def _setup_event_timer(self) -> None:
         """Timer to safely poll events from EasyMailCore on the GUI thread (§3.2)."""
-        self.event_timer = wx.Timer(self)
-        self.Bind(wx.EVT_TIMER, self.on_poll_events, self.event_timer)
-        self.event_timer.Start(50)
+        if wx.GetApp() is None:
+            return
+        try:
+            self.event_timer = wx.Timer(self)
+            self.Bind(wx.EVT_TIMER, self.on_poll_events, self.event_timer)
+            self.event_timer.Start(50)
+        except Exception:
+            pass
 
     def on_poll_events(self, _event: wx.TimerEvent) -> None:
         """Poll backend events and dispatch UI updates on GUI thread."""
@@ -452,24 +457,6 @@ class EasyMailMainWindow(wx.Frame):
 
             atts = msg.get("attachments", [])
             self._update_preview_attachments(atts)
-
-            # Automatically mark message as read on selection / body viewing
-            if msg.get("status") != "Přečteno":
-                msg["status"] = "Přečteno"
-                self.list_messages.SetItem(idx, 0, "Přečteno")
-                if self.core:
-                    def _mark_read_worker(m_id: str) -> None:
-                        try:
-                            if hasattr(self.core, "mark_message_read"):
-                                self.core.mark_message_read(m_id, True)
-                            else:
-                                self.core.execute(
-                                    "message.mark_read",
-                                    json.dumps({"message_id": m_id, "is_read": True}),
-                                )
-                        except Exception:
-                            pass
-                    threading.Thread(target=_mark_read_worker, args=(msg_id,), daemon=True).start()
 
             if body and body.strip():
                 self.txt_preview.SetValue(body)
