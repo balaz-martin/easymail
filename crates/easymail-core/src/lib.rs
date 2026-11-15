@@ -1053,6 +1053,117 @@ impl EasyMailCore {
         Ok(text)
     }
 
+    /// Ensure parsed message is in cache; if missing, fetch via IMAP and parse.
+    pub fn ensure_message_parsed(&self, message_id_or_uid: &str) -> Result<ParsedMessage, CoreError> {
+        let msg_id = message_id_or_uid.trim();
+        {
+            let cache = self.cached_bodies.lock().unwrap();
+            if let Some(parsed) = cache.get(msg_id) {
+                return Ok(parsed.clone());
+            }
+        }
+
+        let parsed_uid = msg_id.parse::<u32>().unwrap_or(0);
+        if parsed_uid == 0 {
+            return Err(CoreError::new_code(
+                ErrorCode::MessageNotFound,
+                "attachment.invalid_uid",
+            ));
+        }
+
+        let accounts: Vec<AccountItem> = {
+            let map = self.accounts.lock().unwrap();
+            map.values().cloned().collect()
+        };
+
+        if accounts.is_empty() {
+            return Err(CoreError::new_code(
+                ErrorCode::MessageNotFound,
+                "attachment.no_account",
+            ));
+        }
+
+        let acct = &accounts[0];
+        let cred_key = account_credential_key(&acct.id);
+        let password_opt = self.secret_store.retrieve(&cred_key).unwrap_or(None);
+        let password = match password_opt {
+            Some(pwd_bytes) => String::from_utf8_lossy(&pwd_bytes).to_string(),
+            None => {
+                return Err(CoreError::new_code(
+                    ErrorCode::AuthRequired,
+                    "attachment.no_password",
+                ));
+            }
+        };
+
+        let raw_body = fetch_imap_message_body_internal(
+            &acct.imap_host,
+            acct.imap_port,
+            &acct.email_address,
+            &password,
+            "INBOX",
+            parsed_uid,
+        )?;
+
+        let parsed = parse_raw_mime(&raw_body);
+        self.cached_bodies
+            .lock()
+            .unwrap()
+            .insert(msg_id.to_string(), parsed.clone());
+
+        Ok(parsed)
+    }
+
+    /// List attachments for a message with index, sanitized filename, content_type, and size.
+    pub fn list_message_attachments(&self, message_id_or_uid: &str) -> Result<Vec<serde_json::Value>, CoreError> {
+        let parsed = self.ensure_message_parsed(message_id_or_uid)?;
+        let mut list = Vec::new();
+        for (idx, att) in parsed.attachments.iter().enumerate() {
+            let sanitized_name = sanitize_attachment_filename(&att.filename);
+            let approx_size = decode_base64_safely(&att.data_base64).len();
+            list.push(serde_json::json!({
+                "index": idx,
+                "filename": sanitized_name,
+                "content_type": att.content_type,
+                "size": approx_size,
+                "is_inline": att.is_inline,
+            }));
+        }
+        Ok(list)
+    }
+
+    /// Save specified message attachment to the destination path safely.
+    pub fn save_message_attachment(
+        &self,
+        message_id_or_uid: &str,
+        attachment_index: usize,
+        target_path: &Path,
+    ) -> Result<bool, CoreError> {
+        let parsed = self.ensure_message_parsed(message_id_or_uid)?;
+        let att = parsed.attachments.get(attachment_index).ok_or_else(|| {
+            CoreError::new_code(ErrorCode::MessageNotFound, "attachment.not_found")
+        })?;
+
+        let safe_name = sanitize_attachment_filename(&att.filename);
+        let final_path = if target_path.is_dir() {
+            target_path.join(safe_name)
+        } else {
+            let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+            let filename = target_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&safe_name);
+            validate_safe_save_path(parent, filename)?
+        };
+
+        let data = decode_base64_safely(&att.data_base64);
+        std::fs::write(&final_path, &data).map_err(|e| {
+            CoreError::new_code(ErrorCode::StorageCorrupt, &e.to_string())
+        })?;
+
+        Ok(true)
+    }
+
     pub fn execute(&mut self, command: CommandDto) -> CoreResult<String> {
         if self.shutdown_initiated.load(Ordering::SeqCst) {
             return Err(CoreError::new_code(

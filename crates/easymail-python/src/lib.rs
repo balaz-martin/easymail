@@ -152,6 +152,34 @@ impl EasyMailCorePy {
         }
     }
 
+    /// List incoming message attachments as JSON string.
+    fn list_message_attachments(&self, py: Python<'_>, message_id: String) -> PyResult<String> {
+        let result = py.allow_threads(|| self.inner.list_message_attachments(&message_id));
+        match result {
+            Ok(list) => Ok(serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())),
+            Err(e) => Err(core_error_to_pyerr(&e)),
+        }
+    }
+
+    /// Save incoming message attachment to disk safely.
+    fn save_message_attachment(
+        &self,
+        py: Python<'_>,
+        message_id: String,
+        attachment_index: usize,
+        target_path: String,
+    ) -> PyResult<bool> {
+        let path = std::path::PathBuf::from(target_path);
+        let result = py.allow_threads(|| {
+            self.inner
+                .save_message_attachment(&message_id, attachment_index, &path)
+        });
+        match result {
+            Ok(saved) => Ok(saved),
+            Err(e) => Err(core_error_to_pyerr(&e)),
+        }
+    }
+
     /// Convenience shortcut for saving drafts per Stage 3 (§12).
     fn save_draft(&mut self, draft_json: String) -> PyResult<String> {
         self.execute("composer.save_draft".to_string(), Some(draft_json))
