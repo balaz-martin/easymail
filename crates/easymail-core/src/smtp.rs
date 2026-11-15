@@ -69,7 +69,6 @@ fn smtp_command(stream: &mut SmtpStream, cmd: &str) -> Result<(u16, String), Cor
 /// Read SMTP response lines according to RFC 5321 (e.g. "250-first line\r\n250 last line\r\n").
 fn read_smtp_response(stream: &mut SmtpStream) -> Result<(u16, String), CoreError> {
     let mut full_response = String::new();
-    let mut code: Option<u16> = None;
 
     loop {
         let mut line = String::new();
@@ -92,17 +91,13 @@ fn read_smtp_response(stream: &mut SmtpStream) -> Result<(u16, String), CoreErro
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.len() >= 3 {
             if let Ok(c) = trimmed[..3].parse::<u16>() {
-                code = Some(c);
                 // If character at index 3 is '-', it's a multiline response continuation
                 if trimmed.len() == 3 || trimmed.as_bytes().get(3) != Some(&b'-') {
-                    break;
+                    return Ok((c, full_response));
                 }
             }
         }
     }
-
-    let final_code = code.unwrap_or(0);
-    Ok((final_code, full_response))
 }
 
 /// Resolve host and port to a concrete SocketAddr.

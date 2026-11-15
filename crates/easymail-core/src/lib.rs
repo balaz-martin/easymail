@@ -1708,9 +1708,18 @@ mod tests {
         let req_id = core.execute(cmd).unwrap();
         assert!(!req_id.is_empty());
 
-        let events = core.poll_events(10, 500);
-        assert!(events.iter().any(|e| e.event_type == "folder.sync_progress"));
-        assert!(events.iter().any(|e| e.event_type == "sync.completed"));
+        let mut collected = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+        while std::time::Instant::now() < deadline {
+            let evts = core.poll_events(10, 100);
+            collected.extend(evts);
+            if collected.iter().any(|e| e.event_type == "sync.completed") {
+                break;
+            }
+        }
+
+        assert!(collected.iter().any(|e| e.event_type == "folder.sync_progress"));
+        assert!(collected.iter().any(|e| e.event_type == "sync.completed"));
 
         core.shutdown(1000).unwrap();
     }
@@ -1729,7 +1738,15 @@ mod tests {
         let req_id = core.execute(CommandDto::with_params("composer.save_draft", save_params)).unwrap();
         assert!(!req_id.is_empty());
 
-        let events = core.poll_events(10, 500);
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+        while std::time::Instant::now() < deadline {
+            events.extend(core.poll_events(10, 50));
+            if events.iter().any(|e| e.event_type == "draft.saved") {
+                break;
+            }
+        }
+
         let save_evt = events.iter().find(|e| e.event_type == "draft.saved").expect("draft.saved event");
         let draft_id = save_evt.payload.get("draft_id").unwrap().as_str().unwrap();
 
@@ -1744,7 +1761,14 @@ mod tests {
         )).unwrap();
         assert!(!del_req.is_empty());
 
-        let del_events = core.poll_events(10, 500);
+        let mut del_events = Vec::new();
+        let del_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+        while std::time::Instant::now() < del_deadline {
+            del_events.extend(core.poll_events(10, 50));
+            if del_events.iter().any(|e| e.event_type == "draft.deleted") {
+                break;
+            }
+        }
         assert!(del_events.iter().any(|e| e.event_type == "draft.deleted"));
 
         let q_after = QueryDto::with_params("draft.get", serde_json::json!({ "draft_id": draft_id }));
@@ -1771,7 +1795,16 @@ mod tests {
         });
 
         core.execute(CommandDto::with_params("composer.prepare_reply", reply_params)).unwrap();
-        let events = core.poll_events(10, 500);
+
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+        while std::time::Instant::now() < deadline {
+            events.extend(core.poll_events(10, 50));
+            if events.iter().any(|e| e.event_type == "draft.prepared") {
+                break;
+            }
+        }
+
         let prep_evt = events.iter().find(|e| e.event_type == "draft.prepared").expect("draft.prepared");
         assert_eq!(prep_evt.payload.get("subject").unwrap().as_str().unwrap(), "Re: Dulezite");
         assert_eq!(
