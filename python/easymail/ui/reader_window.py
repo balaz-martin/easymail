@@ -13,6 +13,7 @@ Accessibility & screen reader design (§10.4, §11):
 import email.header
 import json
 import re
+import threading
 from typing import Any, Dict, List, Optional
 import wx
 
@@ -83,8 +84,9 @@ class MessageReaderWindow(wx.Frame):
         self._setup_shortcuts()
         self.CentreOnParent()
 
-        # Load message body if not yet loaded
-        if self.core and not self.message.get("body_loaded", False):
+        # Load message body if not yet present
+        existing_body = self.message.get("body")
+        if not existing_body or not str(existing_body).strip():
             self._request_body()
 
     def _init_ui(self) -> None:
@@ -175,7 +177,10 @@ class MessageReaderWindow(wx.Frame):
         main_sizer.Add(att_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
         # 4. Message Body (Plain text default §9.2)
-        body_text = self.message.get("body", "Načítám text zprávy...")
+        body_text = self.message.get("body")
+        if not body_text or not str(body_text).strip():
+            body_text = "Načítám text zprávy..."
+
         self.txt_body = wx.TextCtrl(
             panel,
             value=body_text,
@@ -300,20 +305,39 @@ class MessageReaderWindow(wx.Frame):
             parent.open_new_composer(initial_draft=draft, title="Přeposlat zprávu")
 
     def _request_body(self) -> None:
-        """Request full message body via EasyMailCore command."""
+        """Request full message body via background thread and backend command."""
+        msg_id = str(self.message.get("id") or self.message.get("uid") or "")
+        target_uid = self.message.get("uid", 0)
+
+        # 1. Asynchronous event emission via command
         params = {
-            "message_id": self.message.get("id", "") or str(self.message.get("uid", "")),
+            "message_id": msg_id,
             "account_id": self.message.get("account_id", ""),
-            "uid": self.message.get("uid", 0),
+            "uid": target_uid,
             "folder": self.message.get("folder", "INBOX"),
         }
-        try:
-            self.core.execute("message.get_body", json.dumps(params))
-        except Exception:
-            pass
+        if self.core:
+            try:
+                self.core.execute("message.get_body", json.dumps(params))
+            except Exception:
+                pass
+
+            # 2. Direct background fetch to ensure instant display
+            if hasattr(self.core, "get_or_fetch_message_body"):
+                def _worker() -> None:
+                    try:
+                        text = self.core.get_or_fetch_message_body(msg_id)
+                        wx.CallAfter(self.update_body_content, text)
+                    except Exception as ex:
+                        wx.CallAfter(self.set_body_error, f"Chyba při načítání textu zprávy: {ex}")
+
+                t = threading.Thread(target=_worker, daemon=True)
+                t.start()
 
     def update_body_content(self, body_text: str, attachments: Optional[List[Dict[str, Any]]] = None) -> None:
-        """Update window text when body is loaded from backend event."""
+        """Update window text when body is loaded from backend event or direct thread."""
+        self.message["body"] = body_text
+        self.message["body_loaded"] = True
         self.txt_body.SetValue(body_text)
         if attachments is not None:
             self.attachments = attachments
@@ -367,7 +391,6 @@ class MessageReaderWindow(wx.Frame):
                 sel = dlg.GetSelection()
                 chosen_url = links[sel]
 
-                # Check security of link (§9.3)
                 is_suspicious = False
                 reasons = []
                 if self.core:

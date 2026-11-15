@@ -140,6 +140,18 @@ impl EasyMailCorePy {
         Ok(result.to_string())
     }
 
+    /// Retrieve message body from cache or fetch directly from IMAP without blocking Python GIL.
+    fn get_or_fetch_message_body(&self, py: Python<'_>, message_id: String) -> PyResult<String> {
+        let result = py.allow_threads(|| self.inner.get_or_fetch_message_body(&message_id));
+        match result {
+            Ok(body) => Ok(body),
+            Err(e) => Ok(format!(
+                "Chyba při načítání textu zprávy: {}",
+                e.message_key
+            )),
+        }
+    }
+
     /// Convenience shortcut for saving drafts per Stage 3 (§12).
     fn save_draft(&mut self, draft_json: String) -> PyResult<String> {
         self.execute("composer.save_draft".to_string(), Some(draft_json))

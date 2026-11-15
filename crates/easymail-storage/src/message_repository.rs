@@ -173,6 +173,8 @@ impl<'a> MessageRepository<'a> {
     }
 
     /// Retrieve cached message body.
+    ///
+    /// Never treat an empty or whitespace-only body as a valid cached body (§6.1 step 5).
     pub fn get_body(&self, message_id: &str) -> CoreResult<Option<MessageBodyRecord>> {
         let mut stmt = self
             .conn
@@ -189,9 +191,18 @@ impl<'a> MessageRepository<'a> {
         if let Some(row) = rows.next().map_err(|_| {
             CoreError::new_code(ErrorCode::StorageCorrupt, "message.body_read_failed")
         })? {
+            let text: Option<String> = row.get(1).unwrap_or(None);
+            if let Some(ref t) = text {
+                if t.trim().is_empty() {
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
+            }
+
             Ok(Some(MessageBodyRecord {
                 message_id: row.get(0).unwrap(),
-                text_content: row.get(1).unwrap(),
+                text_content: text,
                 parsing_state: row.get(2).unwrap(),
                 content_hash: row.get(3).unwrap(),
                 source_metadata: row.get(4).unwrap(),

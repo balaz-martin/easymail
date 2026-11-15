@@ -10,7 +10,7 @@
 #![deny(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -377,7 +377,6 @@ pub fn analyze_link_security(display_text: &str, destination_url: &str) -> LinkS
     let display_trim = display_text.trim();
     let display_lower = display_trim.to_lowercase();
 
-    // 1. Unsafe or active schemes
     if dest_lower.starts_with("javascript:")
         || dest_lower.starts_with("data:")
         || dest_lower.starts_with("vbscript:")
@@ -386,7 +385,6 @@ pub fn analyze_link_security(display_text: &str, destination_url: &str) -> LinkS
         reasons.push("Nepovolené nebo aktivní schéma odkazu (např. javascript, data nebo lokální soubor)".to_string());
     }
 
-    // 2. IP address as destination
     let host_part = dest_lower
         .trim_start_matches("http://")
         .trim_start_matches("https://")
@@ -405,12 +403,10 @@ pub fn analyze_link_security(display_text: &str, destination_url: &str) -> LinkS
         reasons.push("Cílová adresa odkazu je přímá číselná IP adresa namísto doménového jména".to_string());
     }
 
-    // 3. Lookalike / Punycode IDN check
     if host_part.starts_with("xn--") || host_part.contains(".xn--") {
         reasons.push("Odkaz používá mezinárodní doménu (IDN / Punycode), což může maskovat podvrženou doménu".to_string());
     }
 
-    // 4. Text/destination mismatch (e.g. text says paypal.com but points to evil.com)
     if (display_lower.contains("http://") || display_lower.contains("https://") || display_lower.contains(".cz") || display_lower.contains(".com"))
         && !display_lower.is_empty()
     {
@@ -545,18 +541,13 @@ pub fn export_messages_to_mbox(messages: &[String]) -> String {
     out
 }
 
-/// Perform synchronous IMAP folder discovery and header synchronization with strict TLS.
-fn sync_imap_account_internal(
+/// Helper to connect, perform TLS handshake and authenticate to IMAP server (§6.1, §6.2).
+fn connect_and_login_imap(
     host: &str,
     port: u16,
     email: &str,
     password: &str,
-    cancel_flag: &AtomicBool,
-) -> Result<(Vec<DiscoveredFolder>, Vec<FetchedHeader>), CoreError> {
-    if cancel_flag.load(Ordering::SeqCst) {
-        return Err(CoreError::new_code(ErrorCode::Cancelled, "sync.cancelled"));
-    }
-
+) -> Result<BufReader<native_tls::TlsStream<TcpStream>>, CoreError> {
     let tcp = TcpStream::connect_timeout(
         &format!("{}:{}", host, port)
             .parse()
@@ -572,7 +563,7 @@ fn sync_imap_account_internal(
     )
     .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connect_timeout"))?;
 
-    tcp.set_read_timeout(Some(Duration::from_secs(15)))
+    tcp.set_read_timeout(Some(Duration::from_secs(20)))
         .map_err(|_| CoreError::new_code(ErrorCode::InternalError, "imap.socket_config"))?;
 
     let connector = native_tls::TlsConnector::builder()
@@ -626,6 +617,23 @@ fn sync_imap_account_internal(
     if !login_ok {
         return Err(CoreError::new_code(ErrorCode::AuthRejected, "imap.auth_rejected"));
     }
+
+    Ok(stream)
+}
+
+/// Perform synchronous IMAP folder discovery and header synchronization with strict TLS.
+fn sync_imap_account_internal(
+    host: &str,
+    port: u16,
+    email: &str,
+    password: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<(Vec<DiscoveredFolder>, Vec<FetchedHeader>), CoreError> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(CoreError::new_code(ErrorCode::Cancelled, "sync.cancelled"));
+    }
+
+    let mut stream = connect_and_login_imap(host, port, email, password)?;
 
     // LIST folders (§6.1)
     let list_cmd = "A02 LIST \"\" \"*\"\r\n";
@@ -810,7 +818,15 @@ fn sync_imap_account_internal(
     Ok((folders, headers))
 }
 
+/// Helper to read an exact byte-counted IMAP literal `{<length>}\r\n`.
+fn read_imap_literal_data(stream: &mut BufReader<native_tls::TlsStream<TcpStream>>, literal_len: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; literal_len];
+    stream.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
 /// Fetch specific message RFC 822 body on-demand over IMAP (§6.1 step 5).
+/// Uses UID FETCH with robust literal `{size}` reading.
 fn fetch_imap_message_body_internal(
     host: &str,
     port: u16,
@@ -819,104 +835,101 @@ fn fetch_imap_message_body_internal(
     mailbox: &str,
     uid: u32,
 ) -> Result<String, CoreError> {
-    let tcp = TcpStream::connect_timeout(
-        &format!("{}:{}", host, port)
-            .parse()
-            .or_else(|_| {
-                use std::net::ToSocketAddrs;
-                format!("{}:{}", host, port)
-                    .to_socket_addrs()
-                    .map_err(|_| ())
-                    .and_then(|mut addrs| addrs.next().ok_or(()))
-            })
-            .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connect_failed"))?,
-        Duration::from_secs(10),
-    )
-    .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connect_timeout"))?;
-
-    let connector = native_tls::TlsConnector::builder()
-        .build()
-        .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_init_failed"))?;
-
-    let tls_stream = connector
-        .connect(host, tcp)
-        .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_handshake_failed"))?;
-
-    let mut stream = BufReader::new(tls_stream);
-
-    let mut greeting = String::new();
-    let _ = stream.read_line(&mut greeting);
-
-    let clean_email = email.replace('\\', "\\\\").replace('"', "\\\"");
-    let clean_pwd = password.replace('\\', "\\\\").replace('"', "\\\"");
-    let login_cmd = format!("B01 LOGIN \"{}\" \"{}\"\r\n", clean_email, clean_pwd);
-    let _ = stream.get_mut().write_all(login_cmd.as_bytes());
-    let _ = stream.get_mut().flush();
-
-    loop {
-        let mut line = String::new();
-        if stream.read_line(&mut line).is_err() || line.is_empty() {
-            break;
-        }
-        if line.starts_with("B01 OK") {
-            break;
-        } else if line.starts_with("B01 NO") || line.starts_with("B01 BAD") {
-            return Err(CoreError::new_code(ErrorCode::AuthRejected, "imap.auth_rejected"));
-        }
-    }
+    let mut stream = connect_and_login_imap(host, port, email, password)?;
 
     let clean_mailbox = mailbox.replace('"', "");
-    let select_cmd = format!("B02 SELECT \"{}\"\r\n", clean_mailbox);
-    let _ = stream.get_mut().write_all(select_cmd.as_bytes());
-    let _ = stream.get_mut().flush();
+    let select_box = if clean_mailbox.trim().is_empty() { "INBOX" } else { &clean_mailbox };
+    let select_cmd = format!("B02 SELECT \"{}\"\r\n", select_box);
+    stream.get_mut().write_all(select_cmd.as_bytes())
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
+    stream.get_mut().flush()
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
 
     loop {
         let mut line = String::new();
         if stream.read_line(&mut line).is_err() || line.is_empty() {
             break;
         }
-        if line.starts_with("B02 OK") || line.starts_with("B02 NO") || line.starts_with("B02 BAD") {
+        if line.starts_with("B02 OK") {
+            break;
+        } else if line.starts_with("B02 NO") || line.starts_with("B02 BAD") {
+            let _ = stream.get_mut().write_all(b"B02_EXIT LOGOUT\r\n");
+            return Err(CoreError::new_code(ErrorCode::MessageNotFound, "imap.folder_select_failed"));
+        }
+    }
+
+    // Try primary command: UID FETCH <uid> (BODY.PEEK[])
+    let fetch_cmd = format!("B03 UID FETCH {} (BODY.PEEK[])\r\n", uid);
+    stream.get_mut().write_all(fetch_cmd.as_bytes())
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
+    stream.get_mut().flush()
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+
+    let mut body_bytes: Vec<u8> = Vec::new();
+    let mut got_body = false;
+
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).is_err() || line.is_empty() {
+            break;
+        }
+
+        // Check for IMAP literal {<size>}
+        if line.starts_with("* ") && (line.contains("FETCH") || line.contains("BODY")) && line.trim_end().ends_with('}') {
+            if let Some(brace_start) = line.rfind('{') {
+                let size_str = &line[brace_start + 1..line.trim_end().len() - 1];
+                if let Ok(len) = size_str.parse::<usize>() {
+                    if let Ok(data) = read_imap_literal_data(&mut stream, len) {
+                        body_bytes = data;
+                        got_body = true;
+                    }
+                }
+            }
+        }
+
+        if line.starts_with("B03 OK") {
+            break;
+        } else if line.starts_with("B03 NO") || line.starts_with("B03 BAD") {
             break;
         }
     }
 
-    // FETCH BODY[]
-    let fetch_cmd = format!("B03 UID FETCH {} (BODY.PEEK[])\r\n", uid);
-    let _ = stream.get_mut().write_all(fetch_cmd.as_bytes());
-    let _ = stream.get_mut().flush();
+    // Fallback if primary didn't populate literal: try RFC822 directly
+    if !got_body || body_bytes.is_empty() {
+        let fetch_fallback = format!("B04 UID FETCH {} (RFC822)\r\n", uid);
+        let _ = stream.get_mut().write_all(fetch_fallback.as_bytes());
+        let _ = stream.get_mut().flush();
 
-    let mut full_body = String::new();
-    let mut in_literal = false;
-
-    loop {
-        let mut line = String::new();
-        if stream.read_line(&mut line).is_err() || line.is_empty() {
-            break;
-        }
-
-        if line.starts_with("* ") && line.contains("FETCH") && line.contains('{') {
-            in_literal = true;
-            continue;
-        }
-
-        if in_literal {
-            if line.starts_with("B03 OK") || line.starts_with("B03 NO") || line.starts_with("B03 BAD") {
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).is_err() || line.is_empty() {
                 break;
             }
-            if line == ")\r\n" || line == ")\n" {
-                in_literal = false;
-                continue;
+            if line.starts_with("* ") && line.contains("FETCH") && line.trim_end().ends_with('}') {
+                if let Some(brace_start) = line.rfind('{') {
+                    let size_str = &line[brace_start + 1..line.trim_end().len() - 1];
+                    if let Ok(len) = size_str.parse::<usize>() {
+                        if let Ok(data) = read_imap_literal_data(&mut stream, len) {
+                            body_bytes = data;
+                            got_body = true;
+                        }
+                    }
+                }
             }
-            full_body.push_str(&line);
-        } else if line.starts_with("B03 OK") {
-            break;
+            if line.starts_with("B04 OK") || line.starts_with("B04 NO") || line.starts_with("B04 BAD") {
+                break;
+            }
         }
     }
 
-    let _ = stream.get_mut().write_all(b"B04 LOGOUT\r\n");
+    let _ = stream.get_mut().write_all(b"B05 LOGOUT\r\n");
     let _ = stream.get_mut().flush();
 
-    Ok(full_body)
+    if body_bytes.is_empty() {
+        return Err(CoreError::new_code(ErrorCode::MessageNotFound, "imap.body_empty_or_not_found"));
+    }
+
+    Ok(String::from_utf8_lossy(&body_bytes).into_owned())
 }
 
 pub struct EasyMailCore {
@@ -974,6 +987,72 @@ impl EasyMailCore {
         Ok(())
     }
 
+    /// Retrieve message body from memory cache or fetch synchronously via IMAP if not cached (§6.1 step 5).
+    /// Guarantees that empty string is never returned without an IMAP fetch.
+    pub fn get_or_fetch_message_body(&self, message_id_or_uid: &str) -> Result<String, CoreError> {
+        let msg_id = message_id_or_uid.trim();
+
+        // 1. Check in-memory parsed bodies cache
+        {
+            let cache = self.cached_bodies.lock().unwrap();
+            if let Some(parsed) = cache.get(msg_id) {
+                if !parsed.text_body.trim().is_empty() {
+                    return Ok(parsed.text_body.clone());
+                }
+            }
+        }
+
+        // Parse numeric UID if present
+        let parsed_uid = msg_id.parse::<u32>().unwrap_or(0);
+        if parsed_uid == 0 {
+            // Not a numeric UID; cannot query IMAP without UID
+            return Ok("Obsah zprávy není k dispozici (neplatný identifikátor UID).".to_string());
+        }
+
+        // Retrieve active account credentials
+        let accounts: Vec<AccountItem> = {
+            let map = self.accounts.lock().unwrap();
+            map.values().cloned().collect()
+        };
+
+        if accounts.is_empty() {
+            return Ok("Nebyl nalezen žádný nakonfigurovaný účet pro stažení textu zprávy.".to_string());
+        }
+
+        let acct = &accounts[0];
+        let cred_key = account_credential_key(&acct.id);
+        let password_opt = self.secret_store.retrieve(&cred_key).unwrap_or(None);
+        let password = match password_opt {
+            Some(pwd_bytes) => String::from_utf8_lossy(&pwd_bytes).to_string(),
+            None => {
+                return Ok("Chyba při načítání textu zprávy: v úložišti hesel nebylo nalezeno heslo k účtu.".to_string());
+            }
+        };
+
+        let raw_body = fetch_imap_message_body_internal(
+            &acct.imap_host,
+            acct.imap_port,
+            &acct.email_address,
+            &password,
+            "INBOX",
+            parsed_uid,
+        )?;
+
+        let parsed = parse_raw_mime(&raw_body);
+        let text = if !parsed.text_body.trim().is_empty() {
+            parsed.text_body.clone()
+        } else {
+            raw_body.clone()
+        };
+
+        self.cached_bodies
+            .lock()
+            .unwrap()
+            .insert(msg_id.to_string(), parsed);
+
+        Ok(text)
+    }
+
     pub fn execute(&mut self, command: CommandDto) -> CoreResult<String> {
         if self.shutdown_initiated.load(Ordering::SeqCst) {
             return Err(CoreError::new_code(
@@ -1011,7 +1090,6 @@ impl EasyMailCore {
         handle.spawn(async move {
             let _guard = InFlightGuard(in_flight);
 
-            // Handle simulated delay if requested
             if let Some(delay_ms) = params.get("delay_ms").and_then(|v| v.as_u64()) {
                 let start = Instant::now();
                 let duration = Duration::from_millis(delay_ms);
@@ -1588,33 +1666,43 @@ impl EasyMailCore {
             if command_type == "message.get_body" {
                 let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
                 let account_id = params.get("account_id").and_then(|v| v.as_str()).unwrap_or("");
-                let uid = params.get("uid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let mut uid = params.get("uid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 let folder = params.get("folder").and_then(|v| v.as_str()).unwrap_or("INBOX");
 
-                // Check cache first
+                if uid == 0 {
+                    uid = msg_id.parse::<u32>().unwrap_or(0);
+                }
+
+                // Check in-memory cache first
                 {
                     let cache = cached_bodies.lock().unwrap();
                     if let Some(parsed) = cache.get(msg_id) {
-                        let payload = serde_json::json!({
-                            "message_id": msg_id,
-                            "account_id": account_id,
-                            "text_body": parsed.text_body,
-                            "html_body_sanitized": parsed.html_body_sanitized,
-                            "attachments": parsed.attachments,
-                            "has_remote_images": parsed.has_remote_images,
-                            "is_cached": true,
-                        });
-                        let evt = EventEnvelope::new("message.body_loaded", Some(request_id_task.clone()))
-                            .with_account_id(account_id)
-                            .with_payload(payload);
-                        event_queue.push(evt);
-                        return;
+                        if !parsed.text_body.trim().is_empty() {
+                            let payload = serde_json::json!({
+                                "message_id": msg_id,
+                                "account_id": account_id,
+                                "text_body": parsed.text_body,
+                                "html_body_sanitized": parsed.html_body_sanitized,
+                                "attachments": parsed.attachments,
+                                "has_remote_images": parsed.has_remote_images,
+                                "is_cached": true,
+                            });
+                            let evt = EventEnvelope::new("message.body_loaded", Some(request_id_task.clone()))
+                                .with_account_id(account_id)
+                                .with_payload(payload);
+                            event_queue.push(evt);
+                            return;
+                        }
                     }
                 }
 
                 let acct_opt = {
                     let map = accounts_map.lock().unwrap();
-                    map.get(account_id).cloned()
+                    if !account_id.is_empty() {
+                        map.get(account_id).cloned()
+                    } else {
+                        map.values().next().cloned()
+                    }
                 };
 
                 if let Some(acct) = acct_opt {
@@ -1658,19 +1746,24 @@ impl EasyMailCore {
                                 event_queue.push(evt);
                                 return;
                             }
-                            _ => {
-                                let fallback_text = "Obsah zprávy načten z lokální paměti.";
+                            Ok(Err(e)) => {
                                 let payload = serde_json::json!({
+                                    "code": e.code,
                                     "message_id": msg_id,
-                                    "account_id": account_id,
-                                    "text_body": fallback_text,
-                                    "html_body_sanitized": null,
-                                    "attachments": [],
-                                    "has_remote_images": false,
-                                    "is_cached": true,
+                                    "error": format!("Chyba při stahování ze serveru: {}", e.message_key)
                                 });
-                                let evt = EventEnvelope::new("message.body_loaded", Some(request_id_task.clone()))
-                                    .with_account_id(account_id)
+                                let evt = EventEnvelope::new("message.body_failed", Some(request_id_task.clone()))
+                                    .with_payload(payload);
+                                event_queue.push(evt);
+                                return;
+                            }
+                            Err(_) => {
+                                let payload = serde_json::json!({
+                                    "code": "INTERNAL_ERROR",
+                                    "message_id": msg_id,
+                                    "error": "Interní chyba při provádění úlohy stažení zprávy."
+                                });
+                                let evt = EventEnvelope::new("message.body_failed", Some(request_id_task.clone()))
                                     .with_payload(payload);
                                 event_queue.push(evt);
                                 return;
@@ -1680,7 +1773,11 @@ impl EasyMailCore {
                 }
 
                 let evt = EventEnvelope::new("message.body_failed", Some(request_id_task.clone()))
-                    .with_payload(serde_json::json!({ "code": "MESSAGE_NOT_FOUND", "message_id": msg_id }));
+                    .with_payload(serde_json::json!({
+                        "code": "MESSAGE_NOT_FOUND",
+                        "message_id": msg_id,
+                        "error": "Nebyl nalezen platný účet nebo heslo pro stažení těla zprávy."
+                    }));
                 event_queue.push(evt);
                 return;
             }
@@ -2161,21 +2258,17 @@ mod tests {
 
     #[test]
     fn link_security_analysis_detects_phishing_and_unsafe_schemes() {
-        // Normal safe link
         let safe = analyze_link_security("Oficialni web", "https://easymail.local/info");
         assert!(!safe.is_suspicious);
 
-        // Mismatch attack
         let mismatch = analyze_link_security("https://mojebanka.cz", "https://utocnik-banka.com/login");
         assert!(mismatch.is_suspicious);
         assert!(mismatch.reasons.iter().any(|r| r.contains("Text odkazu zobrazuje jinou doménu")));
 
-        // Direct IP destination
         let ip_link = analyze_link_security("Prihlaseni", "http://192.168.1.100/admin");
         assert!(ip_link.is_suspicious);
         assert!(ip_link.reasons.iter().any(|r| r.contains("přímá číselná IP adresa")));
 
-        // Unsafe javascript: scheme
         let js_link = analyze_link_security("Kliknete zde", "javascript:alert(1)");
         assert!(js_link.is_suspicious);
         assert!(js_link.reasons.iter().any(|r| r.contains("Nepovolené nebo aktivní schéma")));
@@ -2186,7 +2279,6 @@ mod tests {
         let mut core = EasyMailCore::default();
         core.start().unwrap();
 
-        // Contact create
         let c_params = serde_json::json!({
             "email_address": "kolega@firma.cz",
             "display_name": "Kolega Petr",

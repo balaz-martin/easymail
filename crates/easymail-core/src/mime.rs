@@ -9,6 +9,7 @@
 //!   and remote tracking resources are stripped or neutralized.
 //! - Attachment metadata (filename, declared type, size) is extracted safely.
 //! - Nesting depth and content size limits prevent mail bomb / resource exhaustion attacks.
+//! - Fallback parsing ensures that non-empty RFC 822 payloads never produce an empty body.
 
 use serde::{Deserialize, Serialize};
 
@@ -370,12 +371,6 @@ fn decode_single_encoded_word(word: &str) -> Option<String> {
 }
 
 /// Decode RFC 2047 encoded words in header strings.
-///
-/// Features:
-/// - Handles sequences of encoded words separated by whitespace (inter-word spaces are collapsed per RFC 2047 §6.2).
-/// - Supports UTF-8, ISO-8859-2, Windows-1250, ISO-8859-1.
-/// - Supports both Base64 (B) and Quoted-Printable (Q).
-/// - Preserves surrounding non-encoded text intact.
 pub fn decode_rfc2047(input: &str) -> String {
     if !input.contains("=?") {
         return strip_control_chars_and_normalize(input);
@@ -392,14 +387,12 @@ pub fn decode_rfc2047(input: &str) -> String {
             let start = i + rel_start;
             let between = &chars[i..start];
 
-            // If there is whitespace between consecutive encoded words, discard that whitespace (RFC 2047 §6.2)
             if last_was_encoded_word && between.chars().all(|c| c.is_ascii_whitespace()) {
                 // Ignore whitespace
             } else {
                 result.push_str(between);
             }
 
-            // Find matching "?="
             let after_start = start + 2;
             let mut end_found = None;
             let mut q_count = 0;
@@ -429,7 +422,6 @@ pub fn decode_rfc2047(input: &str) -> String {
                 }
             }
 
-            // If not a valid encoded word, output "=?" and continue
             result.push_str("=?");
             last_was_encoded_word = false;
             i = start + 2;
@@ -457,11 +449,9 @@ pub fn decode_quoted_printable(input: &str) -> String {
         if bytes[i] == b'=' {
             if i + 2 < bytes.len() {
                 if bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
-                    // Soft line break CRLF
                     i += 3;
                     continue;
                 } else if bytes[i + 1] == b'\n' {
-                    // Soft line break LF
                     i += 2;
                     continue;
                 } else if let Ok(byte_val) = u8::from_str_radix(
@@ -518,9 +508,6 @@ pub fn decode_base64_safely(input: &str) -> Vec<u8> {
 }
 
 /// Strict HTML sanitizer per specification §9.2 and §9.3.
-///
-/// Strips scripts, styles, objects, applets, iframes, forms, and on* attributes.
-/// Detects remote tracker images and strips them by default.
 pub fn sanitize_html(raw_html: &str) -> (String, bool) {
     let mut sanitized = String::with_capacity(raw_html.len());
     let mut has_remote_images = false;
@@ -529,7 +516,6 @@ pub fn sanitize_html(raw_html: &str) -> (String, bool) {
     let mut idx = 0;
     let len = raw_html.len();
 
-    // Tags whose entire inner content must be removed
     let blocked_tag_blocks = ["script", "style", "iframe", "object", "embed", "applet", "form"];
 
     while idx < len {
@@ -547,7 +533,6 @@ pub fn sanitize_html(raw_html: &str) -> (String, bool) {
                     .unwrap_or("")
                     .trim_start_matches('/');
 
-                // Check if this is an opening of a completely blocked container tag
                 let is_block_tag = blocked_tag_blocks.iter().any(|&b| tag_name == b);
                 if is_block_tag && !tag_lower.starts_with('/') {
                     let close_pattern = format!("</{}", tag_name);
@@ -561,13 +546,11 @@ pub fn sanitize_html(raw_html: &str) -> (String, bool) {
                     continue;
                 }
 
-                // If closing blocked tag, skip
                 if is_block_tag && tag_lower.starts_with('/') {
                     idx = abs_end + 1;
                     continue;
                 }
 
-                // Handle images: check for remote sources (§9.2)
                 if tag_name == "img" {
                     if tag_lower.contains("http://") || tag_lower.contains("https://") {
                         has_remote_images = true;
@@ -577,7 +560,6 @@ pub fn sanitize_html(raw_html: &str) -> (String, bool) {
                     continue;
                 }
 
-                // Strip on* event handlers (e.g. onerror, onload, onclick)
                 if tag_lower.contains("on") {
                     let mut safe_tag = String::new();
                     safe_tag.push('<');
@@ -616,7 +598,6 @@ pub fn html_to_plain_text(html: &str) -> String {
     let mut text = String::with_capacity(html.len());
     let mut in_tag = false;
 
-    // Normalize break tags
     let preprocessed = html
         .replace("<br>", "\n")
         .replace("<br/>", "\n")
@@ -636,7 +617,6 @@ pub fn html_to_plain_text(html: &str) -> String {
         }
     }
 
-    // Unescape common HTML entities
     text.replace("&nbsp;", " ")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -651,9 +631,70 @@ pub fn html_to_plain_text(html: &str) -> String {
         .to_string()
 }
 
-/// Simple recursive MIME parser for RFC 5322 payloads.
+/// Robust recursive MIME parser for RFC 5322 payloads with guaranteed non-empty fallback (§9.1, §9.2).
 pub fn parse_raw_mime(raw_email: &str) -> ParsedMessage {
-    parse_mime_part(raw_email, 0)
+    let mut parsed = parse_mime_part(raw_email, 0);
+
+    // CRITICAL FALLBACK: If MIME parser extracted an empty body from non-empty raw input,
+    // split by header boundary and extract body directly.
+    if parsed.text_body.trim().is_empty() && !raw_email.trim().is_empty() {
+        let (headers, body_section) = if let Some(sep) = raw_email.find("\r\n\r\n") {
+            (&raw_email[..sep], &raw_email[sep + 4..])
+        } else if let Some(sep) = raw_email.find("\n\n") {
+            (&raw_email[..sep], &raw_email[sep + 2..])
+        } else {
+            ("", raw_email)
+        };
+
+        if !body_section.trim().is_empty() {
+            let mut enc = "7bit";
+            let mut charset = "utf-8";
+            let mut is_html = false;
+
+            for line in headers.lines() {
+                let l_low = line.to_lowercase();
+                if l_low.starts_with("content-transfer-encoding:") {
+                    if l_low.contains("base64") {
+                        enc = "base64";
+                    } else if l_low.contains("quoted-printable") {
+                        enc = "quoted-printable";
+                    }
+                } else if l_low.starts_with("content-type:") {
+                    if l_low.contains("text/html") {
+                        is_html = true;
+                    }
+                    if let Some(cs_pos) = l_low.find("charset=") {
+                        let sub = &line[cs_pos + 8..];
+                        charset = sub.trim_matches('"').split(';').next().unwrap_or("utf-8").trim_matches('"');
+                    }
+                }
+            }
+
+            let raw_bytes = if enc == "base64" {
+                decode_base64_safely(body_section)
+            } else if enc == "quoted-printable" {
+                decode_quoted_printable(body_section).into_bytes()
+            } else {
+                body_section.as_bytes().to_vec()
+            };
+
+            let decoded_text = decode_bytes_with_charset(&raw_bytes, charset);
+            if is_html {
+                let (sanitized, remote_imgs) = sanitize_html(&decoded_text);
+                parsed.text_body = html_to_plain_text(&sanitized);
+                parsed.html_body_sanitized = Some(sanitized);
+                parsed.has_remote_images = remote_imgs;
+            } else {
+                parsed.text_body = decoded_text;
+            }
+
+            if parsed.text_body.trim().is_empty() {
+                parsed.text_body = body_section.trim().to_string();
+            }
+        }
+    }
+
+    parsed
 }
 
 fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
@@ -681,6 +722,7 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
     let mut content_transfer_encoding = "7bit".to_string();
     let mut content_disposition = String::new();
     let mut filename: Option<String> = None;
+    let mut charset = "utf-8".to_string();
 
     // Unfold and parse headers
     let unfolded = header_part.replace("\r\n ", " ").replace("\n ", " ");
@@ -697,6 +739,16 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
                     .unwrap_or("")
                     .trim_matches('"');
                 boundary = Some(b_clean.to_string());
+            }
+            if let Some(cs_idx) = line_lower.find("charset=") {
+                let cs_part = &line[cs_idx + 8..].trim();
+                let cs_clean = cs_part
+                    .trim_matches('"')
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('"');
+                charset = cs_clean.to_string();
             }
         } else if line_lower.starts_with("content-transfer-encoding:") {
             content_transfer_encoding = line[26..].trim().to_string().to_lowercase();
@@ -730,7 +782,7 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
                 continue;
             }
             let child = parse_mime_part(part_str, depth + 1);
-            if !child.text_body.is_empty() {
+            if !child.text_body.trim().is_empty() {
                 if !text_accum.is_empty() {
                     text_accum.push_str("\n\n");
                 }
@@ -760,9 +812,9 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
     }
 
     // Decode body according to encoding
-    let decoded_bytes = if content_transfer_encoding == "base64" {
+    let decoded_bytes = if content_transfer_encoding.contains("base64") {
         decode_base64_safely(body_part)
-    } else if content_transfer_encoding == "quoted-printable" {
+    } else if content_transfer_encoding.contains("quoted-printable") {
         decode_quoted_printable(body_part).into_bytes()
     } else {
         body_part.as_bytes().to_vec()
@@ -786,7 +838,7 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
         };
     }
 
-    let decoded_text = String::from_utf8_lossy(&decoded_bytes).into_owned();
+    let decoded_text = decode_bytes_with_charset(&decoded_bytes, &charset);
 
     if content_type.to_lowercase().contains("text/html") {
         let (sanitized_html, remote_imgs) = sanitize_html(&decoded_text);
@@ -815,7 +867,6 @@ mod tests {
 
     #[test]
     fn test_rfc2047_utf8_base64_decoding() {
-        // "Příliš žluťoučký kůň úpěl ďábelské ódy" encoded in UTF-8 Base64
         let raw = "=?UTF-8?B?UMWZw61sacWhIMW+bHXFpW91xI1rw70ga8WvxYggw7pwxJtsIMSPw6FiZWxza8OpIMOzZHk=?=";
         let decoded = decode_rfc2047(raw);
         assert_eq!(decoded, "Příliš žluťoučký kůň úpěl ďábelské ódy");
@@ -830,7 +881,6 @@ mod tests {
 
     #[test]
     fn test_rfc2047_iso_8859_2_decoding() {
-        // "Příliš" in ISO-8859-2: P=0x50, ř=0xF8, í=0xED, l=0x6C, i=0x69, š=0xB9
         let raw = "=?ISO-8859-2?Q?P=F8=EDli=B9?=";
         let decoded = decode_rfc2047(raw);
         assert_eq!(decoded, "Příliš");
@@ -838,7 +888,6 @@ mod tests {
 
     #[test]
     fn test_rfc2047_windows_1250_decoding() {
-        // "Žluťoučký" in Windows-1250: Ž=0x8E, l=0x6C, u=0x75, ť=0x9D, o=0x6F, u=0x75, č=0xE8, k=0x6B, ý=0xFD
         let raw = "=?windows-1250?Q?=8Elu=9Dou=E8k=FD?=";
         let decoded = decode_rfc2047(raw);
         assert_eq!(decoded, "Žluťoučký");
@@ -846,7 +895,6 @@ mod tests {
 
     #[test]
     fn test_rfc2047_multi_word_folding() {
-        // Two consecutive encoded words separated by CRLF and space
         let raw = "=?utf-8?B?UMWZw61sacWh?=\r\n =?utf-8?B?IMW+bHXFpW91xI1rw70=?=";
         let decoded = decode_rfc2047(raw);
         assert_eq!(decoded, "Příliš žluťoučký");
@@ -922,5 +970,12 @@ mod tests {
         assert_eq!(parsed.attachments.len(), 1);
         assert_eq!(parsed.attachments[0].filename, "faktura.pdf");
         assert_eq!(parsed.attachments[0].content_type, "application/pdf");
+    }
+
+    #[test]
+    fn test_mime_fallback_on_unmarked_raw_text() {
+        let raw = "From: a@b.cz\r\nSubject: Jednoduchy email\r\n\r\nToto je obycejny text bez Content-Type hlavicky.";
+        let parsed = parse_raw_mime(raw);
+        assert!(parsed.text_body.contains("Toto je obycejny text"));
     }
 }

@@ -12,6 +12,7 @@ Layout:
 import email.header
 import json
 import re
+import threading
 from typing import Any, Dict, List, Optional
 import wx
 
@@ -48,6 +49,7 @@ class EasyMailMainWindow(wx.Frame):
         self.all_messages: List[Dict[str, Any]] = []
         self.open_readers: List[MessageReaderWindow] = []
         self.open_composers: List[MessageComposerWindow] = []
+        self._current_selected_msg_id: Optional[str] = None
 
         # Menu bar
         self.menu_bar = EasyMailMenuBar(self.registry, dispatcher=self.on_action)
@@ -290,6 +292,15 @@ class EasyMailMainWindow(wx.Frame):
                 if str(r_msg.get("uid", "")) == str(msg_id) or r_msg.get("id") == msg_id:
                     reader.update_body_content(text_body, attachments)
 
+        elif event_type == "message.body_failed":
+            msg_id = payload.get("message_id", "")
+            err_msg = payload.get("error", "Chyba při stahování textu zprávy.")
+            idx = self.list_messages.GetFirstSelected()
+            if 0 <= idx < len(self.messages):
+                selected_msg = self.messages[idx]
+                if str(selected_msg.get("uid", "")) == str(msg_id) or selected_msg.get("id") == msg_id:
+                    self.txt_preview.SetValue(err_msg)
+
         elif event_type == "message.flags_changed":
             msg_id = payload.get("message_id")
             is_read = payload.get("is_read", True)
@@ -352,14 +363,16 @@ class EasyMailMainWindow(wx.Frame):
             clean_subj = clean_header_text(msg.get("subject", ""))
             clean_date = clean_header_text(msg.get("date", ""))
             body = msg.get("body")
+            msg_id = str(msg.get("id") or msg.get("uid") or "")
+            self._current_selected_msg_id = msg_id
 
             headers_info = f"Od: {clean_sender} | Předmět: {clean_subj} | Datum: {clean_date}"
             self.txt_preview_headers.SetLabel(headers_info)
 
-            if body:
+            if body and body.strip():
                 self.txt_preview.SetValue(body)
             else:
-                self.txt_preview.SetValue("Načítám tělo zprávy na vyžádání...")
+                self.txt_preview.SetValue("Načítám tělo zprávy...")
                 if self.core:
                     self._request_message_body(msg)
 
@@ -590,19 +603,44 @@ class EasyMailMainWindow(wx.Frame):
         self.open_new_composer(initial_draft=draft, title="Přeposlat zprávu")
 
     def _request_message_body(self, msg: Dict[str, Any]) -> None:
-        msg_id = msg.get("id") or str(msg.get("uid", ""))
-        acct_id = msg.get("account_id", "")
-        uid = msg.get("uid", 0)
+        """Fetch message body via background thread using direct get_or_fetch_message_body or command fallback."""
+        msg_id = str(msg.get("id") or msg.get("uid") or "")
+        target_uid = msg.get("uid", 0)
+
+        # 1. Asynchronous event emission via command
         params = {
             "message_id": msg_id,
-            "account_id": acct_id,
-            "uid": uid,
+            "account_id": msg.get("account_id", ""),
+            "uid": target_uid,
             "folder": msg.get("folder", "INBOX"),
         }
         try:
             self.core.execute("message.get_body", json.dumps(params))
         except Exception:
             pass
+
+        # 2. Direct background fetch if supported on Core for instantaneous UI update
+        if hasattr(self.core, "get_or_fetch_message_body"):
+            def _fetch_worker() -> None:
+                try:
+                    body_text = self.core.get_or_fetch_message_body(msg_id)
+                    wx.CallAfter(self._on_body_fetched_direct, msg_id, body_text)
+                except Exception as ex:
+                    err_txt = f"Chyba při načítání textu zprávy: {ex}"
+                    wx.CallAfter(self._on_body_fetched_direct, msg_id, err_txt)
+
+            t = threading.Thread(target=_fetch_worker, daemon=True)
+            t.start()
+
+    def _on_body_fetched_direct(self, msg_id: str, body_text: str) -> None:
+        """Update message list cache and preview if the selection still matches."""
+        for m in self.messages:
+            if str(m.get("uid", "")) == msg_id or str(m.get("id", "")) == msg_id:
+                m["body"] = body_text
+                m["body_loaded"] = True
+
+        if self._current_selected_msg_id == msg_id:
+            self.txt_preview.SetValue(body_text)
 
     def toggle_current_read_state(self) -> None:
         idx = self.list_messages.GetFirstSelected()
