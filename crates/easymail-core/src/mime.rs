@@ -277,20 +277,101 @@ pub fn decode_iso_8859_2(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Decode raw bytes to UTF-8 String according to declared charset.
-pub fn decode_bytes_with_charset(bytes: &[u8], charset: &str) -> String {
-    let lower = charset.to_ascii_lowercase();
-    if lower.contains("utf-8") || lower.contains("utf8") || lower.contains("us-ascii") || lower.contains("ascii") {
-        String::from_utf8_lossy(bytes).into_owned()
-    } else if lower.contains("windows-1250") || lower.contains("cp1250") || lower.contains("win-1250") {
-        decode_windows_1250(bytes)
-    } else if lower.contains("iso-8859-2") || lower.contains("latin2") || lower.contains("latin-2") {
-        decode_iso_8859_2(bytes)
-    } else if lower.contains("iso-8859-1") || lower.contains("windows-1252") || lower.contains("latin1") {
-        bytes.iter().map(|&b| b as char).collect()
+/// Convert a slice of IBM852 (CP852) bytes to a UTF-8 String.
+pub fn decode_ibm852(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0x80 => 'Ç', 0x81 => 'ü', 0x82 => 'é', 0x83 => 'â', 0x84 => 'ä', 0x85 => 'ů',
+            0x86 => 'ć', 0x87 => 'ç', 0x88 => 'ł', 0x89 => 'ë', 0x8A => 'Ő', 0x8B => 'ő',
+            0x8C => 'î', 0x8D => 'Ź', 0x8E => 'Ä', 0x8F => 'Ć', 0x90 => 'É', 0x91 => 'Ĺ',
+            0x92 => 'ĺ', 0x93 => 'ô', 0x94 => 'ö', 0x95 => 'Ľ', 0x96 => 'ľ', 0x97 => 'Ś',
+            0x98 => 'ś', 0x99 => 'Ö', 0x9A => 'Ü', 0x9B => 'Ť', 0x9C => 'ť', 0x9D => 'Ł',
+            0x9E => '×', 0x9F => 'č', 0xA0 => 'á', 0xA1 => 'í', 0xA2 => 'ó', 0xA3 => 'ú',
+            0xA4 => 'Ą', 0xA5 => 'ą', 0xA6 => 'Ž', 0xA7 => 'ž', 0xA8 => 'Ę', 0xA9 => 'ę',
+            0xAA => '¬', 0xAB => 'ź', 0xAC => 'Č', 0xAD => 'ş', 0xAE => '«', 0xAF => '»',
+            0xB0 => '░', 0xB1 => '▒', 0xB2 => '▓', 0xB3 => '│', 0xB4 => '┤', 0xB5 => 'Á',
+            0xB6 => 'Â', 0xB7 => 'Ě', 0xB8 => 'Ş', 0xB9 => '╣', 0xBA => '║', 0xBB => '╗',
+            0xBC => '╝', 0xBD => 'Ż', 0xBE => 'ż', 0xBF => '┐', 0xC0 => '└', 0xC1 => '┴',
+            0xC2 => '┬', 0xC3 => '├', 0xC4 => '─', 0xC5 => '┼', 0xC6 => 'Ă', 0xC7 => 'ă',
+            0xC8 => '╚', 0xC9 => '╔', 0xCA => '╩', 0xCB => '╦', 0xCC => '╠', 0xCD => '═',
+            0xCE => '╬', 0xCF => '¤', 0xD0 => 'đ', 0xD1 => 'Đ', 0xD2 => 'Ď', 0xD3 => 'Ë',
+            0xD4 => 'ď', 0xD5 => 'Ň', 0xD6 => 'Í', 0xD7 => 'Î', 0xD8 => 'ě', 0xD9 => '┘',
+            0xDA => '┌', 0xDB => '█', 0xDC => '▄', 0xDD => 'Ţ', 0xDE => 'Ů', 0xDF => '▀',
+            0xE0 => 'Ó', 0xE1 => 'ß', 0xE2 => 'Ô', 0xE3 => 'Ń', 0xE4 => 'ń', 0xE5 => 'ň',
+            0xE6 => 'Š', 0xE7 => 'š', 0xE8 => 'Ŕ', 0xE9 => 'Ú', 0xEA => 'ŕ', 0xEB => 'Ű',
+            0xEC => 'ý', 0xED => 'Ý', 0xEE => 'ţ', 0xEF => '´', 0xF0 => '\u{00AD}', 0xF1 => '˝',
+            0xF2 => '˛', 0xF3 => 'ˇ', 0xF4 => '˘', 0xF5 => '§', 0xF6 => '÷', 0xF7 => '¸',
+            0xF8 => '°', 0xF9 => '¨', 0xFA => '·', 0xFB => 'ű', 0xFC => 'Ř', 0xFD => 'ř',
+            0xFE => '■', 0xFF => '\u{00A0}',
+            c if c < 0x80 => c as char,
+            _ => '?',
+        })
+        .collect()
+}
+
+/// Decode raw bytes to UTF-8 String according to declared charset with smart Czech fallback (§9.1, §9.2).
+pub fn decode_bytes_with_charset(bytes: &[u8], charset: Option<&str>) -> String {
+    // Strip UTF-8 BOM if present
+    let data = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &bytes[3..]
     } else {
-        String::from_utf8_lossy(bytes).into_owned()
+        bytes
+    };
+
+    if data.is_empty() {
+        return String::new();
     }
+
+    let cs = charset
+        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if cs == "utf-8" || cs == "utf8" {
+        if let Ok(s) = std::str::from_utf8(data) {
+            return s.to_string();
+        }
+        // Fallback to windows-1250 if invalid UTF-8 bytes occur in supposed UTF-8
+        let (cow, _, had_errors) = encoding_rs::WINDOWS_1250.decode(data);
+        if !had_errors {
+            return cow.into_owned();
+        }
+        return String::from_utf8_lossy(data).into_owned();
+    }
+
+    if cs == "windows-1250" || cs == "cp1250" || cs == "cp-1250" || cs == "x-cp1250" {
+        let (cow, _, _) = encoding_rs::WINDOWS_1250.decode(data);
+        return cow.into_owned();
+    }
+
+    if cs == "iso-8859-2" || cs == "latin2" || cs == "latin-2" || cs == "iso8859-2" || cs == "csisolatin2" {
+        let (cow, _, _) = encoding_rs::ISO_8859_2.decode(data);
+        return cow.into_owned();
+    }
+
+    if cs == "ibm852" || cs == "cp852" || cs == "cp-852" {
+        return decode_ibm852(data);
+    }
+
+    // Try finding via encoding_rs for other standard encodings
+    if !cs.is_empty() && cs != "us-ascii" && cs != "ascii" && cs != "iso-8859-1" {
+        if let Some(enc) = encoding_rs::Encoding::for_label(cs.as_bytes()) {
+            let (cow, _, had_errors) = enc.decode(data);
+            if !had_errors {
+                return cow.into_owned();
+            }
+        }
+    }
+
+    // Fallback for missing/unknown/us-ascii/iso-8859-1 charset (common in Windows Live Mail):
+    // Check if it is valid UTF-8 without errors.
+    if let Ok(s) = std::str::from_utf8(data) {
+        return s.to_string();
+    }
+
+    // If NOT valid UTF-8, decode as Windows-1250 to avoid replacement characters on Czech letters!
+    let (cow, _, _) = encoding_rs::WINDOWS_1250.decode(data);
+    cow.into_owned()
 }
 
 /// Decode RFC 2047 'Q' (Quoted-Printable in headers) bytes (§4.2).
