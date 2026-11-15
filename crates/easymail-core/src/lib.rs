@@ -1164,6 +1164,122 @@ impl EasyMailCore {
         Ok(true)
     }
 
+    /// Build MIME message and immediately send via SMTP enforcing TLS and credentials lookup (§7.1, §8.1).
+    pub fn send_composed_message(
+        &self,
+        account_id: &str,
+        to: &[String],
+        cc: &[String],
+        bcc: &[String],
+        subject: &str,
+        body_plain: &str,
+        attachment_paths: &[String],
+    ) -> Result<String, CoreError> {
+        let acct = {
+            let map = self.accounts.lock().unwrap();
+            map.get(account_id).cloned().or_else(|| {
+                if account_id.is_empty() {
+                    map.values().next().cloned()
+                } else {
+                    None
+                }
+            })
+        }
+        .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"))?;
+
+        let cred_key = account_credential_key(&acct.id);
+        let password_opt = self.secret_store.retrieve(&cred_key).map_err(|_| {
+            CoreError::new_code(ErrorCode::AuthRequired, "account.credential_retrieval_failed")
+        })?;
+        let password = match password_opt {
+            Some(pwd_bytes) => String::from_utf8_lossy(&pwd_bytes).to_string(),
+            None => {
+                return Err(CoreError::new_code(
+                    ErrorCode::AuthRequired,
+                    "account.no_password",
+                ));
+            }
+        };
+
+        let mut draft_attachments = Vec::new();
+        for path_str in attachment_paths {
+            let p = Path::new(path_str);
+            if p.exists() {
+                let filename = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("priloha.dat")
+                    .to_string();
+                let data = std::fs::read(p).map_err(|e| {
+                    CoreError::new_code(
+                        ErrorCode::StorageCorrupt,
+                        &format!("attachment.read_failed: {}", e),
+                    )
+                })?;
+                let size = data.len();
+                let b64 = encode_base64_mime(&data);
+                draft_attachments.push(DraftAttachment {
+                    id: Uuid::new_v4().to_string(),
+                    filename,
+                    size,
+                    content_type: "application/octet-stream".to_string(),
+                    data_base64: b64,
+                });
+            }
+        }
+
+        let mime_bytes = build_outgoing_mime_message(
+            &acct.email_address,
+            to,
+            cc,
+            subject,
+            body_plain,
+            None,
+            None,
+            &draft_attachments,
+            None,
+        );
+
+        let mut envelope_recipients = Vec::new();
+        for r in to.iter().chain(cc.iter()).chain(bcc.iter()) {
+            let trimmed = r.trim().to_string();
+            if !trimmed.is_empty() && !envelope_recipients.contains(&trimmed) {
+                envelope_recipients.push(trimmed);
+            }
+        }
+
+        if envelope_recipients.is_empty() {
+            return Err(CoreError::new_code(
+                ErrorCode::InternalError,
+                "smtp.no_recipients",
+            ));
+        }
+
+        match send_smtp_message(
+            &acct.smtp_host,
+            acct.smtp_port,
+            &acct.email_address,
+            &password,
+            &acct.email_address,
+            &envelope_recipients,
+            &mime_bytes,
+        ) {
+            SmtpDeliveryResult::Sent => Ok("Zpráva byla úspěšně odeslána".to_string()),
+            SmtpDeliveryResult::DeliveryUnknown(reason) => Err(CoreError::new_code(
+                ErrorCode::SmtpDeliveryUnknown,
+                &format!("smtp.delivery_unknown: {}", reason),
+            )),
+            SmtpDeliveryResult::Retryable(reason) => Err(CoreError::new_code(
+                ErrorCode::NetworkUnavailable,
+                &format!("smtp.retryable_failure: {}", reason),
+            )),
+            SmtpDeliveryResult::Permanent(reason) => Err(CoreError::new_code(
+                ErrorCode::SmtpRejected,
+                &format!("smtp.rejected: {}", reason),
+            )),
+        }
+    }
+
     pub fn execute(&mut self, command: CommandDto) -> CoreResult<String> {
         if self.shutdown_initiated.load(Ordering::SeqCst) {
             return Err(CoreError::new_code(

@@ -152,6 +152,37 @@ impl EasyMailCorePy {
         }
     }
 
+    /// Build RFC 5322 MIME message and send immediately via SMTP enforcing TLS without blocking Python GIL.
+    #[pyo3(signature = (account_id, to, cc, bcc, subject, body_plain, attachment_paths = None))]
+    fn send_composed_message(
+        &self,
+        py: Python<'_>,
+        account_id: String,
+        to: Vec<String>,
+        cc: Vec<String>,
+        bcc: Vec<String>,
+        subject: String,
+        body_plain: String,
+        attachment_paths: Option<Vec<String>>,
+    ) -> PyResult<String> {
+        let paths = attachment_paths.unwrap_or_default();
+        let result = py.allow_threads(|| {
+            self.inner.send_composed_message(
+                &account_id,
+                &to,
+                &cc,
+                &bcc,
+                &subject,
+                &body_plain,
+                &paths,
+            )
+        });
+        match result {
+            Ok(msg) => Ok(msg),
+            Err(e) => Err(core_error_to_pyerr(&e)),
+        }
+    }
+
     /// List incoming message attachments as JSON string.
     fn list_message_attachments(&self, py: Python<'_>, message_id: String) -> PyResult<String> {
         let result = py.allow_threads(|| self.inner.list_message_attachments(&message_id));
