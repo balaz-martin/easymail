@@ -797,6 +797,34 @@ impl EasyMailCore {
         handle.spawn(async move {
             let _guard = InFlightGuard(in_flight);
 
+            // Handle simulated delay if requested (e.g. test.slow)
+            if let Some(delay_ms) = params.get("delay_ms").and_then(|v| v.as_u64()) {
+                let start = Instant::now();
+                let duration = Duration::from_millis(delay_ms);
+                while Instant::now() - start < duration {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        let evt = EventEnvelope::new("command.cancelled", Some(request_id_task.clone()))
+                            .with_payload(serde_json::json!({
+                                "code": ErrorCode::Cancelled.as_str(),
+                                "request_id": request_id_task.clone(),
+                            }));
+                        event_queue.push(evt);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+
+            if cancel_flag.load(Ordering::SeqCst) {
+                let evt = EventEnvelope::new("command.cancelled", Some(request_id_task.clone()))
+                    .with_payload(serde_json::json!({
+                        "code": ErrorCode::Cancelled.as_str(),
+                        "request_id": request_id_task.clone(),
+                    }));
+                event_queue.push(evt);
+                return;
+            }
+
             // Command: composer.save_draft (§12)
             if command_type == "composer.save_draft" {
                 let draft_id = params
