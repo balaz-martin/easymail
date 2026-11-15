@@ -17,6 +17,7 @@ import threading
 from typing import Any, Dict, List, Optional
 import wx
 
+from easymail.ui.composer_window import extract_email_address, extract_email_addresses
 from easymail.ui.link_security_dialog import SuspiciousLinkDialog
 
 
@@ -261,20 +262,19 @@ class MessageReaderWindow(wx.Frame):
             for line in body.splitlines():
                 quoted_body += f"> {line}\n"
 
-            to_list = [sender]
+            clean_sender_email = extract_email_address(sender)
+            to_list = [clean_sender_email] if clean_sender_email else ([sender] if sender else [])
             cc_list: List[str] = []
 
             if reply_all:
-                raw_to = self.message.get("to", [])
-                raw_cc = self.message.get("cc", [])
+                raw_to = extract_email_addresses(self.message.get("to", []))
+                raw_cc = extract_email_addresses(self.message.get("cc", []))
                 for a in raw_to:
-                    clean_a = clean_header_text(a)
-                    if clean_a and clean_a not in to_list:
-                        to_list.append(clean_a)
+                    if a and a not in to_list:
+                        to_list.append(a)
                 for c in raw_cc:
-                    clean_c = clean_header_text(c)
-                    if clean_c and clean_c not in to_list and clean_c not in cc_list:
-                        cc_list.append(clean_c)
+                    if c and c not in to_list and c not in cc_list:
+                        cc_list.append(c)
 
             draft = {
                 "to": to_list,

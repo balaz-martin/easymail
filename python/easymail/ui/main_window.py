@@ -275,12 +275,17 @@ class EasyMailMainWindow(wx.Frame):
                 self._populate_message_list()
                 self.SetStatusText(f"Načteno {len(self.messages)} zpráv ze schránky", 0)
 
-        elif event_type == "account.create_failed":
-            code = payload.get("code", "AUTH_REJECTED")
-            email_addr = payload.get("email_address", "")
-            msg = f"Chyba při nastavování účtu {email_addr} ({code})."
-            self.SetStatusText(f"Chyba přihlášení: {code}", 0)
-            wx.MessageBox(msg, "Chyba ověření účtu", wx.OK | wx.ICON_ERROR, self)
+        elif event_type in ("account.create_failed", "sync.failed", "sync.error"):
+            reason = (
+                payload.get("error")
+                or payload.get("reason")
+                or payload.get("code")
+                or payload.get("message")
+                or "Neznámá chyba"
+            )
+            status_msg = f"Chyba přihlášení nebo synchronizace: {reason}"
+            self.SetStatusText(status_msg, 0)
+            wx.MessageBox(status_msg, "Chyba přihlášení nebo synchronizace", wx.OK | wx.ICON_ERROR, self)
 
         elif event_type == "folder.synced":
             synced_msgs = payload.get("messages", [])
@@ -292,7 +297,7 @@ class EasyMailMainWindow(wx.Frame):
                 self.all_messages = synced_msgs
                 self.messages = list(synced_msgs)
                 self._populate_message_list()
-            self.SetStatusText(f"Synchronizace dokončena ({len(self.messages)} zpráv)", 0)
+            self.SetStatusText("Přihlášení úspěšné – složky a zprávy aktualizovány", 0)
 
         elif event_type == "vcf.imported":
             count = payload.get("imported_count", 0)
@@ -1083,9 +1088,11 @@ class EasyMailMainWindow(wx.Frame):
                     self.core.execute("sync.all")
                     self.SetStatusText("Synchronizuji všechny účty...", 0)
                 except Exception as e:
-                    self.SetStatusText(f"Chyba synchronizace: {e}", 0)
+                    err_text = f"Chyba přihlášení nebo synchronizace: {e}"
+                    self.SetStatusText(err_text, 0)
+                    wx.MessageBox(err_text, "Chyba synchronizace", wx.OK | wx.ICON_ERROR, self)
             else:
-                self.SetStatusText("Synchronizace dokončena (offline)", 0)
+                self.SetStatusText("Přihlášení úspěšné – složky a zprávy aktualizovány", 0)
         elif action_id == "view.focus_folders":
             self.focus_folders()
         elif action_id == "view.focus_messages":

@@ -40,8 +40,14 @@ def extract_email_address(raw_str: str) -> str:
     if match:
         candidate = match.group(1).strip()
         if candidate:
-            return candidate
-    return s.strip("\"'<> \t\r\n")
+            return candidate.strip("\"'<> \t\r\n")
+    # If no angle brackets, strip quotes or angle brackets and clean whitespace
+    cleaned = s.strip("\"'<> \t\r\n")
+    # Check if a plain email pattern is present in the token
+    email_match = re.search(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", cleaned)
+    if email_match:
+        return email_match.group(0).strip()
+    return cleaned
 
 
 def extract_email_addresses(raw: Any) -> List[str]:
@@ -563,6 +569,13 @@ class MessageComposerWindow(wx.Frame):
             return
         cc_addrs = extract_email_addresses(self.txt_cc.GetValue())
         bcc_addrs = extract_email_addresses(self.txt_bcc.GetValue())
+
+        # Clean recipient inputs before sending so they only contain pure addresses
+        self.txt_to.ChangeValue(", ".join(to_addrs))
+        if cc_addrs:
+            self.txt_cc.ChangeValue(", ".join(cc_addrs))
+        if bcc_addrs:
+            self.txt_bcc.ChangeValue(", ".join(bcc_addrs))
         subject = self.txt_subject.GetValue().strip()
         body = self.txt_body.GetValue()
 
