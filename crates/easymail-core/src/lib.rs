@@ -8,7 +8,7 @@
 #![deny(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -369,17 +369,15 @@ fn sync_imap_account_internal(
         .build()
         .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_init_failed"))?;
 
-    let mut tls_stream = connector
+    let tls_stream = connector
         .connect(host, tcp)
         .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_handshake_failed"))?;
 
-    let mut reader = BufReader::new(tls_stream.try_clone().map_err(|_| {
-        CoreError::new_code(ErrorCode::InternalError, "imap.stream_clone_failed")
-    })?);
+    let mut stream = BufReader::new(tls_stream);
 
     // Read greeting
     let mut greeting = String::new();
-    reader
+    stream
         .read_line(&mut greeting)
         .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.greeting_failed"))?;
 
@@ -392,15 +390,19 @@ fn sync_imap_account_internal(
     let clean_pwd = password.replace('\\', "\\\\").replace('"', "\\\"");
     let login_cmd = format!("A01 LOGIN \"{}\" \"{}\"\r\n", clean_email, clean_pwd);
 
-    tls_stream
+    stream
+        .get_mut()
         .write_all(login_cmd.as_bytes())
         .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
-    tls_stream.flush().map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+    stream
+        .get_mut()
+        .flush()
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
 
     let mut login_ok = false;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.is_empty() {
+        if stream.read_line(&mut line).is_err() || line.is_empty() {
             break;
         }
         if line.starts_with("A01 OK") {
@@ -417,13 +419,13 @@ fn sync_imap_account_internal(
 
     // LIST folders (§6.1)
     let list_cmd = "A02 LIST \"\" \"*\"\r\n";
-    let _ = tls_stream.write_all(list_cmd.as_bytes());
-    let _ = tls_stream.flush();
+    let _ = stream.get_mut().write_all(list_cmd.as_bytes());
+    let _ = stream.get_mut().flush();
 
     let mut folders = Vec::new();
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.is_empty() {
+        if stream.read_line(&mut line).is_err() || line.is_empty() {
             break;
         }
         if line.starts_with("* LIST") {
@@ -460,15 +462,15 @@ fn sync_imap_account_internal(
 
     // SELECT INBOX to fetch headers
     let select_cmd = "A03 SELECT INBOX\r\n";
-    let _ = tls_stream.write_all(select_cmd.as_bytes());
-    let _ = tls_stream.flush();
+    let _ = stream.get_mut().write_all(select_cmd.as_bytes());
+    let _ = stream.get_mut().flush();
 
     let mut exists_count: u32 = 0;
     let mut uidvalidity: u32 = 1;
 
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.is_empty() {
+        if stream.read_line(&mut line).is_err() || line.is_empty() {
             break;
         }
         if line.contains("EXISTS") {
@@ -500,8 +502,8 @@ fn sync_imap_account_internal(
     if exists_count > 0 && !cancel_flag.load(Ordering::SeqCst) {
         let start = if exists_count > 30 { exists_count - 29 } else { 1 };
         let fetch_cmd = format!("A04 FETCH {}:{} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE MESSAGE-ID)])\r\n", start, exists_count);
-        let _ = tls_stream.write_all(fetch_cmd.as_bytes());
-        let _ = tls_stream.flush();
+        let _ = stream.get_mut().write_all(fetch_cmd.as_bytes());
+        let _ = stream.get_mut().flush();
 
         let mut current_uid: u32 = 0;
         let mut current_size: u32 = 1024;
@@ -514,7 +516,7 @@ fn sync_imap_account_internal(
 
         loop {
             let mut line = String::new();
-            if reader.read_line(&mut line).is_err() || line.is_empty() {
+            if stream.read_line(&mut line).is_err() || line.is_empty() {
                 break;
             }
 
@@ -591,8 +593,8 @@ fn sync_imap_account_internal(
         }
     }
 
-    let _ = tls_stream.write_all(b"A05 LOGOUT\r\n");
-    let _ = tls_stream.flush();
+    let _ = stream.get_mut().write_all(b"A05 LOGOUT\r\n");
+    let _ = stream.get_mut().flush();
 
     headers.reverse();
     Ok((folders, headers))
@@ -626,26 +628,24 @@ fn fetch_imap_message_body_internal(
         .build()
         .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_init_failed"))?;
 
-    let mut tls_stream = connector
+    let tls_stream = connector
         .connect(host, tcp)
         .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_handshake_failed"))?;
 
-    let mut reader = BufReader::new(tls_stream.try_clone().map_err(|_| {
-        CoreError::new_code(ErrorCode::InternalError, "imap.stream_clone_failed")
-    })?);
+    let mut stream = BufReader::new(tls_stream);
 
     let mut greeting = String::new();
-    let _ = reader.read_line(&mut greeting);
+    let _ = stream.read_line(&mut greeting);
 
     let clean_email = email.replace('\\', "\\\\").replace('"', "\\\"");
     let clean_pwd = password.replace('\\', "\\\\").replace('"', "\\\"");
     let login_cmd = format!("B01 LOGIN \"{}\" \"{}\"\r\n", clean_email, clean_pwd);
-    let _ = tls_stream.write_all(login_cmd.as_bytes());
-    let _ = tls_stream.flush();
+    let _ = stream.get_mut().write_all(login_cmd.as_bytes());
+    let _ = stream.get_mut().flush();
 
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.is_empty() {
+        if stream.read_line(&mut line).is_err() || line.is_empty() {
             break;
         }
         if line.starts_with("B01 OK") {
@@ -657,12 +657,12 @@ fn fetch_imap_message_body_internal(
 
     let clean_mailbox = mailbox.replace('"', "");
     let select_cmd = format!("B02 SELECT \"{}\"\r\n", clean_mailbox);
-    let _ = tls_stream.write_all(select_cmd.as_bytes());
-    let _ = tls_stream.flush();
+    let _ = stream.get_mut().write_all(select_cmd.as_bytes());
+    let _ = stream.get_mut().flush();
 
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.is_empty() {
+        if stream.read_line(&mut line).is_err() || line.is_empty() {
             break;
         }
         if line.starts_with("B02 OK") || line.starts_with("B02 NO") || line.starts_with("B02 BAD") {
@@ -672,15 +672,15 @@ fn fetch_imap_message_body_internal(
 
     // FETCH BODY[]
     let fetch_cmd = format!("B03 UID FETCH {} (BODY.PEEK[])\r\n", uid);
-    let _ = tls_stream.write_all(fetch_cmd.as_bytes());
-    let _ = tls_stream.flush();
+    let _ = stream.get_mut().write_all(fetch_cmd.as_bytes());
+    let _ = stream.get_mut().flush();
 
     let mut full_body = String::new();
     let mut in_literal = false;
 
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.is_empty() {
+        if stream.read_line(&mut line).is_err() || line.is_empty() {
             break;
         }
 
@@ -703,8 +703,8 @@ fn fetch_imap_message_body_internal(
         }
     }
 
-    let _ = tls_stream.write_all(b"B04 LOGOUT\r\n");
-    let _ = tls_stream.flush();
+    let _ = stream.get_mut().write_all(b"B04 LOGOUT\r\n");
+    let _ = stream.get_mut().flush();
 
     Ok(full_body)
 }
@@ -1010,7 +1010,7 @@ impl EasyMailCore {
                     None,
                 );
 
-                let mut outbox_item = OutboxItem::new(
+                let outbox_item = OutboxItem::new(
                     account_id.clone(),
                     sender,
                     to.clone(),
