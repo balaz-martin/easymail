@@ -20,11 +20,11 @@ import wx
 def clean_header_text(header_val: str) -> str:
     """Decode any raw RFC 2047 encoded words in header strings to clean UTF-8 text."""
     if not header_val or "=?" not in header_val:
-        return header_val.strip() if header_val else ""
+        return re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", header_val).strip() if header_val else ""
 
     try:
         decoded_chunks = email.header.decode_header(header_val)
-        parts = []
+        normalized_chunks = []
         for bytes_or_str, encoding in decoded_chunks:
             if isinstance(bytes_or_str, bytes):
                 enc = encoding or "utf-8"
@@ -32,10 +32,10 @@ def clean_header_text(header_val: str) -> str:
                     enc = "iso-8859-2"
                 elif enc.lower() in ["windows-1250", "cp1250"]:
                     enc = "cp1250"
-                parts.append(bytes_or_str.decode(enc, errors="replace"))
+                normalized_chunks.append((bytes_or_str, enc))
             else:
-                parts.append(str(bytes_or_str))
-        res = " ".join(parts)
+                normalized_chunks.append((bytes_or_str, encoding))
+        res = str(email.header.make_header(normalized_chunks))
         # Normalize whitespace and strip residual control chars
         res = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", res)
         return re.sub(r"\s+", " ", res).strip()
@@ -145,7 +145,7 @@ class MessageReaderWindow(wx.Frame):
         self.box_attachments.SetName("Seznam příloh zprávy")
         att_sizer = wx.StaticBoxSizer(self.box_attachments, wx.HORIZONTAL)
 
-        self.list_attachments = wx.ListBox(panel, style=wx.LB_SINGLE)
+        self.list_attachments = wx.ListBox(self.box_attachments, style=wx.LB_SINGLE)
         self.list_attachments.SetName("Přílohy zprávy")
         for att in self.attachments:
             fn = clean_header_text(att.get("filename", "priloha"))
@@ -153,7 +153,7 @@ class MessageReaderWindow(wx.Frame):
             self.list_attachments.Append(f"{fn} ({sz} B)")
 
         att_sizer.Add(self.list_attachments, 1, wx.EXPAND)
-        self.btn_save_att = wx.Button(panel, label="Uložit přílohu...")
+        self.btn_save_att = wx.Button(self.box_attachments, label="Uložit přílohu...")
         self.btn_save_att.SetName("Uložit vybranou přílohu")
         self.btn_save_att.Bind(wx.EVT_BUTTON, self.on_save_attachment)
         att_sizer.Add(self.btn_save_att, 0, wx.LEFT, 6)

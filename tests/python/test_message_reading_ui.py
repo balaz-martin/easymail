@@ -38,7 +38,7 @@ def test_reader_window_accessibility_attributes_and_clean_headers(wx_app):
     msg = {
         "id": "msg-123",
         "sender": "=?utf-8?B?SmFuIE5vdsOraw==?= <kolega@firma.cz>",
-        "subject": "=?UTF-8?B?RMWvZWxpdMOpIG96bsOhbWVuw60=?=",
+        "subject": "=?UTF-8?B?RMWvbGXFvml0w6kgb3puw6FtZW7DrQ==?=",
         "date": "10:00",
         "status": "Nová",
         "body": "Ahoj,\n\nposílám slíbené informace.\nOdkaz: https://firma.cz/info",
