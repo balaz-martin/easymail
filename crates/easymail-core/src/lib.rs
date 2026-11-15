@@ -32,8 +32,9 @@ pub use mime::{
     clean_header_value, decode_base64_safely, decode_rfc2047, parse_raw_mime, ParsedMessage,
 };
 pub use outbox::{
-    build_outgoing_mime_message, encode_base64_mime, format_rfc5322_message,
-    prepare_forward, prepare_reply, prepare_reply_all, sanitize_attachment_filename,
+    build_outgoing_mime_message, encode_base64_mime, extract_pure_email_address,
+    format_rfc5322_message, prepare_forward, prepare_reply, prepare_reply_all,
+    sanitize_attachment_filename, split_and_extract_email_addresses,
     validate_safe_save_path, DraftAttachment, DraftItem, OutboxItem, OutboxState,
 };
 pub use smtp::{send_smtp_message, SmtpDeliveryResult};
@@ -1240,13 +1241,8 @@ impl EasyMailCore {
             None,
         );
 
-        let mut envelope_recipients = Vec::new();
-        for r in to.iter().chain(cc.iter()).chain(bcc.iter()) {
-            let trimmed = r.trim().to_string();
-            if !trimmed.is_empty() && !envelope_recipients.contains(&trimmed) {
-                envelope_recipients.push(trimmed);
-            }
-        }
+        let mut all_recipients: Vec<String> = to.iter().chain(cc.iter()).chain(bcc.iter()).cloned().collect();
+        let envelope_recipients = split_and_extract_email_addresses(&all_recipients);
 
         if envelope_recipients.is_empty() {
             return Err(CoreError::new_code(
@@ -1516,6 +1512,11 @@ impl EasyMailCore {
                     .and_then(|v| v.as_array())
                     .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
                     .unwrap_or_default();
+                let bcc: Vec<String> = params
+                    .get("bcc")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+                    .unwrap_or_default();
                 let subject = params.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let body = params.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let in_reply_to = params.get("in_reply_to").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -1701,10 +1702,13 @@ impl EasyMailCore {
                     None,
                 );
 
+                let all_recipients: Vec<String> = to.iter().chain(cc.iter()).chain(bcc.iter()).cloned().collect();
+                let envelope_recipients = split_and_extract_email_addresses(&all_recipients);
+
                 let outbox_item = OutboxItem::new(
                     account_id.clone(),
-                    sender.clone(),
-                    to.clone(),
+                    extract_pure_email_address(&sender),
+                    envelope_recipients,
                     subject.clone(),
                     rfc5322_bytes.clone(),
                     delay,

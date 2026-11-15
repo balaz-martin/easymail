@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use native_tls::{TlsConnector, TlsStream};
 
-use crate::outbox::encode_base64_mime;
+use crate::outbox::{encode_base64_mime, extract_pure_email_address, split_and_extract_email_addresses};
 use crate::{CoreError, ErrorCode};
 
 /// Result of an SMTP delivery attempt.
@@ -285,7 +285,7 @@ pub fn send_smtp_message(
     }
 
     // MAIL FROM
-    let clean_sender = sender.trim().replace(['<', '>'], "");
+    let clean_sender = extract_pure_email_address(sender);
     let (mf_code, mf_resp) =
         match smtp_command(&mut stream, &format!("MAIL FROM:<{}>\r\n", clean_sender)) {
             Ok(res) => res,
@@ -297,24 +297,28 @@ pub fn send_smtp_message(
         return SmtpDeliveryResult::Retryable(format!("Dočasná chyba u MAIL FROM: {}", mf_resp.trim()));
     }
 
-    // RCPT TO for each recipient
-    for rcpt in recipients {
-        let clean_rcpt = rcpt.trim().replace(['<', '>'], "");
+    // RCPT TO for each recipient (with pure address extraction)
+    let pure_recipients = split_and_extract_email_addresses(recipients);
+    if pure_recipients.is_empty() {
+        return SmtpDeliveryResult::Permanent("Žádné platné adresy příjemců zprávy".to_string());
+    }
+
+    for rcpt in pure_recipients {
         let (rcpt_code, rcpt_resp) =
-            match smtp_command(&mut stream, &format!("RCPT TO:<{}>\r\n", clean_rcpt)) {
+            match smtp_command(&mut stream, &format!("RCPT TO:<{}>\r\n", rcpt)) {
                 Ok(res) => res,
                 Err(e) => return SmtpDeliveryResult::Retryable(e.message_key),
             };
         if rcpt_code >= 500 {
             return SmtpDeliveryResult::Permanent(format!(
                 "Příjemce <{}> byl serverem trvale odmítnut: {}",
-                clean_rcpt,
+                rcpt,
                 rcpt_resp.trim()
             ));
         } else if rcpt_code != 250 && rcpt_code != 251 {
             return SmtpDeliveryResult::Retryable(format!(
                 "Dočasná chyba u příjemce <{}>: {}",
-                clean_rcpt,
+                rcpt,
                 rcpt_resp.trim()
             ));
         }

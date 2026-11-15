@@ -404,6 +404,34 @@ fn format_quoted_body(sender: &str, date: &str, body: &str) -> String {
     out
 }
 
+/// Extract pure email address from format like `"Display Name" <user@domain.tld>` or `user@domain.tld`.
+pub fn extract_pure_email_address(input: &str) -> String {
+    let trimmed = input.trim();
+    if let (Some(start), Some(end)) = (trimmed.find('<'), trimmed.rfind('>')) {
+        if start < end {
+            let inside = trimmed[start + 1..end].trim();
+            if !inside.is_empty() {
+                return inside.to_string();
+            }
+        }
+    }
+    trimmed.trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'').trim().to_string()
+}
+
+/// Split recipient string by `,` and `;` and extract pure email addresses.
+pub fn split_and_extract_email_addresses(inputs: &[String]) -> Vec<String> {
+    let mut result = Vec::new();
+    for input in inputs {
+        for part in input.split([',', ';']) {
+            let pure = extract_pure_email_address(part);
+            if !pure.is_empty() && !result.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&pure)) {
+                result.push(pure);
+            }
+        }
+    }
+    result
+}
+
 /// Sanitize filename against path traversal and dangerous characters (§9.4).
 pub fn sanitize_attachment_filename(filename: &str) -> String {
     let basename = Path::new(filename)
@@ -695,6 +723,29 @@ mod tests {
         );
         assert!(reply.body.contains("> Ahoj,"));
         assert!(reply.body.contains("> toto je text původní zprávy."));
+    }
+
+    #[test]
+    fn email_address_extraction_and_splitting_works() {
+        assert_eq!(extract_pure_email_address("Jan Novák <jan@example.cz>"), "jan@example.cz");
+        assert_eq!(extract_pure_email_address("\"Novák, Jan\" <jan.novak@example.cz>"), "jan.novak@example.cz");
+        assert_eq!(extract_pure_email_address("  <test@domena.cz> "), "test@domena.cz");
+        assert_eq!(extract_pure_email_address("info@firma.cz"), "info@firma.cz");
+
+        let inputs = vec![
+            "Jan <jan@example.cz>, Petr <petr@example.cz>; Pavel <pavel@example.cz>".to_string(),
+            "  dalsi@example.cz ; jan@example.cz ".to_string(),
+        ];
+        let split = split_and_extract_email_addresses(&inputs);
+        assert_eq!(
+            split,
+            vec![
+                "jan@example.cz".to_string(),
+                "petr@example.cz".to_string(),
+                "pavel@example.cz".to_string(),
+                "dalsi@example.cz".to_string()
+            ]
+        );
     }
 
     #[test]
