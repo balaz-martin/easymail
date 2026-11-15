@@ -1311,7 +1311,7 @@ impl EasyMailCore {
             None,
         );
 
-        let mut all_recipients: Vec<String> = to.iter().chain(cc.iter()).chain(bcc.iter()).cloned().collect();
+        let all_recipients: Vec<String> = to.iter().chain(cc.iter()).chain(bcc.iter()).cloned().collect();
         let envelope_recipients = split_and_extract_email_addresses(&all_recipients);
 
         if envelope_recipients.is_empty() {
@@ -1582,11 +1582,6 @@ impl EasyMailCore {
                     .and_then(|v| v.as_array())
                     .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
                     .unwrap_or_default();
-                let bcc: Vec<String> = params
-                    .get("bcc")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
-                    .unwrap_or_default();
                 let subject = params.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let body = params.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let in_reply_to = params.get("in_reply_to").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -1746,6 +1741,11 @@ impl EasyMailCore {
                     .unwrap_or_default();
                 let cc: Vec<String> = params
                     .get("cc")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+                    .unwrap_or_default();
+                let bcc: Vec<String> = params
+                    .get("bcc")
                     .and_then(|v| v.as_array())
                     .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
                     .unwrap_or_default();
