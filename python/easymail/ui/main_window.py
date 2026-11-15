@@ -90,9 +90,25 @@ class EasyMailMainWindow(wx.Frame):
         self.tree_root = self.tree_folders.AddRoot("Kořen")
         self.tree_folders.Bind(wx.EVT_TREE_SEL_CHANGED, self.on_folder_selected)
 
-        # Pane 2: Message list (Ctrl+2)
+        # Pane 2: Message list container with search bar (Ctrl+2, Ctrl+E)
+        self.panel_messages = wx.Panel(self.splitter_vertical)
+        messages_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        # Search bar over message list
+        search_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        lbl_search = wx.StaticText(self.panel_messages, label="Hledat zprávy (Ctrl+E):")
+        self.txt_search = wx.TextCtrl(self.panel_messages, style=wx.TE_PROCESS_ENTER)
+        self.txt_search.SetName("Pole pro vyhledávání zpráv")
+        self.txt_search.SetHelpText("Zadejte text a stiskněte Enter pro vyhledání, nebo Escape pro obnovení všech zpráv.")
+        self.txt_search.Bind(wx.EVT_TEXT_ENTER, self.on_search_enter)
+        self.txt_search.Bind(wx.EVT_KEY_DOWN, self.on_search_key_down)
+
+        search_sizer.Add(lbl_search, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        search_sizer.Add(self.txt_search, 1, wx.EXPAND)
+        messages_sizer.Add(search_sizer, 0, wx.EXPAND | wx.ALL, 6)
+
         self.list_messages = wx.ListCtrl(
-            self.splitter_vertical,
+            self.panel_messages,
             style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
         )
         self.list_messages.SetName("Seznam zpráv")
@@ -106,6 +122,8 @@ class EasyMailMainWindow(wx.Frame):
         self.list_messages.Bind(wx.EVT_LIST_ITEM_FOCUSED, self.on_message_selected)
         self.list_messages.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.on_message_activated)
         self.list_messages.Bind(wx.EVT_KEY_DOWN, self.on_message_list_key_down)
+        messages_sizer.Add(self.list_messages, 1, wx.EXPAND)
+        self.panel_messages.SetSizer(messages_sizer)
 
         # Pane 3: Message preview (Ctrl+3)
         self.preview_panel = wx.Panel(self.splitter_vertical, style=wx.BORDER_THEME)
@@ -151,7 +169,7 @@ class EasyMailMainWindow(wx.Frame):
 
         # Splitters setup
         self.splitter_vertical.SplitHorizontally(
-            self.list_messages, self.preview_panel, 350
+            self.panel_messages, self.preview_panel, 350
         )
         self.splitter_horizontal.SplitVertically(
             self.tree_folders, self.splitter_vertical, 240
@@ -167,6 +185,8 @@ class EasyMailMainWindow(wx.Frame):
             (wx.ACCEL_CTRL, ord("3"), wx.NewIdRef()),
             (wx.ACCEL_NORMAL, wx.WXK_F8, wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("Q"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("U"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("E"), wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("N"), wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("R"), wx.NewIdRef()),
             (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("R"), wx.NewIdRef()),
@@ -187,19 +207,21 @@ class EasyMailMainWindow(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda _: self.focus_preview(), id=accel_entries[2][2])
         self.Bind(wx.EVT_MENU, lambda _: self.toggle_preview(), id=accel_entries[3][2])
         self.Bind(wx.EVT_MENU, lambda _: self.toggle_current_read_state(), id=accel_entries[4][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.open_new_composer(), id=accel_entries[5][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.reply_to_selected(reply_all=False), id=accel_entries[6][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.reply_to_selected(reply_all=True), id=accel_entries[7][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[8][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[9][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=False), id=accel_entries[10][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=True), id=accel_entries[11][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.show_contacts_dialog(), id=accel_entries[12][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.show_shortcuts_manager(), id=accel_entries[13][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.quick_filter(), id=accel_entries[14][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.search_messages(), id=accel_entries[15][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=False), id=accel_entries[16][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=True), id=accel_entries[17][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.toggle_current_read_state(), id=accel_entries[5][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.focus_search(), id=accel_entries[6][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.open_new_composer(), id=accel_entries[7][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.reply_to_selected(reply_all=False), id=accel_entries[8][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.reply_to_selected(reply_all=True), id=accel_entries[9][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[10][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[11][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=False), id=accel_entries[12][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=True), id=accel_entries[13][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.show_contacts_dialog(), id=accel_entries[14][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.show_shortcuts_manager(), id=accel_entries[15][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.quick_filter(), id=accel_entries[16][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.search_messages(), id=accel_entries[17][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=False), id=accel_entries[18][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=True), id=accel_entries[19][2])
 
         accel_table = wx.AcceleratorTable(
             [wx.AcceleratorEntry(f, k, i) for f, k, i in accel_entries]
@@ -279,8 +301,7 @@ class EasyMailMainWindow(wx.Frame):
             msg_id = payload.get("message_id")
             target = payload.get("target_folder", "")
             self.SetStatusText(f"Zpráva byla přesunuta do složky '{target}'", 0)
-            self.messages = [m for m in self.messages if m.get("id") != msg_id and str(m.get("uid")) != str(msg_id)]
-            self._populate_message_list()
+            self._remove_message_from_list_and_refocus(msg_id)
 
         elif event_type == "message.copied":
             target = payload.get("target_folder", "")
@@ -289,25 +310,27 @@ class EasyMailMainWindow(wx.Frame):
         elif event_type == "message.moved_to_trash":
             msg_id = payload.get("message_id")
             self.SetStatusText("Zpráva byla přesunuta do koše", 0)
-            self.messages = [m for m in self.messages if m.get("id") != msg_id and str(m.get("uid")) != str(msg_id)]
-            self._populate_message_list()
+            self._remove_message_from_list_and_refocus(msg_id)
 
         elif event_type == "message.deleted_permanent":
             msg_id = payload.get("message_id")
             self.SetStatusText("Zpráva byla trvale smazána", 0)
-            self.messages = [m for m in self.messages if m.get("id") != msg_id and str(m.get("uid")) != str(msg_id)]
-            self._populate_message_list()
+            self._remove_message_from_list_and_refocus(msg_id)
 
         elif event_type == "message.body_loaded":
             msg_id = payload.get("message_id", "")
             text_body = payload.get("text_body", "")
             attachments = payload.get("attachments", [])
 
-            for m in self.messages:
+            for idx, m in enumerate(self.messages):
                 if str(m.get("uid", "")) == str(msg_id) or m.get("id") == msg_id:
                     m["body"] = text_body
                     m["attachments"] = attachments
                     m["body_loaded"] = True
+                    # Automatically mark message as read upon body load (§4.1, §6.2)
+                    if m.get("status") != "Přečteno":
+                        m["status"] = "Přečteno"
+                        self.list_messages.SetItem(idx, 0, "Přečteno")
 
             idx = self.list_messages.GetFirstSelected()
             if 0 <= idx < len(self.messages):
@@ -352,7 +375,7 @@ class EasyMailMainWindow(wx.Frame):
 
         self.tree_folders.Expand(acct_node)
 
-    def _populate_message_list(self) -> None:
+    def _populate_message_list(self, preferred_index: int = 0) -> None:
         self.list_messages.DeleteAllItems()
         for idx, m in enumerate(self.messages):
             index = self.list_messages.InsertItem(idx, m.get("status", "Nová"))
@@ -364,9 +387,37 @@ class EasyMailMainWindow(wx.Frame):
             self.list_messages.SetItem(index, 3, clean_dt)
             self.list_messages.SetItem(index, 4, str(m.get("size", "")))
 
-        if self.messages:
-            self.list_messages.Select(0)
-            self.list_messages.Focus(0)
+        count = len(self.messages)
+        if count > 0:
+            target_idx = max(0, min(preferred_index, count - 1))
+            self.list_messages.Select(target_idx)
+            self.list_messages.Focus(target_idx)
+        else:
+            self.txt_preview.Clear()
+            self._update_preview_attachments([])
+            self.txt_preview_headers.SetLabel("Žádné zprávy.")
+
+    def _remove_message_from_list_and_refocus(self, msg_id: Optional[str]) -> None:
+        if not msg_id:
+            return
+        target_idx = -1
+        for i, m in enumerate(self.messages):
+            if str(m.get("id")) == str(msg_id) or str(m.get("uid")) == str(msg_id):
+                target_idx = i
+                break
+
+        self.messages = [
+            m for m in self.messages
+            if str(m.get("id")) != str(msg_id) and str(m.get("uid")) != str(msg_id)
+        ]
+        self.all_messages = [
+            m for m in self.all_messages
+            if str(m.get("id")) != str(msg_id) and str(m.get("uid")) != str(msg_id)
+        ]
+
+        if target_idx != -1:
+            self._populate_message_list(preferred_index=target_idx)
+            self.list_messages.SetFocus()
 
     def on_folder_selected(self, event: wx.TreeEvent) -> None:
         item = event.GetItem()
@@ -401,6 +452,24 @@ class EasyMailMainWindow(wx.Frame):
 
             atts = msg.get("attachments", [])
             self._update_preview_attachments(atts)
+
+            # Automatically mark message as read on selection / body viewing
+            if msg.get("status") != "Přečteno":
+                msg["status"] = "Přečteno"
+                self.list_messages.SetItem(idx, 0, "Přečteno")
+                if self.core:
+                    def _mark_read_worker(m_id: str) -> None:
+                        try:
+                            if hasattr(self.core, "mark_message_read"):
+                                self.core.mark_message_read(m_id, True)
+                            else:
+                                self.core.execute(
+                                    "message.mark_read",
+                                    json.dumps({"message_id": m_id, "is_read": True}),
+                                )
+                        except Exception:
+                            pass
+                    threading.Thread(target=_mark_read_worker, args=(msg_id,), daemon=True).start()
 
             if body and body.strip():
                 self.txt_preview.SetValue(body)
@@ -494,11 +563,12 @@ class EasyMailMainWindow(wx.Frame):
 
     def delete_selected_message(self, permanent: bool = False) -> None:
         """Delete message to Trash or permanently with confirmation (§4.3, §13, §26.2)."""
-        msg = self._get_selected_message()
-        if not msg:
+        idx = self.list_messages.GetFirstSelected()
+        if idx == wx.NOT_FOUND or idx >= len(self.messages):
             wx.MessageBox("Vyberte zprávu, kterou chcete smazat.", "Smazat zprávu", wx.OK | wx.ICON_INFORMATION, self)
             return
 
+        msg = self.messages[idx]
         subj = clean_header_text(msg.get("subject", "(Bez předmětu)"))
         if permanent:
             confirm = wx.MessageBox(
@@ -510,21 +580,34 @@ class EasyMailMainWindow(wx.Frame):
             if confirm != wx.YES:
                 return
 
-        msg_id = msg.get("id") or str(msg.get("uid", ""))
+        msg_id = str(msg.get("id") or msg.get("uid") or "")
+
+        # Optimistically update list and maintain clear focus for screen readers
+        self.messages.pop(idx)
+        self.all_messages = [
+            m for m in self.all_messages
+            if str(m.get("id") or m.get("uid") or "") != msg_id
+        ]
+        self._populate_message_list(preferred_index=idx)
+        self.list_messages.SetFocus()
+
+        del_status = "trvale smazána" if permanent else "přesunuta do koše"
+        self.SetStatusText(f"Zpráva '{subj}' byla {del_status}", 0)
+
         if self.core:
-            try:
-                self.core.execute(
-                    "message.delete",
-                    json.dumps({"message_id": msg_id, "is_permanent": permanent}),
-                )
-            except Exception as e:
-                wx.MessageBox(f"Chyba při mazání zprávy:\n{e}", "Chyba", wx.OK | wx.ICON_ERROR, self)
-        else:
-            idx = self.list_messages.GetFirstSelected()
-            if 0 <= idx < len(self.messages):
-                self.messages.pop(idx)
-                self._populate_message_list()
-                self.SetStatusText("Zpráva byla smazána", 0)
+            def _delete_worker() -> None:
+                try:
+                    if hasattr(self.core, "delete_message"):
+                        self.core.delete_message(msg_id)
+                    else:
+                        self.core.execute(
+                            "message.delete",
+                            json.dumps({"message_id": msg_id, "is_permanent": permanent}),
+                        )
+                except Exception as ex:
+                    wx.CallAfter(self.SetStatusText, f"Chyba při mazání zprávy na serveru: {ex}", 0)
+
+            threading.Thread(target=_delete_worker, daemon=True).start()
 
     def quick_filter(self) -> None:
         """Quick filter dialog for message list (Ctrl+K, §13, §26.2)."""
@@ -556,7 +639,75 @@ class EasyMailMainWindow(wx.Frame):
         finally:
             dlg.Destroy()
 
+    def on_search_enter(self, _event: wx.CommandEvent) -> None:
+        """Handle Enter key pressed in search box."""
+        term = self.txt_search.GetValue().strip()
+        if not term:
+            self.restore_current_folder_messages()
+            return
+
+        self.SetStatusText(f"Vyhledávám '{term}'...", 0)
+
+        # Background search via Core if available, else local search
+        def _search_worker() -> None:
+            found_msgs = None
+            if self.core and hasattr(self.core, "search_messages"):
+                try:
+                    raw_res = self.core.search_messages("", term)
+                    parsed_res = json.loads(raw_res) if isinstance(raw_res, str) else raw_res
+                    if parsed_res:
+                        found_msgs = parsed_res
+                except Exception:
+                    pass
+
+            wx.CallAfter(self._on_search_completed, term, found_msgs)
+
+        threading.Thread(target=_search_worker, daemon=True).start()
+
+    def _on_search_completed(self, term: str, server_results: Optional[List[Dict[str, Any]]]) -> None:
+        t = term.lower().strip()
+        local_results = [
+            m for m in self.all_messages
+            if t in clean_header_text(m.get("subject", "")).lower()
+            or t in clean_header_text(m.get("sender", "")).lower()
+            or t in str(m.get("body", "")).lower()
+        ]
+
+        if server_results:
+            existing_ids = {str(m.get("id") or m.get("uid") or "") for m in local_results}
+            for sm in server_results:
+                sid = str(sm.get("id") or sm.get("uid") or "")
+                if sid not in existing_ids:
+                    local_results.append(sm)
+
+        self.messages = local_results
+        self._populate_message_list()
+        self.list_messages.SetFocus()
+        self.SetStatusText(f"Nalezeno {len(self.messages)} zpráv odpovídajících '{term}'", 0)
+
+    def on_search_key_down(self, event: wx.KeyEvent) -> None:
+        """Handle Escape key to clear search and restore current folder messages."""
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.restore_current_folder_messages()
+            self.list_messages.SetFocus()
+            return
+        event.Skip()
+
+    def restore_current_folder_messages(self) -> None:
+        """Restore full message list for current folder."""
+        self.txt_search.Clear()
+        self.messages = list(self.all_messages)
+        self._populate_message_list()
+        self.SetStatusText(f"Zobrazeny všechny zprávy ({len(self.messages)})", 0)
+
+    def focus_search(self) -> None:
+        """Focus the search box with Ctrl+E."""
+        self.txt_search.SetFocus()
+        self.txt_search.SelectAll()
+        self.SetStatusText("Vyhledávací pole zpráv", 0)
+
     def quick_filter_by_term(self, term: str) -> None:
+        self.txt_search.SetValue(term)
         t = term.lower().strip()
         self.messages = [
             m for m in self.all_messages
@@ -771,22 +922,28 @@ class EasyMailMainWindow(wx.Frame):
         if 0 <= idx < len(self.messages):
             msg = self.messages[idx]
             cur = msg.get("status", "Nová")
-            new_status = "Nepřečteno" if cur in ["Přečteno", "Viděno"] else "Přečteno"
+            is_currently_read = (cur in ["Přečteno", "Viděno"])
+            new_is_read = not is_currently_read
+            new_status = "Přečteno" if new_is_read else "Nepřečteno"
             msg["status"] = new_status
             self.list_messages.SetItem(idx, 0, new_status)
             self.SetStatusText(f"Zpráva označena jako {new_status.lower()}", 0)
 
+            msg_id = str(msg.get("id") or msg.get("uid") or "")
             if self.core:
-                try:
-                    self.core.execute(
-                        "message.mark_read",
-                        json.dumps({
-                            "message_id": msg.get("id") or str(msg.get("uid", "")),
-                            "is_read": (new_status == "Přečteno"),
-                        }),
-                    )
-                except Exception:
-                    pass
+                def _toggle_worker(m_id: str, flag: bool) -> None:
+                    try:
+                        if hasattr(self.core, "mark_message_read"):
+                            self.core.mark_message_read(m_id, flag)
+                        else:
+                            self.core.execute(
+                                "message.mark_read",
+                                json.dumps({"message_id": m_id, "is_read": flag}),
+                            )
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_toggle_worker, args=(msg_id, new_is_read), daemon=True).start()
 
     def focus_folders(self) -> None:
         self.tree_folders.SetFocus()
@@ -950,8 +1107,10 @@ class EasyMailMainWindow(wx.Frame):
             self.focus_preview()
         elif action_id == "view.toggle_preview":
             self.toggle_preview()
-        elif action_id == "msg.mark_read":
+        elif action_id in ("msg.mark_read", "msg.mark_unread", "msg.toggle_read"):
             self.toggle_current_read_state()
+        elif action_id in ("view.search", "edit.search", "edit.search_focus"):
+            self.focus_search()
         else:
             action = self.registry.get(action_id)
             desc = action.name_cs if action else action_id

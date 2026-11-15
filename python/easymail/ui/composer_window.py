@@ -338,6 +338,21 @@ class MessageComposerWindow(wx.Frame):
         if self.is_dirty:
             self.save_draft(manual=False)
 
+    def add_recipient(self, address: str) -> None:
+        """Add recipient cleanly to the To field."""
+        clean = extract_email_address(address)
+        if not clean:
+            return
+        current = self.txt_to.GetValue().strip()
+        existing = extract_email_addresses(current)
+        if clean not in existing:
+            if current:
+                self.txt_to.SetValue(f"{current}, {clean}")
+            else:
+                self.txt_to.SetValue(clean)
+            self.is_dirty = True
+        self.txt_to.SetFocus()
+
     def toggle_bcc(self) -> None:
         is_shown = self.txt_bcc.IsShown()
         if is_shown:

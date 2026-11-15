@@ -75,7 +75,13 @@ class ContactsDialog(wx.Dialog):
         self.btn_toggle_fav.SetName("Přepnout stav oblíbeného kontaktu")
         self.btn_toggle_fav.Bind(wx.EVT_BUTTON, self.on_toggle_favorite)
         self.btn_toggle_fav.Disable()
-        btn_sizer.Add(self.btn_toggle_fav, 0, wx.RIGHT, 10)
+        btn_sizer.Add(self.btn_toggle_fav, 0, wx.RIGHT, 6)
+
+        self.btn_compose_to = wx.Button(panel, label="Vložit do zprávy...")
+        self.btn_compose_to.SetName("Vložit vybraný kontakt do rozepsané zprávy nebo vytvořit novou zprávu")
+        self.btn_compose_to.Bind(wx.EVT_BUTTON, self.on_compose_to_contact)
+        self.btn_compose_to.Disable()
+        btn_sizer.Add(self.btn_compose_to, 0, wx.RIGHT, 10)
 
         btn_sizer.AddStretchSpacer(1)
 
@@ -127,6 +133,38 @@ class ContactsDialog(wx.Dialog):
         has_sel = (idx != wx.NOT_FOUND)
         self.btn_delete.Enable(has_sel)
         self.btn_toggle_fav.Enable(has_sel)
+        if hasattr(self, "btn_compose_to"):
+            self.btn_compose_to.Enable(has_sel)
+
+    def on_compose_to_contact(self, _event: wx.CommandEvent) -> None:
+        idx = self.list_ctrl.GetFirstSelected()
+        if idx == wx.NOT_FOUND or idx >= len(self.contacts):
+            return
+
+        contact = self.contacts[idx]
+        email_addr = contact.get("email_address", "").strip()
+        if not email_addr:
+            return
+
+        parent = self.GetParent()
+        # If open composers exist in main window, insert into the active one
+        if hasattr(parent, "open_composers") and parent.open_composers:
+            active_composer = parent.open_composers[-1]
+            if hasattr(active_composer, "add_recipient"):
+                active_composer.add_recipient(email_addr)
+                wx.MessageBox(
+                    f"Adresa {email_addr} byla vložena do otevřené zprávy.",
+                    "Kontakt vložen",
+                    wx.OK | wx.ICON_INFORMATION,
+                    self,
+                )
+                self.Close()
+                return
+
+        # Otherwise open new composer addressed to this contact
+        if hasattr(parent, "open_new_composer"):
+            parent.open_new_composer(initial_draft={"to": [email_addr]})
+            self.Close()
 
     def on_add_contact(self, _event: wx.CommandEvent) -> None:
         dlg = wx.TextEntryDialog(self, "Zadejte e-mailovou adresu nového kontaktu:", "Nový kontakt")
