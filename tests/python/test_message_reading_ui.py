@@ -39,9 +39,10 @@ def test_clean_header_text_decodes_rfc2047():
 
 
 def test_reader_window_accessibility_attributes_and_clean_headers(wx_app):
+    # "Jan Novák" in UTF-8 Base64 is SmFuIE5vdsOhaw==
     msg = {
         "id": "msg-123",
-        "sender": "=?utf-8?B?SmFuIE5vdsOraw==?= <kolega@firma.cz>",
+        "sender": "=?utf-8?B?SmFuIE5vdsOhaw==?= <kolega@firma.cz>",
         "subject": "=?UTF-8?B?RMWvbGXFvml0w6kgb3puw6FtZW7DrQ==?=",
         "date": "10:00",
         "status": "Nov\u00e1",
@@ -77,11 +78,12 @@ def test_main_window_message_body_loaded_event_updates_preview(wx_app):
 
     frame = EasyMailMainWindow(core=mock_core)
     try:
+        # "Jan Novák" in UTF-8 Base64 is SmFuIE5vdsOhaw==
         frame.messages = [
             {
                 "id": "m-1",
                 "uid": 1,
-                "sender": "=?UTF-8?B?SmFuIE5vdsOraw==?= <a@seznam.cz>",
+                "sender": "=?UTF-8?B?SmFuIE5vdsOhaw==?= <a@seznam.cz>",
                 "subject": "=?UTF-8?B?VGVzdG92YWPDrSB6cHLDoXZh?=",
                 "date": "dnes",
                 "size": "1 KB",
