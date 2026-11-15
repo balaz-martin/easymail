@@ -8,13 +8,13 @@
 //! - 5xx errors are classified as FAILED_PERMANENT; 4xx errors as FAILED_RETRYABLE.
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use native_tls::{TlsConnector, TlsStream};
 
-use crate::outbox::{encode_base64_mime, OutboxItem, OutboxState};
-use crate::{CoreError, CoreResult, ErrorCode};
+use crate::outbox::encode_base64_mime;
+use crate::{CoreError, ErrorCode};
 
 /// Result of an SMTP delivery attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +69,7 @@ fn smtp_command(stream: &mut SmtpStream, cmd: &str) -> Result<(u16, String), Cor
 /// Read SMTP response lines according to RFC 5321 (e.g. "250-first line\r\n250 last line\r\n").
 fn read_smtp_response(stream: &mut SmtpStream) -> Result<(u16, String), CoreError> {
     let mut full_response = String::new();
-    let mut code: u16 = 0;
+    let mut code: Option<u16> = None;
 
     loop {
         let mut line = String::new();
@@ -92,7 +92,7 @@ fn read_smtp_response(stream: &mut SmtpStream) -> Result<(u16, String), CoreErro
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.len() >= 3 {
             if let Ok(c) = trimmed[..3].parse::<u16>() {
-                code = c;
+                code = Some(c);
                 // If character at index 3 is '-', it's a multiline response continuation
                 if trimmed.len() == 3 || trimmed.as_bytes().get(3) != Some(&b'-') {
                     break;
@@ -101,7 +101,16 @@ fn read_smtp_response(stream: &mut SmtpStream) -> Result<(u16, String), CoreErro
         }
     }
 
-    Ok((code, full_response))
+    let final_code = code.unwrap_or(0);
+    Ok((final_code, full_response))
+}
+
+/// Resolve host and port to a concrete SocketAddr.
+fn resolve_socket_addr(host: &str, port: u16) -> Option<SocketAddr> {
+    format!("{}:{}", host, port)
+        .to_socket_addrs()
+        .ok()?
+        .next()
 }
 
 /// Execute SMTP delivery for a single outbox item with strict TLS and ambiguous result handling (§7.1).
@@ -118,20 +127,17 @@ pub fn send_smtp_message(
         return SmtpDeliveryResult::Permanent("Žádní příjemci zprávy".to_string());
     }
 
+    let socket_addr = match resolve_socket_addr(host, port) {
+        Some(addr) => addr,
+        None => {
+            return SmtpDeliveryResult::Retryable(
+                format!("Nepodařilo se přeložit adresu serveru SMTP: {}:{}", host, port),
+            );
+        }
+    };
+
     // Connect via TCP with timeout
-    let tcp = match TcpStream::connect_timeout(
-        &format!("{}:{}", host, port)
-            .parse()
-            .or_else(|_| {
-                use std::net::ToSocketAddrs;
-                format!("{}:{}", host, port)
-                    .to_socket_addrs()
-                    .map_err(|_| ())
-                    .and_then(|mut addrs| addrs.next().ok_or(()))
-            })
-            .map_err(|_| ()),
-        Duration::from_secs(15),
-    ) {
+    let tcp = match TcpStream::connect_timeout(&socket_addr, Duration::from_secs(15)) {
         Ok(s) => s,
         Err(_) => {
             return SmtpDeliveryResult::Retryable(
