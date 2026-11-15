@@ -54,6 +54,7 @@ class EasyMailMainWindow(wx.Frame):
         self.open_readers: List[MessageReaderWindow] = []
         self.open_composers: List[MessageComposerWindow] = []
         self._current_selected_msg_id: Optional[str] = None
+        self._is_syncing_more: bool = False
 
         # Menu bar
         self.menu_bar = EasyMailMenuBar(self.registry, dispatcher=self.on_action)
@@ -184,6 +185,7 @@ class EasyMailMainWindow(wx.Frame):
             (wx.ACCEL_CTRL, ord("2"), wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("3"), wx.NewIdRef()),
             (wx.ACCEL_NORMAL, wx.WXK_F8, wx.NewIdRef()),
+            (wx.ACCEL_NORMAL, wx.WXK_F5, wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("Q"), wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("U"), wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("E"), wx.NewIdRef()),
@@ -206,22 +208,23 @@ class EasyMailMainWindow(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda _: self.focus_messages(), id=accel_entries[1][2])
         self.Bind(wx.EVT_MENU, lambda _: self.focus_preview(), id=accel_entries[2][2])
         self.Bind(wx.EVT_MENU, lambda _: self.toggle_preview(), id=accel_entries[3][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.toggle_current_read_state(), id=accel_entries[4][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.on_action("sync.all"), id=accel_entries[4][2])
         self.Bind(wx.EVT_MENU, lambda _: self.toggle_current_read_state(), id=accel_entries[5][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.focus_search(), id=accel_entries[6][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.open_new_composer(), id=accel_entries[7][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.reply_to_selected(reply_all=False), id=accel_entries[8][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.reply_to_selected(reply_all=True), id=accel_entries[9][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[10][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.toggle_current_read_state(), id=accel_entries[6][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.focus_search(), id=accel_entries[7][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.open_new_composer(), id=accel_entries[8][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.reply_to_selected(reply_all=False), id=accel_entries[9][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.reply_to_selected(reply_all=True), id=accel_entries[10][2])
         self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[11][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=False), id=accel_entries[12][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=True), id=accel_entries[13][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.show_contacts_dialog(), id=accel_entries[14][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.show_shortcuts_manager(), id=accel_entries[15][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.quick_filter(), id=accel_entries[16][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.search_messages(), id=accel_entries[17][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=False), id=accel_entries[18][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=True), id=accel_entries[19][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[12][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=False), id=accel_entries[13][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=True), id=accel_entries[14][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.show_contacts_dialog(), id=accel_entries[15][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.show_shortcuts_manager(), id=accel_entries[16][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.quick_filter(), id=accel_entries[17][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.search_messages(), id=accel_entries[18][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=False), id=accel_entries[19][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=True), id=accel_entries[20][2])
 
         accel_table = wx.AcceleratorTable(
             [wx.AcceleratorEntry(f, k, i) for f, k, i in accel_entries]
@@ -261,19 +264,22 @@ class EasyMailMainWindow(wx.Frame):
 
         if event_type == "account.created":
             email_addr = payload.get("email_address", "Nový účet")
-            self.SetStatusText(f"Účet {email_addr} byl úspěšně připojen a ověřen", 0)
             self._add_account_to_tree(payload)
 
             inbox_msgs = payload.get("messages", [])
+            has_more = payload.get("has_more", False)
             if inbox_msgs:
-                for m in inbox_msgs:
-                    m["subject"] = clean_header_text(m.get("subject", ""))
-                    m["sender"] = clean_header_text(m.get("sender", ""))
-                    m["date"] = clean_header_text(m.get("date", ""))
-                self.all_messages = inbox_msgs
-                self.messages = list(inbox_msgs)
-                self._populate_message_list()
-                self.SetStatusText(f"Načteno {len(self.messages)} zpráv ze schránky", 0)
+                self._merge_incoming_messages(inbox_msgs)
+                msg_count = len(self.messages)
+                if has_more:
+                    self.SetStatusText(
+                        f"Přihlášení úspěšné – v této složce načteno {msg_count} zpráv (stahuji další na pozadí...)", 0
+                    )
+                    self._schedule_next_sync_batch()
+                else:
+                    self.SetStatusText(f"Přihlášení úspěšné – v této složce načteno {msg_count} zpráv", 0)
+            else:
+                self.SetStatusText(f"Účet {email_addr} byl úspěšně připojen a ověřen", 0)
 
         elif event_type in ("account.create_failed", "sync.failed", "sync.error"):
             reason = (
@@ -288,16 +294,19 @@ class EasyMailMainWindow(wx.Frame):
             wx.MessageBox(status_msg, "Chyba přihlášení nebo synchronizace", wx.OK | wx.ICON_ERROR, self)
 
         elif event_type == "folder.synced":
+            self._is_syncing_more = False
             synced_msgs = payload.get("messages", [])
+            has_more = payload.get("has_more", False)
             if synced_msgs:
-                for m in synced_msgs:
-                    m["subject"] = clean_header_text(m.get("subject", ""))
-                    m["sender"] = clean_header_text(m.get("sender", ""))
-                    m["date"] = clean_header_text(m.get("date", ""))
-                self.all_messages = synced_msgs
-                self.messages = list(synced_msgs)
-                self._populate_message_list()
-            self.SetStatusText("Přihlášení úspěšné – složky a zprávy aktualizovány", 0)
+                self._merge_incoming_messages(synced_msgs)
+            msg_count = len(self.messages)
+            if has_more:
+                self.SetStatusText(
+                    f"Přihlášení úspěšné – v této složce načteno {msg_count} zpráv (stahuji další na pozadí...)", 0
+                )
+                self._schedule_next_sync_batch()
+            else:
+                self.SetStatusText(f"Přihlášení úspěšné – v této složce načteno {msg_count} zpráv", 0)
 
         elif event_type == "vcf.imported":
             count = payload.get("imported_count", 0)
@@ -385,27 +394,91 @@ class EasyMailMainWindow(wx.Frame):
 
         self.tree_folders.Expand(acct_node)
 
-    def _populate_message_list(self, preferred_index: int = 0) -> None:
-        self.list_messages.DeleteAllItems()
-        for idx, m in enumerate(self.messages):
-            index = self.list_messages.InsertItem(idx, m.get("status", "Nová"))
-            clean_from = clean_header_text(m.get("sender", ""))
-            clean_subj = clean_header_text(m.get("subject", ""))
-            clean_dt = clean_header_text(m.get("date", ""))
-            self.list_messages.SetItem(index, 1, clean_from)
-            self.list_messages.SetItem(index, 2, clean_subj)
-            self.list_messages.SetItem(index, 3, clean_dt)
-            self.list_messages.SetItem(index, 4, str(m.get("size", "")))
+    def _merge_incoming_messages(self, incoming: List[Dict[str, Any]]) -> None:
+        """Merge incoming sync messages preserving order and updating UI smoothly."""
+        cleaned_incoming = []
+        for m in incoming:
+            item = dict(m)
+            item["subject"] = clean_header_text(item.get("subject", ""))
+            item["sender"] = clean_header_text(item.get("sender", ""))
+            item["date"] = clean_header_text(item.get("date", ""))
+            cleaned_incoming.append(item)
 
+        existing_ids = {str(m.get("id") or m.get("uid") or "") for m in self.all_messages}
+        new_items = [
+            m for m in cleaned_incoming
+            if str(m.get("id") or m.get("uid") or "") not in existing_ids
+        ]
+
+        if new_items or not self.all_messages:
+            combined = list(self.all_messages) + new_items
+            # Sort newest first by numeric UID if available
+            combined.sort(
+                key=lambda x: int(x.get("uid") or 0),
+                reverse=True,
+            )
+            self.all_messages = combined
+            self.messages = list(combined)
+            self._populate_message_list()
+
+    def _schedule_next_sync_batch(self) -> None:
+        """Seamlessly trigger next sync batch after a brief interval to fetch older messages."""
+        if self._is_syncing_more or not self.core:
+            return
+        self._is_syncing_more = True
+
+        def _delayed_sync():
+            if self.core:
+                try:
+                    self.core.execute("sync.all")
+                except Exception:
+                    self._is_syncing_more = False
+
+        wx.CallLater(2500, _delayed_sync)
+
+    def _populate_message_list(self, preferred_index: int = 0) -> None:
         count = len(self.messages)
-        if count > 0:
-            target_idx = max(0, min(preferred_index, count - 1))
+        if count == 0:
+            self.list_messages.Freeze()
+            try:
+                self.list_messages.DeleteAllItems()
+                self.txt_preview.Clear()
+                self._update_preview_attachments([])
+                self.txt_preview_headers.SetLabel("Žádné zprávy.")
+            finally:
+                self.list_messages.Thaw()
+            return
+
+        # Determine target index preserving current selection/focus ID
+        cur_sel = self.list_messages.GetFirstSelected()
+        target_idx = preferred_index
+        if self._current_selected_msg_id:
+            for i, m in enumerate(self.messages):
+                if str(m.get("id") or m.get("uid") or "") == self._current_selected_msg_id:
+                    target_idx = i
+                    break
+        elif cur_sel != wx.NOT_FOUND and 0 <= cur_sel < count:
+            target_idx = cur_sel
+
+        target_idx = max(0, min(target_idx, count - 1))
+
+        self.list_messages.Freeze()
+        try:
+            self.list_messages.DeleteAllItems()
+            for idx, m in enumerate(self.messages):
+                index = self.list_messages.InsertItem(idx, str(m.get("status", "Nová")))
+                clean_from = clean_header_text(m.get("sender", ""))
+                clean_subj = clean_header_text(m.get("subject", ""))
+                clean_dt = clean_header_text(m.get("date", ""))
+                self.list_messages.SetItem(index, 1, clean_from)
+                self.list_messages.SetItem(index, 2, clean_subj)
+                self.list_messages.SetItem(index, 3, clean_dt)
+                self.list_messages.SetItem(index, 4, str(m.get("size", "")))
+
             self.list_messages.Select(target_idx)
             self.list_messages.Focus(target_idx)
-        else:
-            self.txt_preview.Clear()
-            self._update_preview_attachments([])
-            self.txt_preview_headers.SetLabel("Žádné zprávy.")
+        finally:
+            self.list_messages.Thaw()
 
     def _remove_message_from_list_and_refocus(self, msg_id: Optional[str]) -> None:
         if not msg_id:
