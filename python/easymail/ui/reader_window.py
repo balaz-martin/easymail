@@ -11,6 +11,7 @@ Accessibility & screen reader design (§10.4, §11):
 """
 
 import email.header
+import html
 import json
 import re
 import threading
@@ -21,12 +22,23 @@ from easymail.ui.composer_window import extract_email_address, extract_email_add
 from easymail.ui.link_security_dialog import SuspiciousLinkDialog
 
 
+def clean_display_text(text_val: Any) -> str:
+    """Normalize line breaks and decode HTML entities for natural screen reader readout."""
+    if not text_val:
+        return ""
+    s = str(text_val)
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    if "&" in s and ";" in s:
+        s = html.unescape(s)
+    return s
+
+
 def clean_header_text(header_val: str) -> str:
     """Decode any raw RFC 2047 encoded words in header strings to clean UTF-8 text."""
     if not header_val:
         return ""
 
-    raw_val = str(header_val)
+    raw_val = clean_display_text(header_val)
     if "=?" not in raw_val:
         cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", raw_val)
         return re.sub(r"[\s\u00a0]+", " ", cleaned).strip()
@@ -180,11 +192,13 @@ class MessageReaderWindow(wx.Frame):
         # 4. Message Body (Plain text default §9.2)
         body_text = self.message.get("body")
         if not body_text or not str(body_text).strip():
-            body_text = "Načítám text zprávy..."
+            display_body = "Načítám text zprávy..."
+        else:
+            display_body = clean_display_text(body_text)
 
         self.txt_body = wx.TextCtrl(
             panel,
-            value=body_text,
+            value=display_body,
             style=wx.TE_MULTILINE | wx.TE_READONLY | wx.BORDER_THEME,
         )
         self.txt_body.SetName("Text těla zprávy")
@@ -361,9 +375,10 @@ class MessageReaderWindow(wx.Frame):
 
     def update_body_content(self, body_text: str, attachments: Optional[List[Dict[str, Any]]] = None) -> None:
         """Update window text when body is loaded from backend event or direct thread."""
-        self.message["body"] = body_text
+        clean_text = clean_display_text(body_text)
+        self.message["body"] = clean_text
         self.message["body_loaded"] = True
-        self.txt_body.SetValue(body_text)
+        self.txt_body.SetValue(clean_text)
         if attachments is not None:
             self.attachments = attachments
             self.list_attachments.Clear()

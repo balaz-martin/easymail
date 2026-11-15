@@ -10,6 +10,7 @@ Layout:
 """
 
 import email.header
+import html
 import json
 import re
 import threading
@@ -29,7 +30,7 @@ from easymail.ui.event_log_dialog import EventLogDialog
 from easymail.ui.import_export_dialog import ImportExportDialog
 from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
 from easymail.ui.move_dialog import MoveMessageDialog
-from easymail.ui.reader_window import MessageReaderWindow, clean_header_text
+from easymail.ui.reader_window import MessageReaderWindow, clean_display_text, clean_header_text
 from easymail.ui.rules_dialog import MessageRulesDialog
 from easymail.ui.settings_dialog import SettingsDialog
 from easymail.ui.shortcut_manager_dialog import ShortcutManagerDialog
@@ -340,7 +341,7 @@ class EasyMailMainWindow(wx.Frame):
 
         elif event_type == "message.body_loaded":
             msg_id = payload.get("message_id", "")
-            text_body = payload.get("text_body", "")
+            text_body = clean_display_text(payload.get("text_body", ""))
             attachments = payload.get("attachments", [])
 
             for idx, m in enumerate(self.messages):
@@ -539,7 +540,7 @@ class EasyMailMainWindow(wx.Frame):
             self._update_preview_attachments(atts)
 
             if body and body.strip():
-                self.txt_preview.SetValue(body)
+                self.txt_preview.SetValue(clean_display_text(body))
                 if not atts and self.core:
                     self._request_message_body(msg)
             else:
@@ -1158,16 +1159,17 @@ class EasyMailMainWindow(wx.Frame):
         elif action_id == "tools.accounts":
             self.show_account_manager()
         elif action_id == "sync.all":
+            self._is_syncing_more = False
             if self.core:
                 try:
                     self.core.execute("sync.all")
-                    self.SetStatusText("Synchronizuji všechny účty...", 0)
+                    self.SetStatusText("Synchronizuji všechny účty (stahuji další dávku)...", 0)
                 except Exception as e:
                     err_text = f"Chyba přihlášení nebo synchronizace: {e}"
                     self.SetStatusText(err_text, 0)
                     wx.MessageBox(err_text, "Chyba synchronizace", wx.OK | wx.ICON_ERROR, self)
             else:
-                self.SetStatusText("Přihlášení úspěšné – složky a zprávy aktualizovány", 0)
+                self.SetStatusText(f"Přihlášení úspěšné – v této složce načteno {len(self.messages)} zpráv", 0)
         elif action_id == "view.focus_folders":
             self.focus_folders()
         elif action_id == "view.focus_messages":
