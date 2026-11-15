@@ -135,6 +135,9 @@ class EasyMailMainWindow(wx.Frame):
             (wx.ACCEL_NORMAL, wx.WXK_F8, wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("Q"), wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("N"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("R"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("R"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("L"), wx.NewIdRef()),
         ]
 
         self.Bind(wx.EVT_MENU, lambda _: self.focus_folders(), id=accel_entries[0][2])
@@ -143,6 +146,9 @@ class EasyMailMainWindow(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda _: self.toggle_preview(), id=accel_entries[3][2])
         self.Bind(wx.EVT_MENU, lambda _: self.toggle_current_read_state(), id=accel_entries[4][2])
         self.Bind(wx.EVT_MENU, lambda _: self.open_new_composer(), id=accel_entries[5][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.reply_to_selected(reply_all=False), id=accel_entries[6][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.reply_to_selected(reply_all=True), id=accel_entries[7][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[8][2])
 
         accel_table = wx.AcceleratorTable(
             [wx.AcceleratorEntry(f, k, i) for f, k, i in accel_entries]
