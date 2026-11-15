@@ -79,14 +79,16 @@ impl<'a> DraftRepository<'a> {
         if let Some(row) = rows.next().map_err(|_| {
             CoreError::new_code(ErrorCode::StorageCorrupt, "draft.read_failed")
         })? {
+            let db_revision: u32 = row.get(2).unwrap();
             let content_str: String = row.get(3).unwrap_or_default();
-            if let Ok(rec) = serde_json::from_str::<DraftRecord>(&content_str) {
+            if let Ok(mut rec) = serde_json::from_str::<DraftRecord>(&content_str) {
+                rec.revision = db_revision;
                 Ok(Some(rec))
             } else {
                 Ok(Some(DraftRecord {
                     id: row.get(0).unwrap(),
                     account_id: row.get(1).unwrap(),
-                    revision: row.get(2).unwrap(),
+                    revision: db_revision,
                     to_addresses: "[]".to_string(),
                     cc_addresses: "[]".to_string(),
                     bcc_addresses: "[]".to_string(),
@@ -126,7 +128,8 @@ impl<'a> DraftRepository<'a> {
                 let remote_sync_state: String = row.get(5)?;
                 let updated_at: String = row.get(6)?;
 
-                if let Ok(rec) = serde_json::from_str::<DraftRecord>(&content_str) {
+                if let Ok(mut rec) = serde_json::from_str::<DraftRecord>(&content_str) {
+                    rec.revision = revision;
                     Ok(rec)
                 } else {
                     Ok(DraftRecord {

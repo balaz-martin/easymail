@@ -217,10 +217,10 @@ mod tests {
         assert!(db.verify_encryption_and_fts5().is_ok());
 
         let applied = db.apply_migrations(migrations::MIGRATIONS).unwrap();
-        assert_eq!(applied, 1);
+        assert_eq!(applied, 2);
 
         let versions = db.get_applied_versions().unwrap();
-        assert_eq!(versions, vec![1]);
+        assert_eq!(versions, vec![1, 2]);
 
         let reapplied = db.apply_migrations(migrations::MIGRATIONS).unwrap();
         assert_eq!(reapplied, 0);
