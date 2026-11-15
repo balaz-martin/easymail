@@ -1,4 +1,4 @@
-"""Smoke test for application entry point and lifecycle."""
+"""Smoke test for application entry point, packaging, and lifecycle."""
 
 import pytest
 import wx
@@ -12,6 +12,16 @@ def wx_app():
     if app is None:
         app = wx.App()
     yield app
+
+
+def test_package_imports():
+    """Verify that easymail and easymail.__main__ can be cleanly imported."""
+    import easymail
+    import easymail.__main__
+
+    assert hasattr(easymail, "EasyMailApp")
+    assert hasattr(easymail, "main")
+    assert callable(easymail.__main__.main)
 
 
 def test_app_lifecycle_initialization_and_shutdown():

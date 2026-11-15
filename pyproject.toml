@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "easymail"
-version = "3.0.0-alpha1"
+version = "3.0.0a1"
 description = "Accessible desktop email client"
 authors = [{ name = "Martin Baláž" }]
 requires-python = ">=3.12"
@@ -12,8 +12,12 @@ dependencies = [
     "wxPython>=4.2.1",
 ]
 
+[project.scripts]
+easymail = "easymail.app:main"
+
 [tool.maturin]
 manifest-path = "crates/easymail-python/Cargo.toml"
+python-source = "python"
 
 [tool.pytest.ini_options]
 minversion = "7.0"

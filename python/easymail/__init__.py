@@ -1,5 +1,5 @@
-"""EasyMail — accessible desktop email client."""
+"""EasyMail 3.0 desktop email client package."""
 
-__version__ = "3.0.0-alpha1"
-__author__ = "Martin Baláž"
-__copyright__ = "© Martin Baláž, 2026"
+from easymail.app import EasyMailApp, main
+
+__all__ = ["EasyMailApp", "main"]
