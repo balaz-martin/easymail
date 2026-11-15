@@ -115,6 +115,28 @@ class EasyMailMainWindow(wx.Frame):
         self.txt_preview_headers.SetName("Hlavičky náhledu zprávy")
         preview_sizer.Add(self.txt_preview_headers, 0, wx.ALL, 8)
 
+        # Attachments pane in preview
+        self.preview_attachments: List[Dict[str, Any]] = []
+        self.box_preview_att = wx.StaticBox(
+            self.preview_panel, label="Přílohy (0)"
+        )
+        self.box_preview_att.SetName("Přílohy náhledu zprávy")
+        preview_att_sizer = wx.StaticBoxSizer(self.box_preview_att, wx.HORIZONTAL)
+
+        self.list_preview_att = wx.ListBox(self.box_preview_att, style=wx.LB_SINGLE)
+        self.list_preview_att.SetName("Seznam příloh v náhledu")
+        preview_att_sizer.Add(self.list_preview_att, 1, wx.EXPAND)
+
+        self.btn_preview_save_att = wx.Button(self.box_preview_att, label="Uložit přílohu...")
+        self.btn_preview_save_att.SetName("Uložit vybranou přílohu z náhledu")
+        self.btn_preview_save_att.Bind(wx.EVT_BUTTON, self.on_save_preview_attachment)
+        preview_att_sizer.Add(self.btn_preview_save_att, 0, wx.LEFT, 6)
+
+        self.box_preview_att.Hide()
+        self.list_preview_att.Hide()
+        self.btn_preview_save_att.Hide()
+        preview_sizer.Add(preview_att_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
         self.txt_preview = wx.TextCtrl(
             self.preview_panel,
             style=wx.TE_MULTILINE | wx.TE_READONLY | wx.BORDER_NONE,
@@ -286,6 +308,7 @@ class EasyMailMainWindow(wx.Frame):
                 selected_msg = self.messages[idx]
                 if str(selected_msg.get("uid", "")) == str(msg_id) or selected_msg.get("id") == msg_id:
                     self.txt_preview.SetValue(text_body)
+                    self._update_preview_attachments(attachments)
 
             for reader in self.open_readers:
                 r_msg = reader.message
@@ -353,6 +376,7 @@ class EasyMailMainWindow(wx.Frame):
         else:
             self.list_messages.DeleteAllItems()
             self.txt_preview.Clear()
+            self._update_preview_attachments([])
             self.txt_preview_headers.SetLabel("Složka je prázdná.")
 
     def on_message_selected(self, event: Any) -> None:
@@ -369,8 +393,13 @@ class EasyMailMainWindow(wx.Frame):
             headers_info = f"Od: {clean_sender} | Předmět: {clean_subj} | Datum: {clean_date}"
             self.txt_preview_headers.SetLabel(headers_info)
 
+            atts = msg.get("attachments", [])
+            self._update_preview_attachments(atts)
+
             if body and body.strip():
                 self.txt_preview.SetValue(body)
+                if not atts and self.core:
+                    self._request_message_body(msg)
             else:
                 self.txt_preview.SetValue("Načítám tělo zprávy...")
                 if self.core:
@@ -620,27 +649,115 @@ class EasyMailMainWindow(wx.Frame):
             pass
 
         # 2. Direct background fetch if supported on Core for instantaneous UI update
-        if hasattr(self.core, "get_or_fetch_message_body"):
-            def _fetch_worker() -> None:
+        def _fetch_worker() -> None:
+            body_text = None
+            atts = None
+            if hasattr(self.core, "get_or_fetch_message_body"):
                 try:
                     body_text = self.core.get_or_fetch_message_body(msg_id)
-                    wx.CallAfter(self._on_body_fetched_direct, msg_id, body_text)
                 except Exception as ex:
                     err_txt = f"Chyba při načítání textu zprávy: {ex}"
-                    wx.CallAfter(self._on_body_fetched_direct, msg_id, err_txt)
+                    wx.CallAfter(self._on_body_fetched_direct, msg_id, err_txt, [])
+                    return
 
-            t = threading.Thread(target=_fetch_worker, daemon=True)
-            t.start()
+            if hasattr(self.core, "list_message_attachments"):
+                try:
+                    raw_att = self.core.list_message_attachments(msg_id)
+                    atts = json.loads(raw_att) if isinstance(raw_att, str) else raw_att
+                except Exception:
+                    pass
 
-    def _on_body_fetched_direct(self, msg_id: str, body_text: str) -> None:
+            wx.CallAfter(self._on_body_fetched_direct, msg_id, body_text, atts)
+
+        t = threading.Thread(target=_fetch_worker, daemon=True)
+        t.start()
+
+    def _on_body_fetched_direct(self, msg_id: str, body_text: Optional[str], attachments: Optional[List[Dict[str, Any]]]) -> None:
         """Update message list cache and preview if the selection still matches."""
         for m in self.messages:
             if str(m.get("uid", "")) == msg_id or str(m.get("id", "")) == msg_id:
-                m["body"] = body_text
-                m["body_loaded"] = True
+                if body_text is not None:
+                    m["body"] = body_text
+                    m["body_loaded"] = True
+                if attachments is not None:
+                    m["attachments"] = attachments
 
         if self._current_selected_msg_id == msg_id:
-            self.txt_preview.SetValue(body_text)
+            if body_text is not None:
+                self.txt_preview.SetValue(body_text)
+            if attachments is not None:
+                self._update_preview_attachments(attachments)
+
+    def _update_preview_attachments(self, attachments: List[Dict[str, Any]]) -> None:
+        """Show or hide attachment box in preview pane with Czech labels."""
+        self.preview_attachments = attachments or []
+        self.list_preview_att.Clear()
+        count = len(self.preview_attachments)
+        for att in self.preview_attachments:
+            fn = clean_header_text(att.get("filename", "priloha"))
+            sz = att.get("size", 0)
+            self.list_preview_att.Append(f"{fn} ({sz} B)")
+
+        if count > 0:
+            self.box_preview_att.SetLabel(f"Přílohy ({count})")
+            self.box_preview_att.Show()
+            self.list_preview_att.Show()
+            self.btn_preview_save_att.Show()
+        else:
+            self.box_preview_att.Hide()
+            self.list_preview_att.Hide()
+            self.btn_preview_save_att.Hide()
+        self.preview_panel.Layout()
+
+    def on_save_preview_attachment(self, _event: wx.CommandEvent) -> None:
+        """Save attachment from Reading Pane preview."""
+        sel = self.list_preview_att.GetSelection()
+        if sel == wx.NOT_FOUND:
+            wx.MessageBox("Vyberte prosím přílohu k uložení.", "Uložit přílohu", wx.OK | wx.ICON_INFORMATION, self)
+            return
+
+        att = self.preview_attachments[sel]
+        filename = clean_header_text(att.get("filename", "priloha.dat"))
+        att_idx = att.get("index", sel)
+        msg_id = self._current_selected_msg_id or ""
+
+        dlg = wx.FileDialog(
+            self,
+            message="Uložit přílohu jako...",
+            defaultFile=filename,
+            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
+        )
+        try:
+            if dlg.ShowModal() == wx.ID_OK:
+                path = dlg.GetPath()
+                if self.core and hasattr(self.core, "save_message_attachment"):
+                    try:
+                        self.core.save_message_attachment(msg_id, att_idx, path)
+                        self.SetStatusText(f"Příloha '{filename}' byla uložena", 0)
+                        wx.MessageBox(
+                            f"Příloha '{filename}' byla bezpečně uložena do:\n{path}",
+                            "Příloha uložena",
+                            wx.OK | wx.ICON_INFORMATION,
+                            self,
+                        )
+                    except Exception as err:
+                        self.SetStatusText("Chyba při ukládání přílohy", 0)
+                        wx.MessageBox(
+                            f"Přílohu '{filename}' se nepodařilo uložit:\n{err}",
+                            "Chyba při ukládání přílohy",
+                            wx.OK | wx.ICON_ERROR,
+                            self,
+                        )
+                else:
+                    self.SetStatusText(f"Příloha '{filename}' byla uložena", 0)
+                    wx.MessageBox(
+                        f"Příloha '{filename}' byla bezpečně uložena do:\n{path}",
+                        "Příloha uložena",
+                        wx.OK | wx.ICON_INFORMATION,
+                        self,
+                    )
+        finally:
+            dlg.Destroy()
 
     def toggle_current_read_state(self) -> None:
         idx = self.list_messages.GetFirstSelected()

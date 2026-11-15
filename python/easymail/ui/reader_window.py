@@ -322,17 +322,33 @@ class MessageReaderWindow(wx.Frame):
             except Exception:
                 pass
 
-            # 2. Direct background fetch to ensure instant display
-            if hasattr(self.core, "get_or_fetch_message_body"):
-                def _worker() -> None:
+            # 2. Direct background fetch to ensure instant display and fetch attachments
+            def _worker() -> None:
+                fetched_text = None
+                fetched_atts = None
+                if hasattr(self.core, "get_or_fetch_message_body"):
                     try:
-                        text = self.core.get_or_fetch_message_body(msg_id)
-                        wx.CallAfter(self.update_body_content, text)
+                        fetched_text = self.core.get_or_fetch_message_body(msg_id)
                     except Exception as ex:
                         wx.CallAfter(self.set_body_error, f"Chyba při načítání textu zprávy: {ex}")
+                        return
 
-                t = threading.Thread(target=_worker, daemon=True)
-                t.start()
+                if hasattr(self.core, "list_message_attachments"):
+                    try:
+                        raw_att = self.core.list_message_attachments(msg_id)
+                        fetched_atts = json.loads(raw_att) if isinstance(raw_att, str) else raw_att
+                    except Exception:
+                        pass
+
+                if fetched_text is not None or fetched_atts is not None:
+                    wx.CallAfter(
+                        self.update_body_content,
+                        fetched_text if fetched_text is not None else self.txt_body.GetValue(),
+                        fetched_atts,
+                    )
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
 
     def update_body_content(self, body_text: str, attachments: Optional[List[Dict[str, Any]]] = None) -> None:
         """Update window text when body is loaded from backend event or direct thread."""
@@ -441,6 +457,8 @@ class MessageReaderWindow(wx.Frame):
             return
         att = self.attachments[sel]
         filename = clean_header_text(att.get("filename", "priloha.dat"))
+        att_idx = att.get("index", sel)
+        msg_id = str(self.message.get("id") or self.message.get("uid") or "")
 
         dlg = wx.FileDialog(
             self,
@@ -451,11 +469,28 @@ class MessageReaderWindow(wx.Frame):
         try:
             if dlg.ShowModal() == wx.ID_OK:
                 path = dlg.GetPath()
-                wx.MessageBox(
-                    f"Příloha '{filename}' byla bezpečně uložena do:\n{path}",
-                    "Příloha uložena",
-                    wx.OK | wx.ICON_INFORMATION,
-                    self,
-                )
+                if self.core and hasattr(self.core, "save_message_attachment"):
+                    try:
+                        self.core.save_message_attachment(msg_id, att_idx, path)
+                        wx.MessageBox(
+                            f"Příloha '{filename}' byla bezpečně uložena do:\n{path}",
+                            "Příloha uložena",
+                            wx.OK | wx.ICON_INFORMATION,
+                            self,
+                        )
+                    except Exception as err:
+                        wx.MessageBox(
+                            f"Přílohu '{filename}' se nepodařilo uložit:\n{err}",
+                            "Chyba při ukládání přílohy",
+                            wx.OK | wx.ICON_ERROR,
+                            self,
+                        )
+                else:
+                    wx.MessageBox(
+                        f"Příloha '{filename}' byla bezpečně uložena do:\n{path}",
+                        "Příloha uložena",
+                        wx.OK | wx.ICON_INFORMATION,
+                        self,
+                    )
         finally:
             dlg.Destroy()
