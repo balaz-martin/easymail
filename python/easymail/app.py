@@ -13,7 +13,10 @@ if str(_python_root) not in sys.path:
 try:
     from easymail_python import EasyMailCorePy
 except ImportError:
-    EasyMailCorePy = None
+    try:
+        from easymail.easymail_python import EasyMailCorePy
+    except ImportError:
+        EasyMailCorePy = None
 
 from easymail.actions.registry import get_default_registry
 from easymail.ui.main_window import EasyMailMainWindow
