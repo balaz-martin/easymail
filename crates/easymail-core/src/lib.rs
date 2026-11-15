@@ -27,7 +27,9 @@ pub mod outbox;
 pub mod smtp;
 
 pub use dto::{CommandDto, QueryDto};
-pub use mime::{decode_base64_safely, parse_raw_mime, ParsedMessage};
+pub use mime::{
+    clean_header_value, decode_base64_safely, decode_rfc2047, parse_raw_mime, ParsedMessage,
+};
 pub use outbox::{
     build_outgoing_mime_message, encode_base64_mime, format_rfc5322_message,
     prepare_forward, prepare_reply, prepare_reply_all, sanitize_attachment_filename,
@@ -358,6 +360,7 @@ pub struct RuleItem {
 }
 
 /// Perform synchronous IMAP folder discovery and header synchronization with strict TLS.
+/// All parsed header values are cleaned and decoded via complete RFC 2047 decoding (§9.1, §10.3).
 fn sync_imap_account_internal(
     host: &str,
     port: u16,
@@ -547,9 +550,9 @@ fn sync_imap_account_internal(
                     headers.push(FetchedHeader {
                         uid: current_uid,
                         uidvalidity,
-                        sender: current_from.trim().to_string(),
-                        subject: current_subject.trim().to_string(),
-                        date: current_date.trim().to_string(),
+                        sender: clean_header_value(&current_from),
+                        subject: clean_header_value(&current_subject),
+                        date: clean_header_value(&current_date),
                         size: current_size,
                         flags: current_flags.clone(),
                         message_id: current_msg_id.clone(),
@@ -601,9 +604,9 @@ fn sync_imap_account_internal(
                     headers.push(FetchedHeader {
                         uid: current_uid,
                         uidvalidity,
-                        sender: current_from.trim().to_string(),
-                        subject: current_subject.trim().to_string(),
-                        date: current_date.trim().to_string(),
+                        sender: clean_header_value(&current_from),
+                        subject: clean_header_value(&current_subject),
+                        date: clean_header_value(&current_date),
                         size: current_size,
                         flags: current_flags,
                         message_id: current_msg_id,
@@ -1811,6 +1814,11 @@ impl EasyMailCore {
             let parsed = parse_raw_mime(raw);
             return Ok(serde_json::to_value(parsed).unwrap_or(serde_json::json!({})));
         }
+        if query.query_type == "message.clean_header" {
+            let raw = query.params.get("header_value").and_then(|v| v.as_str()).unwrap_or("");
+            let cleaned = clean_header_value(raw);
+            return Ok(serde_json::json!({ "cleaned": cleaned }));
+        }
         if query.query_type == "draft.get" {
             let id = query.params.get("draft_id").and_then(|v| v.as_str()).unwrap_or("");
             let drafts = self.drafts.lock().unwrap();
@@ -2036,5 +2044,21 @@ mod tests {
         );
 
         core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn query_message_clean_header_decodes_rfc2047() {
+        let core = EasyMailCore::default();
+        let q = QueryDto::with_params(
+            "message.clean_header",
+            serde_json::json!({
+                "header_value": "=?UTF-8?B?UMWZw61sacWhIMW+bHXFpW91xI1rw70ga8WvxYg=?="
+            }),
+        );
+        let res = core.query(q).unwrap();
+        assert_eq!(
+            res.get("cleaned").unwrap().as_str().unwrap(),
+            "Příliš žluťoučký kůň"
+        );
     }
 }

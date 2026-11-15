@@ -10,9 +10,37 @@ Accessibility & screen reader design (§10.4, §11):
   - Ctrl+R opens reply, Ctrl+Shift+R opens reply-all, Ctrl+L opens forward (§13)
 """
 
+import email.header
 import json
+import re
 from typing import Any, Dict, List, Optional
 import wx
+
+
+def clean_header_text(header_val: str) -> str:
+    """Decode any raw RFC 2047 encoded words in header strings to clean UTF-8 text."""
+    if not header_val or "=?" not in header_val:
+        return header_val.strip() if header_val else ""
+
+    try:
+        decoded_chunks = email.header.decode_header(header_val)
+        parts = []
+        for bytes_or_str, encoding in decoded_chunks:
+            if isinstance(bytes_or_str, bytes):
+                enc = encoding or "utf-8"
+                if enc.lower() in ["iso-8859-2", "latin2", "latin-2"]:
+                    enc = "iso-8859-2"
+                elif enc.lower() in ["windows-1250", "cp1250"]:
+                    enc = "cp1250"
+                parts.append(bytes_or_str.decode(enc, errors="replace"))
+            else:
+                parts.append(str(bytes_or_str))
+        res = " ".join(parts)
+        # Normalize whitespace and strip residual control chars
+        res = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", res)
+        return re.sub(r"\s+", " ", res).strip()
+    except Exception:
+        return header_val.strip()
 
 
 class MessageReaderWindow(wx.Frame):
@@ -26,13 +54,18 @@ class MessageReaderWindow(wx.Frame):
         accounts: Optional[List[Dict[str, Any]]] = None,
         title: str = "Čtení zprávy",
     ):
+        clean_subj = clean_header_text(message.get("subject", "(Bez předmětu)"))
         super().__init__(
             parent,
-            title=f"{message.get('subject', '(Bez předmětu)')} — {title}",
+            title=f"{clean_subj} — {title}",
             size=(800, 600),
             style=wx.DEFAULT_FRAME_STYLE,
         )
-        self.message = message
+        self.message = dict(message)
+        self.message["subject"] = clean_subj
+        self.message["sender"] = clean_header_text(self.message.get("sender", ""))
+        self.message["date"] = clean_header_text(self.message.get("date", ""))
+
         self.core = core
         self.accounts = accounts or []
         self.SetName("Okno čtení e-mailové zprávy")
@@ -115,7 +148,7 @@ class MessageReaderWindow(wx.Frame):
         self.list_attachments = wx.ListBox(panel, style=wx.LB_SINGLE)
         self.list_attachments.SetName("Přílohy zprávy")
         for att in self.attachments:
-            fn = att.get("filename", "priloha")
+            fn = clean_header_text(att.get("filename", "priloha"))
             sz = att.get("size", 0)
             self.list_attachments.Append(f"{fn} ({sz} B)")
 
@@ -194,9 +227,9 @@ class MessageReaderWindow(wx.Frame):
     def on_reply(self, reply_all: bool = False) -> None:
         parent = self.GetParent()
         if parent and hasattr(parent, "open_new_composer"):
-            sender = self.message.get("sender", "")
-            subj = self.message.get("subject", "")
-            date = self.message.get("date", "")
+            sender = clean_header_text(self.message.get("sender", ""))
+            subj = clean_header_text(self.message.get("subject", ""))
+            date = clean_header_text(self.message.get("date", ""))
             body = self.txt_body.GetValue()
             msg_id = self.message.get("message_id")
             orig_refs = self.message.get("references")
@@ -213,11 +246,13 @@ class MessageReaderWindow(wx.Frame):
                 raw_to = self.message.get("to", [])
                 raw_cc = self.message.get("cc", [])
                 for a in raw_to:
-                    if a and a not in to_list:
-                        to_list.append(a)
+                    clean_a = clean_header_text(a)
+                    if clean_a and clean_a not in to_list:
+                        to_list.append(clean_a)
                 for c in raw_cc:
-                    if c and c not in to_list and c not in cc_list:
-                        cc_list.append(c)
+                    clean_c = clean_header_text(c)
+                    if clean_c and clean_c not in to_list and clean_c not in cc_list:
+                        cc_list.append(clean_c)
 
             draft = {
                 "to": to_list,
@@ -233,9 +268,9 @@ class MessageReaderWindow(wx.Frame):
     def on_forward(self) -> None:
         parent = self.GetParent()
         if parent and hasattr(parent, "open_new_composer"):
-            sender = self.message.get("sender", "")
-            subj = self.message.get("subject", "")
-            date = self.message.get("date", "")
+            sender = clean_header_text(self.message.get("sender", ""))
+            subj = clean_header_text(self.message.get("subject", ""))
+            date = clean_header_text(self.message.get("date", ""))
             body = self.txt_body.GetValue()
 
             clean_subj = subj if subj.lower().startswith("fwd:") else f"Fwd: {subj}"
@@ -259,7 +294,7 @@ class MessageReaderWindow(wx.Frame):
     def _request_body(self) -> None:
         """Request full message body via EasyMailCore command."""
         params = {
-            "message_id": self.message.get("id", ""),
+            "message_id": self.message.get("id", "") or str(self.message.get("uid", "")),
             "account_id": self.message.get("account_id", ""),
             "uid": self.message.get("uid", 0),
             "folder": self.message.get("folder", "INBOX"),
@@ -272,16 +307,21 @@ class MessageReaderWindow(wx.Frame):
     def update_body_content(self, body_text: str, attachments: Optional[List[Dict[str, Any]]] = None) -> None:
         """Update window text when body is loaded from backend event."""
         self.txt_body.SetValue(body_text)
-        if attachments:
+        if attachments is not None:
             self.attachments = attachments
             self.list_attachments.Clear()
             for att in attachments:
-                fn = att.get("filename", "priloha")
+                fn = clean_header_text(att.get("filename", "priloha"))
                 sz = att.get("size", 0)
                 self.list_attachments.Append(f"{fn} ({sz} B)")
-            self.box_attachments.Show()
-            self.list_attachments.Show()
-            self.btn_save_att.Show()
+            if self.attachments:
+                self.box_attachments.Show()
+                self.list_attachments.Show()
+                self.btn_save_att.Show()
+            else:
+                self.box_attachments.Hide()
+                self.list_attachments.Hide()
+                self.btn_save_att.Hide()
             self.Layout()
 
     def focus_attachments(self) -> None:
@@ -293,7 +333,6 @@ class MessageReaderWindow(wx.Frame):
     def show_extracted_links(self) -> None:
         """Display extracted link list dialog (§9.3, §26.3)."""
         body = self.txt_body.GetValue()
-        import re
         links = re.findall(r"https?://[^\s<>\"']+", body)
         if not links:
             wx.MessageBox(
@@ -342,7 +381,7 @@ class MessageReaderWindow(wx.Frame):
             wx.MessageBox("Vyberte prosím přílohu k uložení.", "Uložit přílohu", wx.OK | wx.ICON_INFORMATION, self)
             return
         att = self.attachments[sel]
-        filename = att.get("filename", "priloha.dat")
+        filename = clean_header_text(att.get("filename", "priloha.dat"))
 
         dlg = wx.FileDialog(
             self,

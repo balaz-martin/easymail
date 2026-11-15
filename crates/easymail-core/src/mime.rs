@@ -1,6 +1,9 @@
-//! RFC-compliant MIME parsing and content sanitization (specification §9.1, §9.2, §9.3).
+//! RFC-compliant MIME parsing, RFC 2047 header decoding, and content sanitization (specification §9.1, §9.2, §9.3).
 //!
 //! Rules implemented:
+//! - Complete RFC 2047 decoding supporting UTF-8, ISO-8859-2, and Windows-1250 with B (Base64) and Q (Quoted-Printable).
+//! - Multi-word encoded sequences with inter-word whitespace folding per RFC 2047 §6.2.
+//! - Control character stripping and whitespace normalization for all header values.
 //! - Plain text is the default view.
 //! - HTML rendering is sanitized: all scripts, iframes, objects, forms, styles,
 //!   and remote tracking resources are stripped or neutralized.
@@ -31,7 +34,420 @@ pub struct AttachmentMetadata {
     pub is_inline: bool,
 }
 
-/// Decode Quoted-Printable encoded string.
+/// Convert a slice of Windows-1250 bytes to a UTF-8 String.
+pub fn decode_windows_1250(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0x80 => '€',
+            0x82 => '‚',
+            0x84 => '„',
+            0x85 => '…',
+            0x86 => '†',
+            0x87 => '‡',
+            0x89 => '‰',
+            0x8A => 'Š',
+            0x8B => '‹',
+            0x8C => 'Ś',
+            0x8D => 'Ť',
+            0x8E => 'Ž',
+            0x8F => 'Ź',
+            0x91 => '‘',
+            0x92 => '’',
+            0x93 => '“',
+            0x94 => '”',
+            0x95 => '•',
+            0x96 => '–',
+            0x97 => '—',
+            0x99 => '™',
+            0x9A => 'š',
+            0x9B => '›',
+            0x9C => 'ś',
+            0x9D => 'ť',
+            0x9E => 'ž',
+            0x9F => 'ź',
+            0xA0 => '\u{00A0}',
+            0xA1 => 'ˇ',
+            0xA2 => '˘',
+            0xA3 => 'Ł',
+            0xA4 => '¤',
+            0xA5 => 'Ą',
+            0xA6 => '¦',
+            0xA7 => '§',
+            0xA8 => '¨',
+            0xA9 => '©',
+            0xAA => 'Ş',
+            0xAB => '«',
+            0xAC => '¬',
+            0xAD => '\u{00AD}',
+            0xAE => '®',
+            0xAF => 'Ż',
+            0xB0 => '°',
+            0xB1 => '±',
+            0xB2 => '˛',
+            0xB3 => 'ł',
+            0xB4 => '´',
+            0xB5 => 'µ',
+            0xB6 => '¶',
+            0xB7 => '·',
+            0xB8 => '¸',
+            0xB9 => 'ą',
+            0xBA => 'ş',
+            0xBB => '»',
+            0xBC => 'Ľ',
+            0xBD => '˝',
+            0xBE => 'ľ',
+            0xBF => 'ż',
+            0xC0 => 'Ŕ',
+            0xC1 => 'Á',
+            0xC2 => 'Â',
+            0xC3 => 'Ă',
+            0xC4 => 'Ä',
+            0xC5 => 'Ĺ',
+            0xC6 => 'Ć',
+            0xC7 => 'Ç',
+            0xC8 => 'Č',
+            0xC9 => 'É',
+            0xCA => 'Ę',
+            0xCB => 'Ë',
+            0xCC => 'Ě',
+            0xCD => 'Í',
+            0xCE => 'Î',
+            0xCF => 'Ď',
+            0xD0 => 'Đ',
+            0xD1 => 'Ń',
+            0xD2 => 'Ň',
+            0xD3 => 'Ó',
+            0xD4 => 'Ô',
+            0xD5 => 'Ő',
+            0xD6 => 'Ö',
+            0xD7 => '×',
+            0xD8 => 'Ř',
+            0xD9 => 'Ů',
+            0xDA => 'Ú',
+            0xDB => 'Ű',
+            0xDC => 'Ü',
+            0xDD => 'Ý',
+            0xDE => 'Ţ',
+            0xDF => 'ß',
+            0xE0 => 'ŕ',
+            0xE1 => 'á',
+            0xE2 => 'â',
+            0xE3 => 'ă',
+            0xE4 => 'ä',
+            0xE5 => 'ĺ',
+            0xE6 => 'ć',
+            0xE7 => 'ç',
+            0xE8 => 'č',
+            0xE9 => 'é',
+            0xEA => 'ę',
+            0xEB => 'ë',
+            0xEC => 'ě',
+            0xED => 'í',
+            0xEE => 'î',
+            0xEF => 'ď',
+            0xF0 => 'đ',
+            0xF1 => 'ń',
+            0xF2 => 'ň',
+            0xF3 => 'ó',
+            0xF4 => 'ô',
+            0xF5 => 'ő',
+            0xF6 => 'ö',
+            0xF7 => '÷',
+            0xF8 => 'ř',
+            0xF9 => 'ů',
+            0xFA => 'ú',
+            0xFB => 'ű',
+            0xFC => 'ü',
+            0xFD => 'ý',
+            0xFE => 'ţ',
+            0xFF => '˙',
+            c if c < 0x80 => c as char,
+            _ => '?',
+        })
+        .collect()
+}
+
+/// Convert a slice of ISO-8859-2 (Latin-2) bytes to a UTF-8 String.
+pub fn decode_iso_8859_2(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0xA1 => 'Ą',
+            0xA2 => '˘',
+            0xA3 => 'Ł',
+            0xA4 => '¤',
+            0xA5 => 'Ľ',
+            0xA6 => 'Ś',
+            0xA7 => '§',
+            0xA8 => '¨',
+            0xA9 => 'Š',
+            0xAA => 'Ş',
+            0xAB => 'Ť',
+            0xAC => 'Ź',
+            0xAD => '\u{00AD}',
+            0xAE => 'Ž',
+            0xAF => 'Ż',
+            0xB0 => '°',
+            0xB1 => 'ą',
+            0xB2 => '˛',
+            0xB3 => 'ł',
+            0xB4 => '´',
+            0xB5 => 'ľ',
+            0xB6 => 'ś',
+            0xB7 => 'ˇ',
+            0xB8 => '¸',
+            0xB9 => 'š',
+            0xBA => 'ş',
+            0xBB => 'ť',
+            0xBC => 'ź',
+            0xBD => '˝',
+            0xBE => 'ž',
+            0xBF => 'ż',
+            0xC0 => 'Ŕ',
+            0xC1 => 'Á',
+            0xC2 => 'Â',
+            0xC3 => 'Ă',
+            0xC4 => 'Ä',
+            0xC5 => 'Ĺ',
+            0xC6 => 'Ć',
+            0xC7 => 'Ç',
+            0xC8 => 'Č',
+            0xC9 => 'É',
+            0xCA => 'Ę',
+            0xCB => 'Ë',
+            0xCC => 'Ě',
+            0xCD => 'Í',
+            0xCE => 'Î',
+            0xCF => 'Ď',
+            0xD0 => 'Đ',
+            0xD1 => 'Ń',
+            0xD2 => 'Ň',
+            0xD3 => 'Ó',
+            0xD4 => 'Ô',
+            0xD5 => 'Ő',
+            0xD6 => 'Ö',
+            0xD7 => '×',
+            0xD8 => 'Ř',
+            0xD9 => 'Ů',
+            0xDA => 'Ú',
+            0xDB => 'Ű',
+            0xDC => 'Ü',
+            0xDD => 'Ý',
+            0xDE => 'Ţ',
+            0xDF => 'ß',
+            0xE0 => 'ŕ',
+            0xE1 => 'á',
+            0xE2 => 'â',
+            0xE3 => 'ă',
+            0xE4 => 'ä',
+            0xE5 => 'ĺ',
+            0xE6 => 'ć',
+            0xE7 => 'ç',
+            0xE8 => 'č',
+            0xE9 => 'é',
+            0xEA => 'ę',
+            0xEB => 'ë',
+            0xEC => 'ě',
+            0xED => 'í',
+            0xEE => 'î',
+            0xEF => 'ď',
+            0xF0 => 'đ',
+            0xF1 => 'ń',
+            0xF2 => 'ň',
+            0xF3 => 'ó',
+            0xF4 => 'ô',
+            0xF5 => 'ő',
+            0xF6 => 'ö',
+            0xF7 => '÷',
+            0xF8 => 'ř',
+            0xF9 => 'ů',
+            0xFA => 'ú',
+            0xFB => 'ű',
+            0xFC => 'ü',
+            0xFD => 'ý',
+            0xFE => 'ţ',
+            0xFF => '˙',
+            c if c < 0x80 => c as char,
+            _ => '?',
+        })
+        .collect()
+}
+
+/// Decode raw bytes to UTF-8 String according to declared charset.
+pub fn decode_bytes_with_charset(bytes: &[u8], charset: &str) -> String {
+    let lower = charset.to_ascii_lowercase();
+    if lower.contains("utf-8") || lower.contains("utf8") || lower.contains("us-ascii") || lower.contains("ascii") {
+        String::from_utf8_lossy(bytes).into_owned()
+    } else if lower.contains("windows-1250") || lower.contains("cp1250") || lower.contains("win-1250") {
+        decode_windows_1250(bytes)
+    } else if lower.contains("iso-8859-2") || lower.contains("latin2") || lower.contains("latin-2") {
+        decode_iso_8859_2(bytes)
+    } else if lower.contains("iso-8859-1") || lower.contains("windows-1252") || lower.contains("latin1") {
+        bytes.iter().map(|&b| b as char).collect()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+/// Decode RFC 2047 'Q' (Quoted-Printable in headers) bytes (§4.2).
+/// In Q-encoding, '_' stands for space (0x20).
+pub fn decode_rfc2047_q_bytes(input: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let chars = input.as_bytes();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == b'_' {
+            bytes.push(b' ');
+            i += 1;
+        } else if chars[i] == b'=' && i + 2 < chars.len() {
+            if let Ok(b) = u8::from_str_radix(std::str::from_utf8(&chars[i + 1..i + 3]).unwrap_or(""), 16) {
+                bytes.push(b);
+                i += 3;
+            } else {
+                bytes.push(chars[i]);
+                i += 1;
+            }
+        } else {
+            bytes.push(chars[i]);
+            i += 1;
+        }
+    }
+    bytes
+}
+
+/// Strip control characters (0x00..=0x1F except tab and newline) and normalize spaces.
+pub fn strip_control_chars_and_normalize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_was_space = false;
+    for c in s.chars() {
+        if c.is_control() && c != '\t' && c != '\n' && c != '\r' {
+            continue;
+        }
+        if c == '\r' || c == '\n' {
+            if !prev_was_space {
+                out.push(' ');
+                prev_was_space = true;
+            }
+            continue;
+        }
+        if c == ' ' || c == '\t' {
+            if !prev_was_space {
+                out.push(' ');
+                prev_was_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_was_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Decode single encoded-word `=?charset?encoding?text?=` or return None if malformed.
+fn decode_single_encoded_word(word: &str) -> Option<String> {
+    if !word.starts_with("=?") || !word.ends_with("?=") {
+        return None;
+    }
+    let inner = &word[2..word.len() - 2];
+    let first_q = inner.find('?')?;
+    let charset = &inner[..first_q];
+    let rest = &inner[first_q + 1..];
+
+    let second_q = rest.find('?')?;
+    let encoding = &rest[..second_q];
+    let encoded_data = &rest[second_q + 1..];
+
+    let raw_bytes = if encoding.eq_ignore_ascii_case("B") {
+        decode_base64_safely(encoded_data)
+    } else if encoding.eq_ignore_ascii_case("Q") {
+        decode_rfc2047_q_bytes(encoded_data)
+    } else {
+        return None;
+    };
+
+    Some(decode_bytes_with_charset(&raw_bytes, charset))
+}
+
+/// Decode RFC 2047 encoded words in header strings.
+///
+/// Features:
+/// - Handles sequences of encoded words separated by whitespace (inter-word spaces are collapsed per RFC 2047 §6.2).
+/// - Supports UTF-8, ISO-8859-2, Windows-1250, ISO-8859-1.
+/// - Supports both Base64 (B) and Quoted-Printable (Q).
+/// - Preserves surrounding non-encoded text intact.
+pub fn decode_rfc2047(input: &str) -> String {
+    if !input.contains("=?") {
+        return strip_control_chars_and_normalize(input);
+    }
+
+    let mut result = String::with_capacity(input.len());
+    let mut i = 0;
+    let chars = input;
+    let len = chars.len();
+    let mut last_was_encoded_word = false;
+
+    while i < len {
+        if let Some(rel_start) = chars[i..].find("=?") {
+            let start = i + rel_start;
+            let between = &chars[i..start];
+
+            // If there is whitespace between consecutive encoded words, discard that whitespace (RFC 2047 §6.2)
+            if last_was_encoded_word && between.chars().all(|c| c.is_ascii_whitespace()) {
+                // Ignore whitespace
+            } else {
+                result.push_str(between);
+            }
+
+            // Find matching "?="
+            let after_start = start + 2;
+            let mut end_found = None;
+            let mut q_count = 0;
+            let mut search_idx = after_start;
+
+            while search_idx < len {
+                if let Some(next_q) = chars[search_idx..].find('?') {
+                    let q_pos = search_idx + next_q;
+                    q_count += 1;
+                    if q_count >= 3 && q_pos + 1 < len && chars.as_bytes()[q_pos + 1] == b'=' {
+                        end_found = Some(q_pos + 2);
+                        break;
+                    }
+                    search_idx = q_pos + 1;
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(end) = end_found {
+                let candidate = &chars[start..end];
+                if let Some(decoded) = decode_single_encoded_word(candidate) {
+                    result.push_str(&decoded);
+                    last_was_encoded_word = true;
+                    i = end;
+                    continue;
+                }
+            }
+
+            // If not a valid encoded word, output "=?" and continue
+            result.push_str("=?");
+            last_was_encoded_word = false;
+            i = start + 2;
+        } else {
+            result.push_str(&chars[i..]);
+            break;
+        }
+    }
+
+    strip_control_chars_and_normalize(&result)
+}
+
+/// Clean up header value completely (stripping RFC 2047, newlines, and control chars).
+pub fn clean_header_value(raw: &str) -> String {
+    decode_rfc2047(raw)
+}
+
+/// Decode Quoted-Printable encoded string (RFC 2045).
 pub fn decode_quoted_printable(input: &str) -> String {
     let mut output = Vec::new();
     let bytes = input.as_bytes();
@@ -294,7 +710,7 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
                     .next()
                     .unwrap_or("")
                     .trim_matches('"');
-                filename = Some(fn_clean.to_string());
+                filename = Some(clean_header_value(fn_clean));
             }
         }
     }
@@ -396,6 +812,45 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_rfc2047_utf8_base64_decoding() {
+        // "Příliš žluťoučký kůň úpěl ďábelské ódy" encoded in UTF-8 Base64
+        let raw = "=?UTF-8?B?UMWZw61sacWhIMW+bHXFpW91xI1rw70ga8WvxYggw7pwxJtsIMSPw6FiZWxza8OpIMOzZHk=?=";
+        let decoded = decode_rfc2047(raw);
+        assert_eq!(decoded, "Příliš žluťoučký kůň úpěl ďábelské ódy");
+    }
+
+    #[test]
+    fn test_rfc2047_utf8_quoted_printable_decoding() {
+        let raw = "=?utf-8?Q?Dobr=C3=BD_den=2C_zkou=C5=A1ka?=";
+        let decoded = decode_rfc2047(raw);
+        assert_eq!(decoded, "Dobrý den, zkouška");
+    }
+
+    #[test]
+    fn test_rfc2047_iso_8859_2_decoding() {
+        // "Příliš" in ISO-8859-2: P=0x50, ř=0xF8, í=0xED, l=0x6C, i=0x69, š=0xB9
+        let raw = "=?ISO-8859-2?Q?P=F8=EDli=B9?=";
+        let decoded = decode_rfc2047(raw);
+        assert_eq!(decoded, "Příliš");
+    }
+
+    #[test]
+    fn test_rfc2047_windows_1250_decoding() {
+        // "Žluťoučký" in Windows-1250: Ž=0x8E, l=0x6C, u=0x75, ť=0x9D, o=0x6F, u=0x75, č=0xE8, k=0x6B, ý=0xFD
+        let raw = "=?windows-1250?Q?=8Elu=9Dou=E8k=FD?=";
+        let decoded = decode_rfc2047(raw);
+        assert_eq!(decoded, "Žluťoučký");
+    }
+
+    #[test]
+    fn test_rfc2047_multi_word_folding() {
+        // Two consecutive encoded words separated by CRLF and space
+        let raw = "=?utf-8?B?UMWZw61sacWh?=\r\n =?utf-8?B?IMW+bHXFpW91xI1rw70=?=";
+        let decoded = decode_rfc2047(raw);
+        assert_eq!(decoded, "Příliš žluťoučký");
+    }
 
     #[test]
     fn test_quoted_printable_decoding() {

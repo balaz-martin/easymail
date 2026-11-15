@@ -9,7 +9,9 @@ Layout:
   6. Stage 4 Productivity Dialogs (Contacts, Move/Copy, Rules, Event Log, Shortcuts)
 """
 
+import email.header
 import json
+import re
 from typing import Any, Dict, List, Optional
 import wx
 
@@ -21,7 +23,7 @@ from easymail.ui.contacts_dialog import ContactsDialog
 from easymail.ui.event_log_dialog import EventLogDialog
 from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
 from easymail.ui.move_dialog import MoveMessageDialog
-from easymail.ui.reader_window import MessageReaderWindow
+from easymail.ui.reader_window import MessageReaderWindow, clean_header_text
 from easymail.ui.rules_dialog import MessageRulesDialog
 from easymail.ui.settings_dialog import SettingsDialog
 from easymail.ui.shortcut_manager_dialog import ShortcutManagerDialog
@@ -173,9 +175,6 @@ class EasyMailMainWindow(wx.Frame):
         )
         self.SetAcceleratorTable(accel_table)
 
-    def _setup_event_timer() -> None:
-        pass
-
     def _setup_event_timer(self) -> None:
         """Timer to safely poll events from EasyMailCore on the GUI thread (§3.2)."""
         self.event_timer = wx.Timer(self)
@@ -203,12 +202,16 @@ class EasyMailMainWindow(wx.Frame):
             payload = {}
 
         if event_type == "account.created":
-            email = payload.get("email_address", "Nový účet")
-            self.SetStatusText(f"Účet {email} byl úspěšně připojen a ověřen", 0)
+            email_addr = payload.get("email_address", "Nový účet")
+            self.SetStatusText(f"Účet {email_addr} byl úspěšně připojen a ověřen", 0)
             self._add_account_to_tree(payload)
 
             inbox_msgs = payload.get("messages", [])
             if inbox_msgs:
+                for m in inbox_msgs:
+                    m["subject"] = clean_header_text(m.get("subject", ""))
+                    m["sender"] = clean_header_text(m.get("sender", ""))
+                    m["date"] = clean_header_text(m.get("date", ""))
                 self.all_messages = inbox_msgs
                 self.messages = list(inbox_msgs)
                 self._populate_message_list()
@@ -216,14 +219,18 @@ class EasyMailMainWindow(wx.Frame):
 
         elif event_type == "account.create_failed":
             code = payload.get("code", "AUTH_REJECTED")
-            email = payload.get("email_address", "")
-            msg = f"Chyba při nastavování účtu {email} ({code})."
+            email_addr = payload.get("email_address", "")
+            msg = f"Chyba při nastavování účtu {email_addr} ({code})."
             self.SetStatusText(f"Chyba přihlášení: {code}", 0)
             wx.MessageBox(msg, "Chyba ověření účtu", wx.OK | wx.ICON_ERROR, self)
 
         elif event_type == "folder.synced":
             synced_msgs = payload.get("messages", [])
             if synced_msgs:
+                for m in synced_msgs:
+                    m["subject"] = clean_header_text(m.get("subject", ""))
+                    m["sender"] = clean_header_text(m.get("sender", ""))
+                    m["date"] = clean_header_text(m.get("date", ""))
                 self.all_messages = synced_msgs
                 self.messages = list(synced_msgs)
                 self._populate_message_list()
@@ -300,9 +307,12 @@ class EasyMailMainWindow(wx.Frame):
         self.list_messages.DeleteAllItems()
         for idx, m in enumerate(self.messages):
             index = self.list_messages.InsertItem(idx, m.get("status", "Nová"))
-            self.list_messages.SetItem(index, 1, m.get("sender", ""))
-            self.list_messages.SetItem(index, 2, m.get("subject", ""))
-            self.list_messages.SetItem(index, 3, m.get("date", ""))
+            clean_from = clean_header_text(m.get("sender", ""))
+            clean_subj = clean_header_text(m.get("subject", ""))
+            clean_dt = clean_header_text(m.get("date", ""))
+            self.list_messages.SetItem(index, 1, clean_from)
+            self.list_messages.SetItem(index, 2, clean_subj)
+            self.list_messages.SetItem(index, 3, clean_dt)
             self.list_messages.SetItem(index, 4, str(m.get("size", "")))
 
         if self.messages:
@@ -329,8 +339,12 @@ class EasyMailMainWindow(wx.Frame):
         idx = event.GetIndex()
         if 0 <= idx < len(self.messages):
             msg = self.messages[idx]
+            clean_sender = clean_header_text(msg.get("sender", ""))
+            clean_subj = clean_header_text(msg.get("subject", ""))
+            clean_date = clean_header_text(msg.get("date", ""))
             body = msg.get("body")
-            headers_info = f"Od: {msg.get('sender', '')} | Předmět: {msg.get('subject', '')} | Datum: {msg.get('date', '')}"
+
+            headers_info = f"Od: {clean_sender} | Předmět: {clean_subj} | Datum: {clean_date}"
             self.txt_preview_headers.SetLabel(headers_info)
 
             if body:
@@ -340,7 +354,7 @@ class EasyMailMainWindow(wx.Frame):
                 if self.core:
                     self._request_message_body(msg)
 
-            self.SetStatusText(f"Zpráva: {msg.get('subject', '')} od {msg.get('sender', '')}", 0)
+            self.SetStatusText(f"Zpráva: {clean_subj} od {clean_sender}", 0)
 
     def on_message_activated(self, event: wx.ListEvent) -> None:
         idx = event.GetIndex()
@@ -428,7 +442,7 @@ class EasyMailMainWindow(wx.Frame):
             wx.MessageBox("Vyberte zprávu, kterou chcete smazat.", "Smazat zprávu", wx.OK | wx.ICON_INFORMATION, self)
             return
 
-        subj = msg.get("subject", "(Bez předmětu)")
+        subj = clean_header_text(msg.get("subject", "(Bez předmětu)"))
         if permanent:
             confirm = wx.MessageBox(
                 f"Opravdu si přejete trvale odstranit zprávu '{subj}'?\n\nTato operace je nevratná.",
@@ -466,8 +480,8 @@ class EasyMailMainWindow(wx.Frame):
                 else:
                     self.messages = [
                         m for m in self.all_messages
-                        if term in m.get("subject", "").lower()
-                        or term in m.get("sender", "").lower()
+                        if term in clean_header_text(m.get("subject", "")).lower()
+                        or term in clean_header_text(m.get("sender", "")).lower()
                     ]
                 self._populate_message_list()
                 self.SetStatusText(f"Filtrováno: nalezeno {len(self.messages)} zpráv", 0)
@@ -489,7 +503,8 @@ class EasyMailMainWindow(wx.Frame):
         t = term.lower().strip()
         self.messages = [
             m for m in self.all_messages
-            if t in m.get("subject", "").lower() or t in m.get("sender", "").lower()
+            if t in clean_header_text(m.get("subject", "")).lower()
+            or t in clean_header_text(m.get("sender", "")).lower()
         ]
         self._populate_message_list()
         self.SetStatusText(f"Výsledky hledání '{term}': {len(self.messages)} zpráv", 0)
@@ -500,9 +515,9 @@ class EasyMailMainWindow(wx.Frame):
             wx.MessageBox("Vyberte zprávu, na kterou chcete odpovědět.", "Odpovědět", wx.OK | wx.ICON_INFORMATION, self)
             return
 
-        sender = msg.get("sender", "")
-        subj = msg.get("subject", "")
-        date = msg.get("date", "")
+        sender = clean_header_text(msg.get("sender", ""))
+        subj = clean_header_text(msg.get("subject", ""))
+        date = clean_header_text(msg.get("date", ""))
         body = msg.get("body", "")
         msg_id = msg.get("message_id")
         orig_refs = msg.get("references")
@@ -542,9 +557,9 @@ class EasyMailMainWindow(wx.Frame):
             wx.MessageBox("Vyberte zprávu k přeposlání.", "Přeposlat", wx.OK | wx.ICON_INFORMATION, self)
             return
 
-        sender = msg.get("sender", "")
-        subj = msg.get("subject", "")
-        date = msg.get("date", "")
+        sender = clean_header_text(msg.get("sender", ""))
+        subj = clean_header_text(msg.get("subject", ""))
+        date = clean_header_text(msg.get("date", ""))
         body = msg.get("body", "")
 
         clean_subj = subj if subj.lower().startswith("fwd:") else f"Fwd: {subj}"
