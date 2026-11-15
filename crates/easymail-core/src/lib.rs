@@ -881,13 +881,15 @@ fn fetch_imap_message_body_internal(
                 if let Ok(len) = size_str.parse::<usize>() {
                     if let Ok(data) = read_imap_literal_data(&mut stream, len) {
                         body_bytes = data;
-                        got_body = true;
                     }
                 }
             }
         }
 
         if line.starts_with("B03 OK") {
+            if !body_bytes.is_empty() {
+                got_body = true;
+            }
             break;
         } else if line.starts_with("B03 NO") || line.starts_with("B03 BAD") {
             break;
@@ -1120,12 +1122,11 @@ impl EasyMailCore {
         let mut list = Vec::new();
         for (idx, att) in parsed.attachments.iter().enumerate() {
             let sanitized_name = sanitize_attachment_filename(&att.filename);
-            let approx_size = decode_base64_safely(&att.data_base64).len();
             list.push(serde_json::json!({
                 "index": idx,
                 "filename": sanitized_name,
                 "content_type": att.content_type,
-                "size": approx_size,
+                "size": att.size,
                 "is_inline": att.is_inline,
             }));
         }
@@ -1156,8 +1157,7 @@ impl EasyMailCore {
             validate_safe_save_path(parent, filename)?
         };
 
-        let data = decode_base64_safely(&att.data_base64);
-        std::fs::write(&final_path, &data).map_err(|e| {
+        std::fs::write(&final_path, &att.data).map_err(|e| {
             CoreError::new_code(ErrorCode::StorageCorrupt, &e.to_string())
         })?;
 

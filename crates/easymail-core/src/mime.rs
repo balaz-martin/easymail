@@ -33,6 +33,8 @@ pub struct AttachmentMetadata {
     pub content_type: String,
     pub size: usize,
     pub is_inline: bool,
+    #[serde(default, skip_serializing)]
+    pub data: Vec<u8>,
 }
 
 /// Convert a slice of Windows-1250 bytes to a UTF-8 String.
@@ -823,6 +825,7 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
     let is_attachment = content_disposition.to_lowercase().contains("attachment") || filename.is_some();
     if is_attachment {
         let name = filename.unwrap_or_else(|| "priloha.dat".to_string());
+        let size = decoded_bytes.len();
         return ParsedMessage {
             text_body: String::new(),
             html_body_sanitized: None,
@@ -830,8 +833,9 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
                 mime_part_id: format!("{}", depth),
                 filename: name,
                 content_type: content_type.split(';').next().unwrap_or("application/octet-stream").trim().to_string(),
-                size: decoded_bytes.len(),
+                size,
                 is_inline: content_disposition.to_lowercase().contains("inline"),
+                data: decoded_bytes,
             }],
             has_remote_images: false,
             is_html_only: false,
