@@ -332,6 +332,10 @@ class MessageReaderWindow(wx.Frame):
                 self.btn_save_att.Hide()
             self.Layout()
 
+    def set_body_error(self, error_message: str) -> None:
+        """Display error message in body view when body fetching fails."""
+        self.txt_body.SetValue(error_message)
+
     def focus_attachments(self) -> None:
         if self.attachments and self.list_attachments.IsShown():
             self.list_attachments.SetFocus()

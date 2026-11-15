@@ -180,7 +180,7 @@ def test_main_window_loads_message_body_from_loading_state(wx_app):
 
     assert len(win.messages) == 1
     # Trigger selection
-    item_evt = type("ListEvt", (), {"GetIndex": lambda: 0})()
+    item_evt = type("ListEvt", (), {"GetIndex": lambda *_: 0})()
     win.on_message_selected(item_evt)
 
     # Core executes message.get_body
