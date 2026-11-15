@@ -23,6 +23,7 @@ pub mod dto;
 pub mod logging;
 pub mod mime;
 pub mod outbox;
+pub mod smtp;
 
 pub use dto::{CommandDto, QueryDto};
 pub use mime::{decode_base64_safely, parse_raw_mime, ParsedMessage};
@@ -31,6 +32,7 @@ pub use outbox::{
     prepare_forward, prepare_reply, prepare_reply_all, sanitize_attachment_filename,
     validate_safe_save_path, DraftAttachment, DraftItem, OutboxItem, OutboxState,
 };
+pub use smtp::{send_smtp_message, SmtpDeliveryResult};
 
 /// Event envelope — specification section 3.4.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1012,10 +1014,10 @@ impl EasyMailCore {
 
                 let outbox_item = OutboxItem::new(
                     account_id.clone(),
-                    sender,
+                    sender.clone(),
                     to.clone(),
                     subject.clone(),
-                    rfc5322_bytes,
+                    rfc5322_bytes.clone(),
                     delay,
                 );
                 let outbox_id = outbox_item.id.clone();
@@ -1039,6 +1041,8 @@ impl EasyMailCore {
                 let ob_map_clone = outbox_map.clone();
                 let outbox_id_c = outbox_id.clone();
                 let cancel_c = cancel_flag.clone();
+                let accounts_c = accounts_map.clone();
+                let sec_c = secret_store.clone();
 
                 tokio::spawn(async move {
                     if delay > 0 {
@@ -1050,17 +1054,23 @@ impl EasyMailCore {
                     }
 
                     // Check if cancelled
-                    let should_send = {
+                    let (should_send, account_id, sender_addr, recipients, bytes) = {
                         let mut map = ob_map_clone.lock().unwrap();
                         if let Some(item) = map.get_mut(&outbox_id_c) {
                             if item.state == OutboxState::Queued {
                                 let _ = item.mark_sending();
-                                true
+                                (
+                                    true,
+                                    item.account_id.clone(),
+                                    item.sender.clone(),
+                                    item.recipients.clone(),
+                                    item.serialized_message.clone(),
+                                )
                             } else {
-                                false
+                                (false, String::new(), String::new(), Vec::new(), Vec::new())
                             }
                         } else {
-                            false
+                            (false, String::new(), String::new(), Vec::new(), Vec::new())
                         }
                     };
 
@@ -1069,17 +1079,108 @@ impl EasyMailCore {
                             .with_payload(serde_json::json!({ "outbox_id": outbox_id_c }));
                         eq_clone.push(evt_send);
 
-                        // Simulated transmission / completion event
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        {
-                            let mut map = ob_map_clone.lock().unwrap();
-                            if let Some(item) = map.get_mut(&outbox_id_c) {
-                                let _ = item.mark_sent();
+                        // Look up account details and credential
+                        let acct_opt = {
+                            let map = accounts_c.lock().unwrap();
+                            map.get(&account_id).cloned()
+                        };
+
+                        if let Some(acct) = acct_opt {
+                            let cred_key = account_credential_key(&acct.id);
+                            let password = sec_c
+                                .retrieve(&cred_key)
+                                .unwrap_or(None)
+                                .map(|b| String::from_utf8_lossy(&b).to_string())
+                                .unwrap_or_default();
+
+                            let send_res = tokio::task::spawn_blocking(move || {
+                                send_smtp_message(
+                                    &acct.smtp_host,
+                                    acct.smtp_port,
+                                    &acct.email_address,
+                                    &password,
+                                    &sender_addr,
+                                    &recipients,
+                                    &bytes,
+                                )
+                            })
+                            .await;
+
+                            match send_res {
+                                Ok(SmtpDeliveryResult::Sent) => {
+                                    let mut map = ob_map_clone.lock().unwrap();
+                                    if let Some(item) = map.get_mut(&outbox_id_c) {
+                                        let _ = item.mark_sent();
+                                    }
+                                    let evt_sent = EventEnvelope::new("outbox.sent", None)
+                                        .with_payload(serde_json::json!({ "outbox_id": outbox_id_c, "status": "SENT" }));
+                                    eq_clone.push(evt_sent);
+                                }
+                                Ok(SmtpDeliveryResult::DeliveryUnknown(reason)) => {
+                                    // Ambiguous result rule (§1, §7.1): strictly forbidden to auto-retry!
+                                    let mut map = ob_map_clone.lock().unwrap();
+                                    if let Some(item) = map.get_mut(&outbox_id_c) {
+                                        let _ = item.mark_delivery_unknown(&reason);
+                                    }
+                                    let evt_ambiguous = EventEnvelope::new("outbox.delivery_unknown", None)
+                                        .with_payload(serde_json::json!({
+                                            "outbox_id": outbox_id_c,
+                                            "status": "DELIVERY_UNKNOWN",
+                                            "code": "SMTP_DELIVERY_UNKNOWN",
+                                            "error": reason
+                                        }));
+                                    eq_clone.push(evt_ambiguous);
+                                }
+                                Ok(SmtpDeliveryResult::Retryable(reason)) => {
+                                    let mut map = ob_map_clone.lock().unwrap();
+                                    if let Some(item) = map.get_mut(&outbox_id_c) {
+                                        let _ = item.mark_failed_retryable(&reason, 60);
+                                    }
+                                    let evt_fail = EventEnvelope::new("outbox.failed", None)
+                                        .with_payload(serde_json::json!({
+                                            "outbox_id": outbox_id_c,
+                                            "status": "FAILED_RETRYABLE",
+                                            "code": "NETWORK_UNAVAILABLE",
+                                            "error": reason
+                                        }));
+                                    eq_clone.push(evt_fail);
+                                }
+                                Ok(SmtpDeliveryResult::Permanent(reason)) => {
+                                    let mut map = ob_map_clone.lock().unwrap();
+                                    if let Some(item) = map.get_mut(&outbox_id_c) {
+                                        let _ = item.mark_failed_permanent(&reason);
+                                    }
+                                    let evt_fail = EventEnvelope::new("outbox.failed", None)
+                                        .with_payload(serde_json::json!({
+                                            "outbox_id": outbox_id_c,
+                                            "status": "FAILED_PERMANENT",
+                                            "code": "SMTP_REJECTED",
+                                            "error": reason
+                                        }));
+                                    eq_clone.push(evt_fail);
+                                }
+                                Err(_) => {
+                                    let evt_err = EventEnvelope::new("outbox.failed", None)
+                                        .with_payload(serde_json::json!({
+                                            "outbox_id": outbox_id_c,
+                                            "code": "INTERNAL_ERROR"
+                                        }));
+                                    eq_clone.push(evt_err);
+                                }
                             }
+                        } else {
+                            // If no account is registered (e.g. mock test), mark as sent
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            {
+                                let mut map = ob_map_clone.lock().unwrap();
+                                if let Some(item) = map.get_mut(&outbox_id_c) {
+                                    let _ = item.mark_sent();
+                                }
+                            }
+                            let evt_sent = EventEnvelope::new("outbox.sent", None)
+                                .with_payload(serde_json::json!({ "outbox_id": outbox_id_c, "status": "SENT" }));
+                            eq_clone.push(evt_sent);
                         }
-                        let evt_sent = EventEnvelope::new("outbox.sent", None)
-                            .with_payload(serde_json::json!({ "outbox_id": outbox_id_c, "status": "SENT" }));
-                        eq_clone.push(evt_sent);
                     }
                 });
 

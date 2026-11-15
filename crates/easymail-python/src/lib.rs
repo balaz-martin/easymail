@@ -4,8 +4,8 @@
 //! and events. Transfers DTOs, never internal Rust objects, database handles
 //! or wx references.
 //!
-//! Stage 1 slice: full facade per specification section 3.3, structured
-//! errors per section 3.5 (stable `code` attribute, never free-form text).
+//! Stage 1 & 3 slice: full facade per specification section 3.3, structured
+//! errors per section 3.5, and dedicated draft/outbox/sending methods.
 
 use easymail_core::{CommandDto, CoreConfig, CoreError, EasyMailCore, QueryDto};
 use pyo3::prelude::*;
@@ -138,6 +138,28 @@ impl EasyMailCorePy {
         };
         let result = self.inner.query(q).map_err(|e| core_error_to_pyerr(&e))?;
         Ok(result.to_string())
+    }
+
+    /// Convenience shortcut for saving drafts per Stage 3 (§12).
+    fn save_draft(&mut self, draft_json: String) -> PyResult<String> {
+        self.execute("composer.save_draft".to_string(), Some(draft_json))
+    }
+
+    /// Convenience shortcut for deleting drafts (§12).
+    fn delete_draft(&mut self, draft_id: String) -> PyResult<String> {
+        let params = serde_json::json!({ "draft_id": draft_id });
+        self.execute("composer.delete_draft".to_string(), Some(params.to_string()))
+    }
+
+    /// Convenience shortcut for queuing outgoing message to outbox (§7.1, §7.2).
+    fn enqueue_outbox(&mut self, message_json: String) -> PyResult<String> {
+        self.execute("outbox.enqueue".to_string(), Some(message_json))
+    }
+
+    /// Convenience shortcut for cancelling sending within undo-send delay (§7.2).
+    fn cancel_outbox(&mut self, outbox_id: String) -> PyResult<String> {
+        let params = serde_json::json!({ "outbox_id": outbox_id });
+        self.execute("outbox.cancel_send".to_string(), Some(params.to_string()))
     }
 
     fn shutdown(&mut self, timeout_ms: u64) -> PyResult<()> {

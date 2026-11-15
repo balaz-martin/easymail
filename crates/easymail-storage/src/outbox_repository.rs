@@ -5,7 +5,6 @@
 use easymail_core::{CoreError, CoreResult, ErrorCode, OutboxState};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OutboxRecord {
