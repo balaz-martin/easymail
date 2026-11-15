@@ -94,8 +94,8 @@ class MessageComposerWindow(wx.Frame):
                 self.contacts_cache = []
 
     def _init_ui(self) -> None:
-        panel = wx.Panel(self)
-        panel.SetName("Hlavní panel editoru zprávy")
+        self.panel = wx.Panel(self)
+        self.panel.SetName("Hlavní panel editoru zprávy")
         main_sizer = wx.BoxSizer(wx.VERTICAL)
 
         # Form fields grid
@@ -103,7 +103,7 @@ class MessageComposerWindow(wx.Frame):
         form_sizer.AddGrowableCol(1, 1)
 
         # 1. From account
-        lbl_from = wx.StaticText(panel, label="Od (účet):")
+        lbl_from = wx.StaticText(self.panel, label="Od (účet):")
         account_choices = [
             f"{a.get('display_name', '')} <{a.get('email_address', '')}>"
             if a.get("display_name")
@@ -113,7 +113,7 @@ class MessageComposerWindow(wx.Frame):
         if not account_choices:
             account_choices = ["Výchozí účet"]
 
-        self.choice_account = wx.Choice(panel, choices=account_choices)
+        self.choice_account = wx.Choice(self.panel, choices=account_choices)
         self.choice_account.SetSelection(0)
         self.choice_account.SetName("Účet odesílatele")
         self.choice_account.SetHelpText("Vyberte poštovní účet, ze kterého bude zpráva odeslána.")
@@ -121,8 +121,8 @@ class MessageComposerWindow(wx.Frame):
         form_sizer.Add(self.choice_account, 1, wx.EXPAND)
 
         # 2. To recipient with accessible autocomplete
-        lbl_to = wx.StaticText(panel, label="Komu (*):")
-        self.txt_to = wx.TextCtrl(panel)
+        lbl_to = wx.StaticText(self.panel, label="Komu (*):")
+        self.txt_to = wx.TextCtrl(self.panel)
         self.txt_to.SetName("Příjemce komu")
         self.txt_to.SetHelpText("Zadejte e-mailové adresy příjemců oddělené čárkou. Při psaní nabízí kontakty z adresáře.")
         self.txt_to.Bind(wx.EVT_TEXT, self._on_to_text_changed)
@@ -130,8 +130,8 @@ class MessageComposerWindow(wx.Frame):
         form_sizer.Add(self.txt_to, 1, wx.EXPAND)
 
         # 3. Cc recipient
-        lbl_cc = wx.StaticText(panel, label="Kopie (Cc):")
-        self.txt_cc = wx.TextCtrl(panel)
+        lbl_cc = wx.StaticText(self.panel, label="Kopie (Cc):")
+        self.txt_cc = wx.TextCtrl(self.panel)
         self.txt_cc.SetName("Příjemci v kopii")
         self.txt_cc.SetHelpText("Zadejte adresy příjemců v kopii oddělené čárkou.")
         self.txt_cc.Bind(wx.EVT_TEXT, self._on_field_changed)
@@ -139,8 +139,8 @@ class MessageComposerWindow(wx.Frame):
         form_sizer.Add(self.txt_cc, 1, wx.EXPAND)
 
         # 4. Bcc recipient (hidden by default)
-        self.lbl_bcc = wx.StaticText(panel, label="Skrytá (Bcc):")
-        self.txt_bcc = wx.TextCtrl(panel)
+        self.lbl_bcc = wx.StaticText(self.panel, label="Skrytá (Bcc):")
+        self.txt_bcc = wx.TextCtrl(self.panel)
         self.txt_bcc.SetName("Příjemci ve skryté kopii")
         self.txt_bcc.SetHelpText("Zadejte adresy skrytých příjemců oddělené čárkou.")
         self.txt_bcc.Bind(wx.EVT_TEXT, self._on_field_changed)
@@ -151,8 +151,8 @@ class MessageComposerWindow(wx.Frame):
         form_sizer.Add(self.txt_bcc, 1, wx.EXPAND)
 
         # 5. Subject
-        lbl_subject = wx.StaticText(panel, label="Předmět:")
-        self.txt_subject = wx.TextCtrl(panel)
+        lbl_subject = wx.StaticText(self.panel, label="Předmět:")
+        self.txt_subject = wx.TextCtrl(self.panel)
         self.txt_subject.SetName("Předmět zprávy")
         self.txt_subject.SetHelpText("Předmět e-mailové zprávy.")
         self.txt_subject.Bind(wx.EVT_TEXT, self._on_field_changed)
@@ -164,17 +164,17 @@ class MessageComposerWindow(wx.Frame):
         # Toolbar / controls row: Bcc toggle & Attachments
         tools_sizer = wx.BoxSizer(wx.HORIZONTAL)
 
-        self.btn_toggle_bcc = wx.Button(panel, label="Zobrazit Bcc [Ctrl+Shift+B]")
+        self.btn_toggle_bcc = wx.Button(self.panel, label="Zobrazit Bcc [Ctrl+Shift+B]")
         self.btn_toggle_bcc.SetName("Přepnout zobrazení pole Skrytá kopie")
         self.btn_toggle_bcc.Bind(wx.EVT_BUTTON, lambda _: self.toggle_bcc())
         tools_sizer.Add(self.btn_toggle_bcc, 0, wx.RIGHT, 6)
 
-        self.btn_attach = wx.Button(panel, label="Připojit soubor... [Ctrl+Shift+A]")
+        self.btn_attach = wx.Button(self.panel, label="Připojit soubor... [Ctrl+Shift+A]")
         self.btn_attach.SetName("Připojit přílohu k rozepsané zprávě")
         self.btn_attach.Bind(wx.EVT_BUTTON, self.on_attach_file)
         tools_sizer.Add(self.btn_attach, 0, wx.RIGHT, 6)
 
-        self.btn_remove_attach = wx.Button(panel, label="Odebrat vybranou přílohu")
+        self.btn_remove_attach = wx.Button(self.panel, label="Odebrat vybranou přílohu")
         self.btn_remove_attach.SetName("Odebrat vybranou přílohu")
         self.btn_remove_attach.Bind(wx.EVT_BUTTON, self.on_remove_attachment)
         self.btn_remove_attach.Disable()
@@ -183,11 +183,11 @@ class MessageComposerWindow(wx.Frame):
         main_sizer.Add(tools_sizer, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
         # Attachments List (Alt+1)
-        self.box_attachments = wx.StaticBox(panel, label="Připojené soubory (0)")
+        self.box_attachments = wx.StaticBox(self.panel, label="Připojené soubory (0)")
         self.box_attachments.SetName("Seznam připojených souborů")
         att_box_sizer = wx.StaticBoxSizer(self.box_attachments, wx.HORIZONTAL)
 
-        self.list_attachments = wx.ListBox(panel, style=wx.LB_SINGLE)
+        self.list_attachments = wx.ListBox(self.box_attachments, style=wx.LB_SINGLE)
         self.list_attachments.SetName("Připojené přílohy zprávy")
         self.list_attachments.Bind(wx.EVT_LISTBOX, self._on_attachment_selected)
         att_box_sizer.Add(self.list_attachments, 1, wx.EXPAND)
@@ -198,12 +198,12 @@ class MessageComposerWindow(wx.Frame):
         main_sizer.Add(att_box_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
         # 6. Message Body
-        lbl_body = wx.StaticText(panel, label="Text zprávy (prostý text):")
+        lbl_body = wx.StaticText(self.panel, label="Text zprávy (prostý text):")
         lbl_body.SetName("Návěští textu zprávy")
         main_sizer.Add(lbl_body, 0, wx.LEFT | wx.RIGHT, 10)
 
         self.txt_body = wx.TextCtrl(
-            panel,
+            self.panel,
             style=wx.TE_MULTILINE | wx.BORDER_THEME,
         )
         self.txt_body.SetName("Text těla zprávy")
@@ -213,25 +213,25 @@ class MessageComposerWindow(wx.Frame):
 
         # Status row
         status_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        self.lbl_status = wx.StaticText(panel, label="Koncept připraven.")
+        self.lbl_status = wx.StaticText(self.panel, label="Koncept připraven.")
         self.lbl_status.SetName("Stav editoru zprávy")
         status_sizer.Add(self.lbl_status, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 10)
 
         # Action Buttons
         btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
 
-        self.btn_save_draft = wx.Button(panel, label="Uložit koncept [Ctrl+S]")
+        self.btn_save_draft = wx.Button(self.panel, label="Uložit koncept [Ctrl+S]")
         self.btn_save_draft.SetName("Uložit koncept rozepsané zprávy")
         self.btn_save_draft.Bind(wx.EVT_BUTTON, lambda _: self.save_draft(manual=True))
         btn_sizer.Add(self.btn_save_draft, 0, wx.RIGHT, 6)
 
-        self.btn_send = wx.Button(panel, wx.ID_OK, label="Odeslat [Ctrl+Enter]")
+        self.btn_send = wx.Button(self.panel, wx.ID_OK, label="Odeslat [Ctrl+Enter]")
         self.btn_send.SetName("Odeslat e-mailovou zprávu")
         self.btn_send.SetDefault()
         self.btn_send.Bind(wx.EVT_BUTTON, self.on_send)
         btn_sizer.Add(self.btn_send, 0, wx.RIGHT, 6)
 
-        self.btn_cancel = wx.Button(panel, wx.ID_CANCEL, label="Zavřít")
+        self.btn_cancel = wx.Button(self.panel, wx.ID_CANCEL, label="Zavřít")
         self.btn_cancel.SetName("Zavřít editor zprávy")
         self.btn_cancel.Bind(wx.EVT_BUTTON, lambda _: self.Close())
         btn_sizer.Add(self.btn_cancel, 0)
@@ -239,7 +239,11 @@ class MessageComposerWindow(wx.Frame):
         status_sizer.Add(btn_sizer, 0, wx.RIGHT, 10)
         main_sizer.Add(status_sizer, 0, wx.EXPAND | wx.BOTTOM, 10)
 
-        panel.SetSizer(main_sizer)
+        self.panel.SetSizer(main_sizer)
+
+        frame_sizer = wx.BoxSizer(wx.VERTICAL)
+        frame_sizer.Add(self.panel, 1, wx.EXPAND)
+        self.SetSizer(frame_sizer)
 
         # Initial focus
         wx.CallAfter(self.txt_to.SetFocus)
@@ -310,7 +314,8 @@ class MessageComposerWindow(wx.Frame):
             self.lbl_status.SetLabel("Pole Skrytá kopie zobrazeno.")
             self.txt_bcc.SetFocus()
 
-        self.GetSizer().Layout()
+        self.panel.Layout()
+        self.Layout()
 
     def focus_attachments(self) -> None:
         if self.attachments and self.list_attachments.IsShown():
@@ -391,7 +396,8 @@ class MessageComposerWindow(wx.Frame):
             self.list_attachments.Hide()
             self.btn_remove_attach.Hide()
 
-        self.GetSizer().Layout()
+        self.panel.Layout()
+        self.Layout()
 
     def _load_draft_data(self, draft: Dict[str, Any]) -> None:
         self.draft_id = draft.get("id")
