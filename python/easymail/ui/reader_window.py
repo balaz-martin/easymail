@@ -220,22 +220,31 @@ class MessageReaderWindow(wx.Frame):
             (wx.ACCEL_ALT, ord("1"), wx.NewIdRef()),
             (wx.ACCEL_ALT, ord("2"), wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("Q"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("N"), wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("R"), wx.NewIdRef()),
             (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("R"), wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("L"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL, ord("F"), wx.NewIdRef()),
         ]
 
         self.Bind(wx.EVT_MENU, lambda _: self.Close(), id=accel_entries[0][2])
         self.Bind(wx.EVT_MENU, lambda _: self.focus_attachments(), id=accel_entries[1][2])
         self.Bind(wx.EVT_MENU, lambda _: self.show_extracted_links(), id=accel_entries[2][2])
         self.Bind(wx.EVT_MENU, lambda _: self.toggle_read_state(), id=accel_entries[3][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.on_reply(False), id=accel_entries[4][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.on_reply(True), id=accel_entries[5][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.on_forward(), id=accel_entries[6][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.on_new_message(), id=accel_entries[4][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.on_reply(False), id=accel_entries[5][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.on_reply(True), id=accel_entries[6][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.on_forward(), id=accel_entries[7][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.on_forward(), id=accel_entries[8][2])
 
         self.SetAcceleratorTable(
             wx.AcceleratorTable([wx.AcceleratorEntry(f, k, i) for f, k, i in accel_entries])
         )
+
+    def on_new_message(self) -> None:
+        parent = self.GetParent()
+        if parent and hasattr(parent, "open_new_composer"):
+            parent.open_new_composer()
 
     def on_reply(self, reply_all: bool = False) -> None:
         parent = self.GetParent()

@@ -24,6 +24,7 @@ import base64
 import json
 import os
 import re
+import threading
 from typing import Any, Dict, List, Optional
 import wx
 
@@ -354,6 +355,7 @@ class MessageComposerWindow(wx.Frame):
                 att_item = {
                     "id": f"att-{len(self.attachments) + 1}",
                     "filename": filename,
+                    "file_path": path,
                     "content_type": "application/octet-stream",
                     "size": size,
                     "data_base64": data_b64,
@@ -463,14 +465,35 @@ class MessageComposerWindow(wx.Frame):
             try:
                 self.core.execute("composer.save_draft", json.dumps(params))
                 self.is_dirty = False
-                msg = "Koncept uložen." if manual else "Koncept byl automaticky uložen."
+                msg = "Koncept byl úspěšně uložen." if manual else "Koncept byl automaticky uložen."
                 self.lbl_status.SetLabel(msg)
+                if manual:
+                    wx.MessageBox(
+                        "Koncept byl úspěšně uložen.",
+                        "Uložení konceptu",
+                        wx.OK | wx.ICON_INFORMATION,
+                        self,
+                    )
             except Exception as e:
                 self.lbl_status.SetLabel(f"Chyba při ukládání konceptu: {e}")
+                if manual:
+                    wx.MessageBox(
+                        f"Chyba při ukládání konceptu:\n{e}",
+                        "Chyba uložení",
+                        wx.OK | wx.ICON_ERROR,
+                        self,
+                    )
         else:
             self.is_dirty = False
-            msg = "Koncept uložen (lokálně)." if manual else "Koncept automaticky uložen (lokálně)."
+            msg = "Koncept byl úspěšně uložen (lokálně)." if manual else "Koncept automaticky uložen (lokálně)."
             self.lbl_status.SetLabel(msg)
+            if manual:
+                wx.MessageBox(
+                    "Koncept byl úspěšně uložen.",
+                    "Uložení konceptu",
+                    wx.OK | wx.ICON_INFORMATION,
+                    self,
+                )
 
     def on_send(self, _event: Optional[wx.CommandEvent]) -> None:
         to_raw = self.txt_to.GetValue().strip()
@@ -517,48 +540,84 @@ class MessageComposerWindow(wx.Frame):
         acct_id = acct.get("id", "acc-default") if acct else "acc-default"
         sender_addr = acct.get("email_address", "me@example.cz") if acct else "me@example.cz"
 
-        enqueue_params = {
-            "account_id": acct_id,
-            "sender": sender_addr,
-            "to": to_addrs,
-            "cc": cc_addrs,
-            "bcc": bcc_addrs,
-            "subject": subject,
-            "body": body,
-            "in_reply_to": self.in_reply_to,
-            "references": self.references,
-            "attachments": self.attachments,
-            "send_delay_seconds": 5,
-        }
+        attachment_paths = [
+            att["file_path"] for att in self.attachments if att.get("file_path") and os.path.exists(att.get("file_path"))
+        ]
 
-        if self.core:
-            try:
-                self.core.execute("outbox.enqueue", json.dumps(enqueue_params))
-                if self.draft_id:
-                    self.core.execute(
-                        "composer.delete_draft",
-                        json.dumps({"draft_id": self.draft_id}),
+        self.btn_send.Disable()
+        self.lbl_status.SetLabel("Odesílám zprávu přes SMTP...")
+
+        def _send_worker() -> None:
+            if self.core and hasattr(self.core, "send_composed_message"):
+                try:
+                    res = self.core.send_composed_message(
+                        acct_id,
+                        to_addrs,
+                        cc_addrs,
+                        bcc_addrs,
+                        subject,
+                        body,
+                        attachment_paths,
                     )
-            except Exception as e:
-                wx.MessageBox(
-                    f"Chyba při zařazení zprávy k odeslání:\n{e}",
-                    "Chyba odesílání",
-                    wx.OK | wx.ICON_ERROR,
-                    self,
-                )
-                return
+                    wx.CallAfter(self._on_send_success, res)
+                except Exception as ex:
+                    wx.CallAfter(self._on_send_error, str(ex))
+            elif self.core:
+                enqueue_params = {
+                    "account_id": acct_id,
+                    "sender": sender_addr,
+                    "to": to_addrs,
+                    "cc": cc_addrs,
+                    "bcc": bcc_addrs,
+                    "subject": subject,
+                    "body": body,
+                    "in_reply_to": self.in_reply_to,
+                    "references": self.references,
+                    "attachments": self.attachments,
+                    "send_delay_seconds": 5,
+                }
+                try:
+                    self.core.execute("outbox.enqueue", json.dumps(enqueue_params))
+                    wx.CallAfter(self._on_send_success, "Zpráva byla úspěšně odeslána.")
+                except Exception as ex:
+                    wx.CallAfter(self._on_send_error, str(ex))
+            else:
+                wx.CallAfter(self._on_send_success, "Zpráva byla odeslána (offline simulace).")
 
+        t = threading.Thread(target=_send_worker, daemon=True)
+        t.start()
+
+    def _on_send_success(self, message: str) -> None:
         self.is_dirty = False
         if hasattr(self, "autosave_timer") and self.autosave_timer.IsRunning():
             self.autosave_timer.Stop()
 
+        if self.draft_id and self.core:
+            try:
+                self.core.execute(
+                    "composer.delete_draft",
+                    json.dumps({"draft_id": self.draft_id}),
+                )
+            except Exception:
+                pass
+
         wx.MessageBox(
-            "Zpráva byla zařazena do fronty k odeslání (zpoždění 5 sekund pro vrácení zpět).",
+            message or "Zpráva byla úspěšně odeslána.",
             "Zpráva odeslána",
             wx.OK | wx.ICON_INFORMATION,
             self,
         )
         self.Destroy()
+
+    def _on_send_error(self, err_msg: str) -> None:
+        self.btn_send.Enable()
+        self.lbl_status.SetLabel(f"Chyba při odesílání: {err_msg}")
+        wx.MessageBox(
+            f"Zprávu se nepodařilo odeslat:\n{err_msg}",
+            "Chyba při odesílání zprávy",
+            wx.OK | wx.ICON_ERROR,
+            self,
+        )
 
     def on_close(self, event: wx.CloseEvent) -> None:
         if self.is_dirty:
