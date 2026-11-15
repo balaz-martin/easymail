@@ -910,7 +910,7 @@ class EasyMailMainWindow(wx.Frame):
 
         if self._current_selected_msg_id == msg_id:
             if body_text is not None:
-                self.txt_preview.SetValue(body_text)
+                self.txt_preview.SetValue(clean_display_text(body_text))
             if attachments is not None:
                 self._update_preview_attachments(attachments)
 
@@ -1163,7 +1163,10 @@ class EasyMailMainWindow(wx.Frame):
             if self.core:
                 try:
                     self.core.execute("sync.all")
-                    self.SetStatusText("Synchronizuji všechny účty (stahuji další dávku)...", 0)
+                    msg_count = len(self.messages)
+                    self.SetStatusText(
+                        f"Přihlášení úspěšné – v této složce načteno {msg_count} zpráv (stahuji další dávku)...", 0
+                    )
                 except Exception as e:
                     err_text = f"Chyba přihlášení nebo synchronizace: {e}"
                     self.SetStatusText(err_text, 0)
