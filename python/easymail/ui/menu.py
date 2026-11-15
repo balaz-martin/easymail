@@ -25,7 +25,6 @@ def show_about_dialog(parent: Optional[wx.Window] = None) -> None:
         info.SetDescription(description)
         wx.adv.AboutBox(info, parent)
     else:
-        # Fallback native message dialog
         msg = f"{name} {version}\n\n{copyright_text}\n\n{description}"
         wx.MessageBox(msg, "O aplikaci EasyMail", wx.OK | wx.ICON_INFORMATION, parent)
 
@@ -61,7 +60,6 @@ class EasyMailMenuBar(wx.MenuBar):
         menu.Append(item)
         self.menu_item_map[item_id] = action_id
 
-        # Bind event
         if self.dispatcher:
             wx.GetApp().Bind(
                 wx.EVT_MENU,

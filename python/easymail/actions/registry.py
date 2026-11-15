@@ -464,8 +464,6 @@ class ActionRegistry:
 
     def validate(self) -> None:
         """Validate registry consistency: no conflicting shortcuts."""
-        # Check for shortcut collisions within the same or overlapping scopes
-        # GLOBAL overlaps with all other scopes.
         active_shortcuts: Dict[str, List[Action]] = {}
         for action in self._actions.values():
             if not action.is_enabled or not action.current_shortcut:
@@ -476,7 +474,6 @@ class ActionRegistry:
         for sc, acts in active_shortcuts.items():
             if len(acts) <= 1:
                 continue
-            # Multiple actions with same shortcut: check if scopes collide
             for i, a1 in enumerate(acts):
                 for a2 in acts[i + 1:]:
                     if (

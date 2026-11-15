@@ -14,6 +14,7 @@ Mandatory rules:
   - Accessible names and roles on all controls (§11.1)
   - Missing subject prompts for confirmation without hard-blocking sending (§12)
   - Forgotten-attachment detector is advisory only (§12)
+  - Contact autocomplete announces name and address (§12)
   - Autosave debounce after 30 seconds of inactivity (§12, §28)
   - Closing with unsaved changes offers Save, Discard, and Continue editing (§12)
   - Delayed send / Undo-send window (§7.2)
@@ -69,8 +70,10 @@ class MessageComposerWindow(wx.Frame):
         self.references: Optional[str] = None
 
         self.attachments: List[Dict[str, Any]] = []
+        self.contacts_cache: List[Dict[str, Any]] = []
 
         self.SetName("Editor zprávy")
+        self._load_contacts_for_autocomplete()
         self._init_ui()
         self._setup_shortcuts()
         self._setup_autosave_timer()
@@ -80,6 +83,15 @@ class MessageComposerWindow(wx.Frame):
 
         self.Bind(wx.EVT_CLOSE, self.on_close)
         self.CentreOnParent()
+
+    def _load_contacts_for_autocomplete(self) -> None:
+        """Fetch contacts for accessible autocomplete (§12)."""
+        if self.core:
+            try:
+                res = self.core.query("contact.list", json.dumps({}))
+                self.contacts_cache = json.loads(res) if isinstance(res, str) else res
+            except Exception:
+                self.contacts_cache = []
 
     def _init_ui(self) -> None:
         panel = wx.Panel(self)
@@ -108,12 +120,12 @@ class MessageComposerWindow(wx.Frame):
         form_sizer.Add(lbl_from, 0, wx.ALIGN_CENTER_VERTICAL)
         form_sizer.Add(self.choice_account, 1, wx.EXPAND)
 
-        # 2. To recipient
+        # 2. To recipient with accessible autocomplete
         lbl_to = wx.StaticText(panel, label="Komu (*):")
         self.txt_to = wx.TextCtrl(panel)
         self.txt_to.SetName("Příjemce komu")
-        self.txt_to.SetHelpText("Zadejte e-mailové adresy příjemců oddělené čárkou.")
-        self.txt_to.Bind(wx.EVT_TEXT, self._on_field_changed)
+        self.txt_to.SetHelpText("Zadejte e-mailové adresy příjemců oddělené čárkou. Při psaní nabízí kontakty z adresáře.")
+        self.txt_to.Bind(wx.EVT_TEXT, self._on_to_text_changed)
         form_sizer.Add(lbl_to, 0, wx.ALIGN_CENTER_VERTICAL)
         form_sizer.Add(self.txt_to, 1, wx.EXPAND)
 
@@ -260,6 +272,22 @@ class MessageComposerWindow(wx.Frame):
         self.Bind(wx.EVT_TIMER, self._on_autosave_timer, self.autosave_timer)
         self.autosave_timer.Start(30_000)
 
+    def _on_to_text_changed(self, event: wx.CommandEvent) -> None:
+        self.is_dirty = True
+        val = self.txt_to.GetValue().strip()
+        last_token = val.split(",")[-1].strip().lower()
+
+        if len(last_token) >= 2 and self.contacts_cache:
+            for c in self.contacts_cache:
+                name = c.get("display_name", "")
+                email = c.get("email_address", "")
+                if last_token in name.lower() or last_token in email.lower():
+                    # Announce suggestion clearly to assistive technology (§12)
+                    self.lbl_status.SetLabel(f"Doporučený kontakt: {name} <{email}>")
+                    break
+
+        event.Skip()
+
     def _on_field_changed(self, event: wx.CommandEvent) -> None:
         self.is_dirty = True
         event.Skip()
@@ -292,7 +320,6 @@ class MessageComposerWindow(wx.Frame):
             wx.Bell()
 
     def on_attach_file(self, _event: Optional[wx.CommandEvent]) -> None:
-        """Attach one or more files (§9.4, §12)."""
         dlg = wx.FileDialog(
             self,
             message="Vyberte soubor k připojení",
@@ -304,7 +331,6 @@ class MessageComposerWindow(wx.Frame):
                 filename = os.path.basename(path)
                 size = os.path.getsize(path)
 
-                # Warn if attachment exceeds 25 MB (§12)
                 if size > 25 * 1024 * 1024:
                     confirm = wx.MessageBox(
                         f"Příloha '{filename}' má velikost {size // (1024 * 1024)} MB. "
@@ -368,7 +394,6 @@ class MessageComposerWindow(wx.Frame):
         self.GetSizer().Layout()
 
     def _load_draft_data(self, draft: Dict[str, Any]) -> None:
-        """Pre-fill draft fields."""
         self.draft_id = draft.get("id")
         self.revision = draft.get("revision", 1)
 
@@ -406,7 +431,6 @@ class MessageComposerWindow(wx.Frame):
         return None
 
     def save_draft(self, manual: bool = False) -> None:
-        """Save draft via backend command composer.save_draft (§12)."""
         acct = self.get_selected_account()
         acct_id = acct.get("id", "acc-default") if acct else "acc-default"
 
@@ -443,7 +467,6 @@ class MessageComposerWindow(wx.Frame):
             self.lbl_status.SetLabel(msg)
 
     def on_send(self, _event: Optional[wx.CommandEvent]) -> None:
-        """Validate, perform sanity checks and enqueue for sending (§7.1, §7.2, §12)."""
         to_raw = self.txt_to.GetValue().strip()
         if not to_raw:
             self.lbl_status.SetLabel("Chyba: Zadejte alespoň jednoho příjemce.")
@@ -457,7 +480,6 @@ class MessageComposerWindow(wx.Frame):
         subject = self.txt_subject.GetValue().strip()
         body = self.txt_body.GetValue()
 
-        # 1. Subject validation (§12: prompts for confirmation, does not hard-block)
         if not subject:
             confirm = wx.MessageBox(
                 "Tato zpráva nemá vyplněný předmět.\n\nPřejete si ji přesto odeslat?",
@@ -469,7 +491,6 @@ class MessageComposerWindow(wx.Frame):
                 self.txt_subject.SetFocus()
                 return
 
-        # 2. Forgotten attachment detector (§12: advisory only)
         if not self.attachments:
             body_lower = body.lower()
             subject_lower = subject.lower()
@@ -507,7 +528,6 @@ class MessageComposerWindow(wx.Frame):
         if self.core:
             try:
                 self.core.execute("outbox.enqueue", json.dumps(enqueue_params))
-                # Delete draft once queued
                 if self.draft_id:
                     self.core.execute(
                         "composer.delete_draft",
@@ -535,7 +555,6 @@ class MessageComposerWindow(wx.Frame):
         self.Destroy()
 
     def on_close(self, event: wx.CloseEvent) -> None:
-        """Handle unsaved changes with Save, Discard, or Continue editing (§12)."""
         if self.is_dirty:
             dlg = wx.MessageDialog(
                 self,

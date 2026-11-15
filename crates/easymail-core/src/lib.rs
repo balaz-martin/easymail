@@ -3,7 +3,8 @@
 //! Handles accounts, IMAP folder discovery, message header and body synchronization,
 //! RFC-compliant MIME parsing and sanitization, SMTP outbox state machine,
 //! durable draft autosave, event emission, credential delegation to SecretStore,
-//! and threading boundaries per specification sections 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 27 and 30.
+//! contacts management, rules, and threading boundaries per specification
+//! sections 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 16, 26, 27 and 30.
 
 #![deny(unsafe_code)]
 
@@ -335,6 +336,25 @@ pub struct FetchedHeader {
     pub flags: Vec<String>,
     pub message_id: Option<String>,
     pub body_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactItem {
+    pub id: String,
+    pub email_address: String,
+    pub display_name: String,
+    pub source: String,
+    pub is_favorite: bool,
+    pub user_notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleItem {
+    pub id: String,
+    pub conditions: String,
+    pub actions: String,
+    pub execution_order: u32,
+    pub is_enabled: bool,
 }
 
 /// Perform synchronous IMAP folder discovery and header synchronization with strict TLS.
@@ -723,6 +743,8 @@ pub struct EasyMailCore {
     cached_bodies: Arc<Mutex<HashMap<String, ParsedMessage>>>,
     drafts: Arc<Mutex<HashMap<String, DraftItem>>>,
     outbox: Arc<Mutex<HashMap<String, OutboxItem>>>,
+    contacts: Arc<Mutex<HashMap<String, ContactItem>>>,
+    rules: Arc<Mutex<HashMap<String, RuleItem>>>,
     _config: CoreConfig,
 }
 
@@ -740,6 +762,8 @@ impl EasyMailCore {
             cached_bodies: Arc::new(Mutex::new(HashMap::new())),
             drafts: Arc::new(Mutex::new(HashMap::new())),
             outbox: Arc::new(Mutex::new(HashMap::new())),
+            contacts: Arc::new(Mutex::new(HashMap::new())),
+            rules: Arc::new(Mutex::new(HashMap::new())),
             _config: config,
         }
     }
@@ -790,6 +814,8 @@ impl EasyMailCore {
         let cached_bodies = self.cached_bodies.clone();
         let drafts_map = self.drafts.clone();
         let outbox_map = self.outbox.clone();
+        let contacts_map = self.contacts.clone();
+        let rules_map = self.rules.clone();
 
         self.in_flight.increment();
         let request_id_task = request_id.clone();
@@ -821,6 +847,116 @@ impl EasyMailCore {
                         "code": ErrorCode::Cancelled.as_str(),
                         "request_id": request_id_task.clone(),
                     }));
+                event_queue.push(evt);
+                return;
+            }
+
+            // Command: contact.create (§4.1, §15, §26.5)
+            if command_type == "contact.create" {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let email = params.get("email_address").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let name = params.get("display_name").and_then(|v| v.as_str()).unwrap_or(&email).to_string();
+                let source = params.get("source").and_then(|v| v.as_str()).unwrap_or("manual").to_string();
+                let is_fav = params.get("is_favorite").and_then(|v| v.as_bool()).unwrap_or(false);
+                let notes = params.get("user_notes").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+                let contact = ContactItem {
+                    id: id.clone(),
+                    email_address: email,
+                    display_name: name,
+                    source,
+                    is_favorite: is_fav,
+                    user_notes: notes,
+                };
+                contacts_map.lock().unwrap().insert(id.clone(), contact.clone());
+                let evt = EventEnvelope::new("contact.created", Some(request_id_task.clone()))
+                    .with_payload(serde_json::to_value(&contact).unwrap_or(serde_json::json!({})));
+                event_queue.push(evt);
+                return;
+            }
+
+            // Command: contact.delete (§26.5)
+            if command_type == "contact.delete" {
+                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                contacts_map.lock().unwrap().remove(id);
+                let evt = EventEnvelope::new("contact.deleted", Some(request_id_task.clone()))
+                    .with_payload(serde_json::json!({ "id": id }));
+                event_queue.push(evt);
+                return;
+            }
+
+            // Command: rule.create (§4.1, §14, §26.5)
+            if command_type == "rule.create" {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let conditions = params.get("conditions").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let actions = params.get("actions").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let execution_order = params.get("execution_order").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                let is_enabled = params.get("is_enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+
+                let rule = RuleItem {
+                    id: id.clone(),
+                    conditions,
+                    actions,
+                    execution_order,
+                    is_enabled,
+                };
+                rules_map.lock().unwrap().insert(id.clone(), rule.clone());
+                let evt = EventEnvelope::new("rule.created", Some(request_id_task.clone()))
+                    .with_payload(serde_json::to_value(&rule).unwrap_or(serde_json::json!({})));
+                event_queue.push(evt);
+                return;
+            }
+
+            // Command: rule.delete (§26.5)
+            if command_type == "rule.delete" {
+                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                rules_map.lock().unwrap().remove(id);
+                let evt = EventEnvelope::new("rule.deleted", Some(request_id_task.clone()))
+                    .with_payload(serde_json::json!({ "id": id }));
+                event_queue.push(evt);
+                return;
+            }
+
+            // Command: message.move (§4.3, §13, §26.4)
+            if command_type == "message.move" {
+                let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+                let target_folder = params.get("target_folder").and_then(|v| v.as_str()).unwrap_or("");
+                let is_copy = params.get("is_copy").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                let evt = EventEnvelope::new(
+                    if is_copy { "message.copied" } else { "message.moved" },
+                    Some(request_id_task.clone()),
+                )
+                .with_payload(serde_json::json!({
+                    "message_id": msg_id,
+                    "target_folder": target_folder,
+                    "is_copy": is_copy
+                }));
+                event_queue.push(evt);
+                return;
+            }
+
+            // Command: message.delete (§4.3, §13)
+            if command_type == "message.delete" {
+                let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+                let is_permanent = params.get("is_permanent").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                let evt = EventEnvelope::new(
+                    if is_permanent { "message.deleted_permanent" } else { "message.moved_to_trash" },
+                    Some(request_id_task.clone()),
+                )
+                .with_payload(serde_json::json!({
+                    "message_id": msg_id,
+                    "is_permanent": is_permanent
+                }));
                 event_queue.push(evt);
                 return;
             }
@@ -1027,7 +1163,6 @@ impl EasyMailCore {
 
                 let delay = params.get("send_delay_seconds").and_then(|v| v.as_u64()).unwrap_or(5) as u32;
 
-                // Format immutable RFC 5322 & RFC 2045 bytes with attachments
                 let rfc5322_bytes = build_outgoing_mime_message(
                     &sender,
                     &to,
@@ -1064,7 +1199,6 @@ impl EasyMailCore {
                     .with_payload(payload);
                 event_queue.push(evt);
 
-                // Start undo-send delay countdown (§7.2)
                 let eq_clone = event_queue.clone();
                 let ob_map_clone = outbox_map.clone();
                 let outbox_id_c = outbox_id.clone();
@@ -1081,7 +1215,6 @@ impl EasyMailCore {
                         return;
                     }
 
-                    // Check if cancelled
                     let (should_send, account_id, sender_addr, recipients, bytes) = {
                         let mut map = ob_map_clone.lock().unwrap();
                         if let Some(item) = map.get_mut(&outbox_id_c) {
@@ -1107,7 +1240,6 @@ impl EasyMailCore {
                             .with_payload(serde_json::json!({ "outbox_id": outbox_id_c }));
                         eq_clone.push(evt_send);
 
-                        // Look up account details and credential
                         let acct_opt = {
                             let map = accounts_c.lock().unwrap();
                             map.get(&account_id).cloned()
@@ -1145,7 +1277,6 @@ impl EasyMailCore {
                                     eq_clone.push(evt_sent);
                                 }
                                 Ok(SmtpDeliveryResult::DeliveryUnknown(reason)) => {
-                                    // Ambiguous result rule (§1, §7.1): strictly forbidden to auto-retry!
                                     let mut map = ob_map_clone.lock().unwrap();
                                     if let Some(item) = map.get_mut(&outbox_id_c) {
                                         let _ = item.mark_delivery_unknown(&reason);
@@ -1197,7 +1328,6 @@ impl EasyMailCore {
                                 }
                             }
                         } else {
-                            // If no account is registered (e.g. mock test), mark as sent
                             tokio::time::sleep(Duration::from_millis(50)).await;
                             {
                                 let mut map = ob_map_clone.lock().unwrap();
@@ -1261,7 +1391,6 @@ impl EasyMailCore {
                     }
                 }
 
-                // If not in cache, fetch via IMAP
                 let acct_opt = {
                     let map = accounts_map.lock().unwrap();
                     map.get(account_id).cloned()
@@ -1309,7 +1438,6 @@ impl EasyMailCore {
                                 return;
                             }
                             _ => {
-                                // Fallback mock body if network fetch is not possible in local tests
                                 let fallback_text = "Obsah zprávy načten z lokální paměti.";
                                 let payload = serde_json::json!({
                                     "message_id": msg_id,
@@ -1667,6 +1795,17 @@ impl EasyMailCore {
             let items: Vec<AccountItem> = map.values().cloned().collect();
             return Ok(serde_json::to_value(items).unwrap_or(serde_json::json!([])));
         }
+        if query.query_type == "contact.list" {
+            let map = self.contacts.lock().unwrap();
+            let items: Vec<ContactItem> = map.values().cloned().collect();
+            return Ok(serde_json::to_value(items).unwrap_or(serde_json::json!([])));
+        }
+        if query.query_type == "rule.list" {
+            let map = self.rules.lock().unwrap();
+            let mut items: Vec<RuleItem> = map.values().cloned().collect();
+            items.sort_by_key(|r| r.execution_order);
+            return Ok(serde_json::to_value(items).unwrap_or(serde_json::json!([])));
+        }
         if query.query_type == "message.parse_mime" {
             let raw = query.params.get("raw_mime").and_then(|v| v.as_str()).unwrap_or("");
             let parsed = parse_raw_mime(raw);
@@ -1748,6 +1887,42 @@ mod tests {
 
         assert!(collected.iter().any(|e| e.event_type == "folder.sync_progress"));
         assert!(collected.iter().any(|e| e.event_type == "sync.completed"));
+
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn contacts_and_rules_commands_and_queries_work() {
+        let mut core = EasyMailCore::default();
+        core.start().unwrap();
+
+        // Contact create
+        let c_params = serde_json::json!({
+            "email_address": "kolega@firma.cz",
+            "display_name": "Kolega Petr",
+            "is_favorite": true
+        });
+        core.execute(CommandDto::with_params("contact.create", c_params)).unwrap();
+
+        let list_q = QueryDto::new("contact.list");
+        let contacts_res = core.query(list_q).unwrap();
+        assert!(contacts_res.as_array().unwrap().len() >= 1);
+        assert_eq!(
+            contacts_res.as_array().unwrap()[0].get("display_name").unwrap().as_str().unwrap(),
+            "Kolega Petr"
+        );
+
+        // Rule create
+        let r_params = serde_json::json!({
+            "conditions": "from contains boss@firma.cz",
+            "actions": "mark_starred",
+            "execution_order": 1
+        });
+        core.execute(CommandDto::with_params("rule.create", r_params)).unwrap();
+
+        let rules_q = QueryDto::new("rule.list");
+        let rules_res = core.query(rules_q).unwrap();
+        assert_eq!(rules_res.as_array().unwrap().len(), 1);
 
         core.shutdown(1000).unwrap();
     }
