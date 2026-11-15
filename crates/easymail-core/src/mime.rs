@@ -369,18 +369,26 @@ fn decode_single_encoded_word(word: &str) -> Option<String> {
         return None;
     };
 
-    Some(decode_bytes_with_charset(&raw_bytes, charset))
+    Some(decode_bytes_with_charset(&raw_bytes, Some(charset)))
 }
 
-/// Decode RFC 2047 encoded words in header strings.
+/// Unfold multi-line headers (`\r\n ` and `\r\n\t`) and decode RFC 2047 and 8-bit headers.
 pub fn decode_rfc2047(input: &str) -> String {
-    if !input.contains("=?") {
-        return strip_control_chars_and_normalize(input);
+    // Unfold multi-line headers
+    let unfolded = input
+        .replace("\r\n\t", " ")
+        .replace("\r\n ", " ")
+        .replace("\n\t", " ")
+        .replace("\n ", " ");
+
+    if !unfolded.contains("=?") {
+        let normalized = strip_control_chars_and_normalize(&unfolded);
+        return decode_bytes_with_charset(normalized.as_bytes(), None);
     }
 
-    let mut result = String::with_capacity(input.len());
+    let mut result = String::with_capacity(unfolded.len());
     let mut i = 0;
-    let chars = input;
+    let chars = &unfolded;
     let len = chars.len();
     let mut last_was_encoded_word = false;
 
@@ -390,7 +398,7 @@ pub fn decode_rfc2047(input: &str) -> String {
             let between = &chars[i..start];
 
             if last_was_encoded_word && between.chars().all(|c| c.is_ascii_whitespace()) {
-                // Ignore whitespace
+                // Ignore whitespace between adjacent encoded words
             } else {
                 result.push_str(between);
             }
@@ -441,22 +449,23 @@ pub fn clean_header_value(raw: &str) -> String {
     decode_rfc2047(raw)
 }
 
-/// Decode Quoted-Printable encoded string (RFC 2045).
-pub fn decode_quoted_printable(input: &str) -> String {
-    let mut output = Vec::new();
-    let bytes = input.as_bytes();
+/// Decode raw Quoted-Printable bytes per RFC 2045, resolving soft line breaks.
+pub fn decode_quoted_printable_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(bytes.len());
     let mut i = 0;
 
     while i < bytes.len() {
         if bytes[i] == b'=' {
-            if i + 2 < bytes.len() {
-                if bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
-                    i += 3;
-                    continue;
-                } else if bytes[i + 1] == b'\n' {
-                    i += 2;
-                    continue;
-                } else if let Ok(byte_val) = u8::from_str_radix(
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+                // Soft line break =\r\n
+                i += 3;
+                continue;
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                // Soft line break =\n
+                i += 2;
+                continue;
+            } else if i + 2 < bytes.len() {
+                if let Ok(byte_val) = u8::from_str_radix(
                     std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
                     16,
                 ) {
@@ -464,16 +473,19 @@ pub fn decode_quoted_printable(input: &str) -> String {
                     i += 3;
                     continue;
                 }
-            } else if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 2;
-                continue;
             }
         }
         output.push(bytes[i]);
         i += 1;
     }
 
-    String::from_utf8_lossy(&output).into_owned()
+    output
+}
+
+/// Decode Quoted-Printable encoded string (RFC 2045).
+pub fn decode_quoted_printable(input: &str) -> String {
+    let raw = decode_quoted_printable_bytes(input.as_bytes());
+    decode_bytes_with_charset(&raw, None)
 }
 
 /// Decode Base64 string safely, ignoring whitespace and invalid padding.
@@ -619,18 +631,76 @@ pub fn html_to_plain_text(html: &str) -> String {
         }
     }
 
-    text.replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
+    let with_entities = decode_html_entities(&text);
+    with_entities
         .lines()
         .map(|l| l.trim_end())
         .collect::<Vec<&str>>()
         .join("\n")
         .trim()
         .to_string()
+}
+
+/// Decode named and numeric HTML entities including Czech diacritics.
+pub fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let chars = input.as_bytes();
+
+    while i < chars.len() {
+        if chars[i] == b'&' {
+            if let Some(semi_rel) = input[i..].find(';') {
+                if semi_rel <= 12 {
+                    let entity = &input[i + 1..i + semi_rel];
+                    let decoded_char = match entity {
+                        "nbsp" => Some(' '),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "amp" => Some('&'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        // Czech and Slovak diacritics
+                        "aacute" => Some('á'), "Aacute" => Some('Á'),
+                        "eacute" => Some('é'), "Eacute" => Some('É'),
+                        "iacute" => Some('í'), "Iacute" => Some('Í'),
+                        "oacute" => Some('ó'), "Oacute" => Some('Ó'),
+                        "uacute" => Some('ú'), "Uacute" => Some('Ú'),
+                        "yacute" => Some('ý'), "Yacute" => Some('Ý'),
+                        "ccaron" => Some('č'), "Ccaron" => Some('Č'),
+                        "dcaron" => Some('ď'), "Dcaron" => Some('Ď'),
+                        "ecaron" => Some('ě'), "Ecaron" => Some('Ě'),
+                        "ncaron" => Some('ň'), "Ncaron" => Some('Ň'),
+                        "rcaron" => Some('ř'), "Rcaron" => Some('Ř'),
+                        "scaron" => Some('š'), "Scaron" => Some('Š'),
+                        "tcaron" => Some('ť'), "Tcaron" => Some('Ť'),
+                        "zcaron" => Some('ž'), "Zcaron" => Some('Ž'),
+                        "uring" => Some('ů'), "Uring" => Some('Ů'),
+                        _ => {
+                            if entity.starts_with("#x") || entity.starts_with("#X") {
+                                u32::from_str_radix(&entity[2..], 16)
+                                    .ok()
+                                    .and_then(char::from_u32)
+                            } else if entity.starts_with('#') {
+                                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+
+                    if let Some(c) = decoded_char {
+                        out.push(c);
+                        i += semi_rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i] as char);
+        i += 1;
+    }
+
+    out
 }
 
 /// Robust recursive MIME parser for RFC 5322 payloads with guaranteed non-empty fallback (§9.1, §9.2).
@@ -675,12 +745,12 @@ pub fn parse_raw_mime(raw_email: &str) -> ParsedMessage {
             let raw_bytes = if enc == "base64" {
                 decode_base64_safely(body_section)
             } else if enc == "quoted-printable" {
-                decode_quoted_printable(body_section).into_bytes()
+                decode_quoted_printable_bytes(body_section.as_bytes())
             } else {
                 body_section.as_bytes().to_vec()
             };
 
-            let decoded_text = decode_bytes_with_charset(&raw_bytes, charset);
+            let decoded_text = decode_bytes_with_charset(&raw_bytes, Some(charset));
             if is_html {
                 let (sanitized, remote_imgs) = sanitize_html(&decoded_text);
                 parsed.text_body = html_to_plain_text(&sanitized);
@@ -813,11 +883,11 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
         };
     }
 
-    // Decode body according to encoding
+    // Decode leaf body according to Content-Transfer-Encoding into raw bytes first
     let decoded_bytes = if content_transfer_encoding.contains("base64") {
         decode_base64_safely(body_part)
     } else if content_transfer_encoding.contains("quoted-printable") {
-        decode_quoted_printable(body_part).into_bytes()
+        decode_quoted_printable_bytes(body_part.as_bytes())
     } else {
         body_part.as_bytes().to_vec()
     };
@@ -842,7 +912,7 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
         };
     }
 
-    let decoded_text = decode_bytes_with_charset(&decoded_bytes, &charset);
+    let decoded_text = decode_bytes_with_charset(&decoded_bytes, Some(&charset));
 
     if content_type.to_lowercase().contains("text/html") {
         let (sanitized_html, remote_imgs) = sanitize_html(&decoded_text);

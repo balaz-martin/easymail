@@ -1128,11 +1128,15 @@ impl EasyMailCore {
     pub fn get_or_fetch_message_body(&self, message_id_or_uid: &str) -> Result<String, CoreError> {
         let msg_id = message_id_or_uid.trim();
 
-        // 1. Check in-memory parsed bodies cache
+        // 1. Check in-memory parsed bodies cache, verifying it is clean without replacement characters or raw MIME headers
         {
             let cache = self.cached_bodies.lock().unwrap();
             if let Some(parsed) = cache.get(msg_id) {
-                if !parsed.text_body.trim().is_empty() {
+                let trimmed = parsed.text_body.trim();
+                let is_corrupt = trimmed.contains('\u{FFFD}')
+                    || trimmed.contains("This is a multi-part message in MIME format")
+                    || (trimmed.starts_with("Content-Type:") && trimmed.contains("boundary="));
+                if !trimmed.is_empty() && !is_corrupt {
                     return Ok(parsed.text_body.clone());
                 }
             }
