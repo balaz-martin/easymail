@@ -725,62 +725,64 @@ pub fn html_to_plain_text(html: &str) -> String {
 /// Decode named and numeric HTML entities including Czech diacritics.
 pub fn decode_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    let chars = input.as_bytes();
+    let mut remainder = input;
 
-    while i < chars.len() {
-        if chars[i] == b'&' {
-            if let Some(semi_rel) = input[i..].find(';') {
-                if semi_rel <= 12 {
-                    let entity = &input[i + 1..i + semi_rel];
-                    let decoded_char = match entity {
-                        "nbsp" => Some(' '),
-                        "lt" => Some('<'),
-                        "gt" => Some('>'),
-                        "amp" => Some('&'),
-                        "quot" => Some('"'),
-                        "apos" => Some('\''),
-                        // Czech and Slovak diacritics
-                        "aacute" => Some('á'), "Aacute" => Some('Á'),
-                        "eacute" => Some('é'), "Eacute" => Some('É'),
-                        "iacute" => Some('í'), "Iacute" => Some('Í'),
-                        "oacute" => Some('ó'), "Oacute" => Some('Ó'),
-                        "uacute" => Some('ú'), "Uacute" => Some('Ú'),
-                        "yacute" => Some('ý'), "Yacute" => Some('Ý'),
-                        "ccaron" => Some('č'), "Ccaron" => Some('Č'),
-                        "dcaron" => Some('ď'), "Dcaron" => Some('Ď'),
-                        "ecaron" => Some('ě'), "Ecaron" => Some('Ě'),
-                        "ncaron" => Some('ň'), "Ncaron" => Some('Ň'),
-                        "rcaron" => Some('ř'), "Rcaron" => Some('Ř'),
-                        "scaron" => Some('š'), "Scaron" => Some('Š'),
-                        "tcaron" => Some('ť'), "Tcaron" => Some('Ť'),
-                        "zcaron" => Some('ž'), "Zcaron" => Some('Ž'),
-                        "uring" => Some('ů'), "Uring" => Some('Ů'),
-                        _ => {
-                            if entity.starts_with("#x") || entity.starts_with("#X") {
-                                u32::from_str_radix(&entity[2..], 16)
-                                    .ok()
-                                    .and_then(char::from_u32)
-                            } else if entity.starts_with('#') {
-                                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                            } else {
-                                None
-                            }
+    while let Some(amp_pos) = remainder.find('&') {
+        out.push_str(&remainder[..amp_pos]);
+        let after_amp = &remainder[amp_pos + 1..];
+
+        if let Some(semi_pos) = after_amp.find(';') {
+            if semi_pos <= 12 {
+                let entity = &after_amp[..semi_pos];
+                let decoded_char = match entity {
+                    "nbsp" => Some(' '),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "amp" => Some('&'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    // Czech and Slovak diacritics
+                    "aacute" => Some('á'), "Aacute" => Some('Á'),
+                    "eacute" => Some('é'), "Eacute" => Some('É'),
+                    "iacute" => Some('í'), "Iacute" => Some('Í'),
+                    "oacute" => Some('ó'), "Oacute" => Some('Ó'),
+                    "uacute" => Some('ú'), "Uacute" => Some('Ú'),
+                    "yacute" => Some('ý'), "Yacute" => Some('Ý'),
+                    "ccaron" => Some('č'), "Ccaron" => Some('Č'),
+                    "dcaron" => Some('ď'), "Dcaron" => Some('Ď'),
+                    "ecaron" => Some('ě'), "Ecaron" => Some('Ě'),
+                    "ncaron" => Some('ň'), "Ncaron" => Some('Ň'),
+                    "rcaron" => Some('ř'), "Rcaron" => Some('Ř'),
+                    "scaron" => Some('š'), "Scaron" => Some('Š'),
+                    "tcaron" => Some('ť'), "Tcaron" => Some('Ť'),
+                    "zcaron" => Some('ž'), "Zcaron" => Some('Ž'),
+                    "uring" => Some('ů'), "Uring" => Some('Ů'),
+                    _ => {
+                        if entity.starts_with("#x") || entity.starts_with("#X") {
+                            u32::from_str_radix(&entity[2..], 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                        } else if entity.starts_with('#') {
+                            entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                        } else {
+                            None
                         }
-                    };
-
-                    if let Some(c) = decoded_char {
-                        out.push(c);
-                        i += semi_rel + 1;
-                        continue;
                     }
+                };
+
+                if let Some(c) = decoded_char {
+                    out.push(c);
+                    remainder = &after_amp[semi_pos + 1..];
+                    continue;
                 }
             }
         }
-        out.push(chars[i] as char);
-        i += 1;
+
+        out.push('&');
+        remainder = after_amp;
     }
 
+    out.push_str(remainder);
     out
 }
 
