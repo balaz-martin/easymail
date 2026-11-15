@@ -31,6 +31,43 @@ import wx
 from easymail.actions.registry import ActionRegistry, get_default_registry
 
 
+def extract_email_address(raw_str: str) -> str:
+    """Extract clean email address from string like 'Name <user@domain.tld>'."""
+    if not raw_str:
+        return ""
+    s = raw_str.strip()
+    match = re.search(r"<([^>]+)>", s)
+    if match:
+        candidate = match.group(1).strip()
+        if candidate:
+            return candidate
+    return s.strip("\"'<> \t\r\n")
+
+
+def extract_email_addresses(raw: Any) -> List[str]:
+    """Split comma/semicolon-separated recipient strings and extract pure email addresses."""
+    if not raw:
+        return []
+    items: List[str] = []
+    if isinstance(raw, str):
+        items = re.split(r"[,;]", raw)
+    elif isinstance(raw, (list, tuple)):
+        for entry in raw:
+            if isinstance(entry, str):
+                items.extend(re.split(r"[,;]", entry))
+            else:
+                items.append(str(entry))
+    else:
+        items = [str(raw)]
+
+    result: List[str] = []
+    for item in items:
+        clean = extract_email_address(item)
+        if clean and clean not in result:
+            result.append(clean)
+    return result
+
+
 ATTACHMENT_KEYWORDS = [
     "příloh",
     "priloh",
@@ -442,9 +479,9 @@ class MessageComposerWindow(wx.Frame):
         acct = self.get_selected_account()
         acct_id = acct.get("id", "acc-default") if acct else "acc-default"
 
-        to_addrs = [a.strip() for a in self.txt_to.GetValue().split(",") if a.strip()]
-        cc_addrs = [a.strip() for a in self.txt_cc.GetValue().split(",") if a.strip()]
-        bcc_addrs = [a.strip() for a in self.txt_bcc.GetValue().split(",") if a.strip()]
+        to_addrs = extract_email_addresses(self.txt_to.GetValue())
+        cc_addrs = extract_email_addresses(self.txt_cc.GetValue())
+        bcc_addrs = extract_email_addresses(self.txt_bcc.GetValue())
         subj = self.txt_subject.GetValue().strip()
         body = self.txt_body.GetValue()
 
@@ -503,9 +540,14 @@ class MessageComposerWindow(wx.Frame):
             wx.Bell()
             return
 
-        to_addrs = [a.strip() for a in to_raw.split(",") if a.strip()]
-        cc_addrs = [a.strip() for a in self.txt_cc.GetValue().split(",") if a.strip()]
-        bcc_addrs = [a.strip() for a in self.txt_bcc.GetValue().split(",") if a.strip()]
+        to_addrs = extract_email_addresses(to_raw)
+        if not to_addrs:
+            self.lbl_status.SetLabel("Chyba: Zadejte alespoň jednu platnou e-mailovou adresu příjemce.")
+            self.txt_to.SetFocus()
+            wx.Bell()
+            return
+        cc_addrs = extract_email_addresses(self.txt_cc.GetValue())
+        bcc_addrs = extract_email_addresses(self.txt_bcc.GetValue())
         subject = self.txt_subject.GetValue().strip()
         body = self.txt_body.GetValue()
 

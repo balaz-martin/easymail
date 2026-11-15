@@ -19,7 +19,11 @@ import wx
 from easymail.actions.registry import ActionRegistry, get_default_registry
 from easymail.ui.account_manager_dialog import AccountManagerDialog
 from easymail.ui.account_wizard import AddAccountDialog
-from easymail.ui.composer_window import MessageComposerWindow
+from easymail.ui.composer_window import (
+    MessageComposerWindow,
+    extract_email_address,
+    extract_email_addresses,
+)
 from easymail.ui.contacts_dialog import ContactsDialog
 from easymail.ui.event_log_dialog import EventLogDialog
 from easymail.ui.import_export_dialog import ImportExportDialog
@@ -580,12 +584,13 @@ class EasyMailMainWindow(wx.Frame):
         for line in body.splitlines():
             quoted_body += f"> {line}\n"
 
-        to_list = [sender]
+        clean_sender_email = extract_email_address(sender)
+        to_list = [clean_sender_email] if clean_sender_email else ([sender] if sender else [])
         cc_list: List[str] = []
 
         if reply_all:
-            raw_to = msg.get("to", [])
-            raw_cc = msg.get("cc", [])
+            raw_to = extract_email_addresses(msg.get("to", []))
+            raw_cc = extract_email_addresses(msg.get("cc", []))
             for a in raw_to:
                 if a and a not in to_list:
                     to_list.append(a)

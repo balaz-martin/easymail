@@ -7,6 +7,8 @@ import json
 from typing import Any, Dict, List, Optional
 import wx
 
+from easymail.ui.composer_window import extract_email_address
+
 
 class ContactsDialog(wx.Dialog):
     """Accessible Contacts / Address Book dialog."""
@@ -131,7 +133,8 @@ class ContactsDialog(wx.Dialog):
         dlg.SetName("Dialog zadání e-mailové adresy")
         try:
             if dlg.ShowModal() == wx.ID_OK:
-                email = dlg.GetValue().strip()
+                raw_input = dlg.GetValue().strip()
+                email = extract_email_address(raw_input)
                 if not email or "@" not in email:
                     wx.MessageBox("Zadejte platnou e-mailovou adresu.", "Neplatná adresa", wx.OK | wx.ICON_WARNING, self)
                     return
