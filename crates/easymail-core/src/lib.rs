@@ -18,9 +18,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use easymail_crypto::{
-    account_credential_key, create_default_secret_store, get_or_create_master_key, SecretStore,
+    account_credential_key, create_default_secret_store, SecretStore,
 };
-use easymail_storage::{AccountRecord, Database, MessageRecord};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -1149,7 +1148,6 @@ pub struct EasyMailCore {
     outbox: Arc<Mutex<HashMap<String, OutboxItem>>>,
     contacts: Arc<Mutex<HashMap<String, ContactItem>>>,
     rules: Arc<Mutex<HashMap<String, RuleItem>>>,
-    database: Arc<Mutex<Option<Database>>>,
     config: CoreConfig,
 }
 
@@ -1170,7 +1168,6 @@ impl EasyMailCore {
             outbox: Arc::new(Mutex::new(HashMap::new())),
             contacts: Arc::new(Mutex::new(HashMap::new())),
             rules: Arc::new(Mutex::new(HashMap::new())),
-            database: Arc::new(Mutex::new(None)),
             config,
         }
     }
@@ -1183,42 +1180,6 @@ impl EasyMailCore {
     pub fn start(&mut self) -> CoreResult<()> {
         if self.started {
             return Ok(());
-        }
-
-        // Open persistent database and initialize migrations
-        if self.config.database_path != ":memory:" {
-            let db_path = Path::new(&self.config.database_path);
-            if let Some(parent) = db_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(key) = get_or_create_master_key(self.secret_store.as_ref()) {
-                if let Ok(mut db) = Database::open(db_path, &key) {
-                    let _ = db.apply_migrations(easymail_storage::migrations::MIGRATIONS);
-                    // Preload saved accounts from database
-                    if let Ok(acc_records) = db.accounts().list() {
-                        let mut map = self.accounts.lock().unwrap();
-                        for ar in acc_records {
-                            let imap_cfg: serde_json::Value = serde_json::from_str(&ar.imap_config).unwrap_or(serde_json::json!({}));
-                            let smtp_cfg: serde_json::Value = serde_json::from_str(&ar.smtp_config).unwrap_or(serde_json::json!({}));
-                            map.insert(ar.id.clone(), AccountItem {
-                                id: ar.id,
-                                provider: ar.provider,
-                                display_name: ar.display_name,
-                                email_address: ar.email_address,
-                                status: ar.status,
-                                auth_method: ar.auth_method,
-                                imap_host: imap_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("imap.seznam.cz").to_string(),
-                                imap_port: imap_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(993) as u16,
-                                imap_tls: imap_cfg.get("tls").and_then(|v| v.as_str()).unwrap_or("ssl_tls").to_string(),
-                                smtp_host: smtp_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("smtp.seznam.cz").to_string(),
-                                smtp_port: smtp_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(465) as u16,
-                                smtp_tls: smtp_cfg.get("tls").and_then(|v| v.as_str()).unwrap_or("ssl_tls").to_string(),
-                            });
-                        }
-                    }
-                    *self.database.lock().unwrap() = Some(db);
-                }
-            }
         }
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1552,7 +1513,6 @@ impl EasyMailCore {
         let outbox_map = self.outbox.clone();
         let contacts_map = self.contacts.clone();
         let rules_map = self.rules.clone();
-        let db_opt = self.database.clone();
 
         self.in_flight.increment();
         let request_id_task = request_id.clone();
@@ -2293,7 +2253,6 @@ impl EasyMailCore {
                         let req_id_c = request_id_task.clone();
                         let acct_id_c = acct.id.clone();
 
-                        let db_opt_c = db_opt.clone();
                         let res = tokio::task::spawn_blocking(move || {
                             sync_imap_account_progressive(
                                 &acct_c.imap_host,
@@ -2303,35 +2262,6 @@ impl EasyMailCore {
                                 None,
                                 &cancel_flag_c,
                                 |folders, batch_headers, remaining, has_more| {
-                                    // Save batch headers to SQLite database
-                                    if let Ok(ref mut db_guard) = db_opt_c.lock() {
-                                        if let Some(ref mut db) = **db_guard {
-                                            for h in batch_headers {
-                                                let now = chrono::Utc::now().to_rfc3339();
-                                                let flags_json = serde_json::to_string(&h.flags).unwrap_or_else(|_| "[]".to_string());
-                                                let msg_rec = MessageRecord {
-                                                    id: format!("{}:{}", acct_id_c, h.uid),
-                                                    account_id: acct_id_c.clone(),
-                                                    folder_id: "INBOX".to_string(),
-                                                    uidvalidity: h.uidvalidity,
-                                                    uid: h.uid,
-                                                    message_id: h.message_id.clone(),
-                                                    envelope: serde_json::json!({
-                                                        "from": h.sender,
-                                                        "subject": h.subject,
-                                                    }).to_string(),
-                                                    date: h.date.clone(),
-                                                    size: h.size,
-                                                    flags: flags_json,
-                                                    body_cache_state: "headers_only".to_string(),
-                                                    created_at: now.clone(),
-                                                    updated_at: now,
-                                                };
-                                                let _ = db.messages().upsert(&msg_rec);
-                                            }
-                                        }
-                                    }
-
                                     let payload = serde_json::json!({
                                         "account_id": acct_id_c,
                                         "folders": folders,
@@ -2483,37 +2413,6 @@ impl EasyMailCore {
                         Ok(Ok(sync_res)) => {
                             let cred_key = account_credential_key(&id);
                             let _ = secret_store.store(&cred_key, password.as_bytes());
-
-                            // Persist account in SQLite accounts table
-                            let imap_cfg = serde_json::json!({
-                                "host": imap_host,
-                                "port": imap_port,
-                                "tls": "ssl_tls"
-                            }).to_string();
-                            let smtp_cfg = serde_json::json!({
-                                "host": smtp_host,
-                                "port": smtp_port,
-                                "tls": "ssl_tls"
-                            }).to_string();
-                            let now = chrono::Utc::now().to_rfc3339();
-                            let acc_rec = AccountRecord {
-                                id: id.clone(),
-                                provider: provider.clone(),
-                                display_name: name.clone(),
-                                email_address: email.clone(),
-                                status: "active".to_string(),
-                                auth_method: "password".to_string(),
-                                imap_config: imap_cfg,
-                                smtp_config: smtp_cfg,
-                                sync_preferences: "{}".to_string(),
-                                created_at: now.clone(),
-                                updated_at: now,
-                            };
-                            if let Ok(ref mut db_guard) = db_opt.lock() {
-                                if let Some(ref mut db) = **db_guard {
-                                    let _ = db.accounts().create(&acc_rec);
-                                }
-                            }
 
                             let item = AccountItem {
                                 id: id.clone(),
@@ -2712,37 +2611,6 @@ impl EasyMailCore {
             return Ok(serde_json::to_value(items).unwrap_or(serde_json::json!([])));
         }
         if query.query_type == "message.list" {
-            let folder_id = query.params.get("folder_id").and_then(|v| v.as_str()).unwrap_or("INBOX");
-            // Default to 50,000 when limit is 0 to retrieve all messages in folder
-            let requested_limit = query.params.get("limit").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let limit = if requested_limit == 0 { 50_000 } else { requested_limit };
-
-            if let Ok(ref guard) = self.database.lock() {
-                if let Some(ref db) = **guard {
-                    if let Ok(records) = db.messages().list_by_folder(folder_id, limit) {
-                        let mut msgs = Vec::new();
-                        for r in records {
-                            let env: serde_json::Value = serde_json::from_str(&r.envelope).unwrap_or(serde_json::json!({}));
-                            let flags: Vec<String> = serde_json::from_str(&r.flags).unwrap_or_default();
-                            let is_read = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
-                            msgs.push(serde_json::json!({
-                                "id": r.id,
-                                "uid": r.uid,
-                                "uidvalidity": r.uidvalidity,
-                                "account_id": r.account_id,
-                                "folder_id": r.folder_id,
-                                "sender": env.get("from").and_then(|v| v.as_str()).unwrap_or(""),
-                                "subject": env.get("subject").and_then(|v| v.as_str()).unwrap_or(""),
-                                "date": r.date,
-                                "size": r.size,
-                                "flags": flags,
-                                "status": if is_read { "Přečteno" } else { "Nová" },
-                            }));
-                        }
-                        return Ok(serde_json::to_value(msgs).unwrap_or(serde_json::json!([])));
-                    }
-                }
-            }
             return Ok(serde_json::json!([]));
         }
         if query.query_type == "contact.list" {

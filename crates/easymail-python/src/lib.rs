@@ -7,7 +7,12 @@
 //! Stage 1 & 3 slice: full facade per specification section 3.3, structured
 //! errors per section 3.5, and dedicated draft/outbox/sending methods.
 
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
 use easymail_core::{CommandDto, CoreConfig, CoreError, EasyMailCore, QueryDto};
+use easymail_crypto::{create_default_secret_store, get_or_create_master_key};
+use easymail_storage::{AccountRecord, Database, MessageRecord};
 use pyo3::prelude::*;
 
 /// Python-facing event envelope.
@@ -87,6 +92,8 @@ fn parse_params(params_json: Option<&str>) -> PyResult<serde_json::Value> {
 #[pyclass]
 pub struct EasyMailCorePy {
     inner: EasyMailCore,
+    database: Arc<Mutex<Option<Database>>>,
+    db_path: Option<String>,
 }
 
 #[pymethods]
@@ -94,16 +101,54 @@ impl EasyMailCorePy {
     #[new]
     #[pyo3(signature = (database_path = None))]
     fn new(database_path: Option<String>) -> Self {
-        let config = match database_path {
-            Some(path) => CoreConfig { database_path: path },
+        let config = match database_path.as_deref() {
+            Some(path) => CoreConfig { database_path: path.to_string() },
             None => CoreConfig::default(),
         };
         Self {
             inner: EasyMailCore::new(config),
+            database: Arc::new(Mutex::new(None)),
+            db_path: database_path,
         }
     }
 
     fn start(&mut self) -> PyResult<()> {
+        // Open persistent database with master key from secret store if path is provided
+        if let Some(ref path_str) = self.db_path {
+            if path_str != ":memory:" {
+                let db_path = Path::new(path_str);
+                if let Some(parent) = db_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let secret_store = create_default_secret_store();
+                if let Ok(key) = get_or_create_master_key(secret_store.as_ref()) {
+                    if let Ok(mut db) = Database::open(db_path, &key) {
+                        let _ = db.apply_migrations(easymail_storage::migrations::MIGRATIONS);
+                        if let Ok(accounts) = db.accounts().list() {
+                            for acc in accounts {
+                                let imap_cfg: serde_json::Value = serde_json::from_str(&acc.imap_config).unwrap_or(serde_json::json!({}));
+                                let smtp_cfg: serde_json::Value = serde_json::from_str(&acc.smtp_config).unwrap_or(serde_json::json!({}));
+                                let params = serde_json::json!({
+                                    "id": acc.id,
+                                    "email_address": acc.email_address,
+                                    "display_name": acc.display_name,
+                                    "provider": acc.provider,
+                                    "imap_host": imap_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("imap.seznam.cz"),
+                                    "imap_port": imap_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(993),
+                                    "smtp_host": smtp_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("smtp.seznam.cz"),
+                                    "smtp_port": smtp_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(465),
+                                });
+                                let _ = self.inner.execute(CommandDto {
+                                    command_type: "account.create".to_string(),
+                                    params,
+                                });
+                            }
+                        }
+                        *self.database.lock().unwrap() = Some(db);
+                    }
+                }
+            }
+        }
         self.inner.start().map_err(|e| core_error_to_pyerr(&e))
     }
 
@@ -122,11 +167,70 @@ impl EasyMailCorePy {
     }
 
     fn poll_events(&self, max_items: usize, timeout_ms: u64) -> Vec<EventEnvelopePy> {
-        self.inner
-            .poll_events(max_items, timeout_ms)
-            .into_iter()
-            .map(EventEnvelopePy::from)
-            .collect()
+        let events = self.inner.poll_events(max_items, timeout_ms);
+        // Persist accounts and synced message headers into local SQLite vault
+        if let Ok(mut db_guard) = self.database.lock() {
+            if let Some(ref mut db) = *db_guard {
+                for evt in &events {
+                    if evt.event_type == "folder.synced" || evt.event_type == "account.created" {
+                        let acct_id = evt.account_id.as_deref().unwrap_or("");
+                        if let Some(msgs_val) = evt.payload.get("messages").and_then(|v| v.as_array()) {
+                            for m in msgs_val {
+                                let uid = m.get("uid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                if uid > 0 {
+                                    let now = chrono::Utc::now().to_rfc3339();
+                                    let flags_json = m.get("flags").map(|v| v.to_string()).unwrap_or_else(|| "[]".to_string());
+                                    let env = serde_json::json!({
+                                        "from": m.get("sender").and_then(|v| v.as_str()).unwrap_or(""),
+                                        "subject": m.get("subject").and_then(|v| v.as_str()).unwrap_or(""),
+                                    }).to_string();
+                                    let date = m.get("date").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let size = m.get("size").and_then(|v| v.as_u64()).unwrap_or(1024) as u32;
+                                    let rec = MessageRecord {
+                                        id: format!("{}:{}", acct_id, uid),
+                                        account_id: acct_id.to_string(),
+                                        folder_id: "INBOX".to_string(),
+                                        uidvalidity: m.get("uidvalidity").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+                                        uid,
+                                        message_id: m.get("message_id").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                                        envelope: env,
+                                        date,
+                                        size,
+                                        flags: flags_json,
+                                        body_cache_state: "headers_only".to_string(),
+                                        created_at: now.clone(),
+                                        updated_at: now,
+                                    };
+                                    let _ = db.messages().upsert(&rec);
+                                }
+                            }
+                        }
+                    }
+                    if evt.event_type == "account.created" {
+                        let id = evt.payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let email = evt.payload.get("email_address").and_then(|v| v.as_str()).unwrap_or("");
+                        let name = evt.payload.get("display_name").and_then(|v| v.as_str()).unwrap_or(email);
+                        let provider = evt.payload.get("provider").and_then(|v| v.as_str()).unwrap_or("custom");
+                        let now = chrono::Utc::now().to_rfc3339();
+                        let rec = AccountRecord {
+                            id: id.to_string(),
+                            provider: provider.to_string(),
+                            display_name: name.to_string(),
+                            email_address: email.to_string(),
+                            status: "active".to_string(),
+                            auth_method: "password".to_string(),
+                            imap_config: "{}".to_string(),
+                            smtp_config: "{}".to_string(),
+                            sync_preferences: "{}".to_string(),
+                            created_at: now.clone(),
+                            updated_at: now,
+                        };
+                        let _ = db.accounts().create(&rec);
+                    }
+                }
+            }
+        }
+        events.into_iter().map(EventEnvelopePy::from).collect()
     }
 
     #[pyo3(signature = (query_type, params_json = None))]
@@ -143,16 +247,38 @@ impl EasyMailCorePy {
     /// List messages from local database storage for a folder without artificial 250 caps.
     #[pyo3(signature = (folder_id = "INBOX", limit = 50000))]
     fn list_messages(&self, py: Python<'_>, folder_id: &str, limit: usize) -> PyResult<String> {
-        let params = serde_json::json!({
-            "folder_id": folder_id,
-            "limit": limit
+        let db_opt = self.database.clone();
+        let fid = folder_id.to_string();
+        let result = py.allow_threads(move || {
+            if let Ok(ref guard) = db_opt.lock() {
+                if let Some(ref db) = **guard {
+                    if let Ok(records) = db.messages().list_by_folder(&fid, limit) {
+                        let mut msgs = Vec::new();
+                        for r in records {
+                            let env: serde_json::Value = serde_json::from_str(&r.envelope).unwrap_or(serde_json::json!({}));
+                            let flags: Vec<String> = serde_json::from_str(&r.flags).unwrap_or_default();
+                            let is_read = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
+                            msgs.push(serde_json::json!({
+                                "id": r.id,
+                                "uid": r.uid,
+                                "uidvalidity": r.uidvalidity,
+                                "account_id": r.account_id,
+                                "folder_id": r.folder_id,
+                                "sender": env.get("from").and_then(|v| v.as_str()).unwrap_or(""),
+                                "subject": env.get("subject").and_then(|v| v.as_str()).unwrap_or(""),
+                                "date": r.date,
+                                "size": r.size,
+                                "flags": flags,
+                                "status": if is_read { "Přečteno" } else { "Nová" },
+                            }));
+                        }
+                        return Ok(serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".to_string()));
+                    }
+                }
+            }
+            Ok("[]".to_string())
         });
-        let q = QueryDto {
-            query_type: "message.list".to_string(),
-            params,
-        };
-        let result = py.allow_threads(|| self.inner.query(q)).map_err(|e| core_error_to_pyerr(&e))?;
-        Ok(result.to_string())
+        result
     }
 
     /// Retrieve message body from cache or fetch directly from IMAP without blocking Python GIL.
