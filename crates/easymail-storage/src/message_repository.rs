@@ -272,21 +272,20 @@ impl<'a> MessageRepository<'a> {
         Ok(uids)
     }
 
-    /// List messages in a folder ordered by UID descending without truncation.
+    /// List messages in a folder ordered by date and UID descending without truncation.
     pub fn list_by_folder(&self, folder_id: &str, limit: usize) -> CoreResult<Vec<MessageRecord>> {
         let mut list = Vec::new();
         let query = if limit == 0 {
             "SELECT id, account_id, folder_id, uidvalidity, uid,
                     message_id, envelope, date, size, flags,
                     body_cache_state, created_at, updated_at
-             FROM messages WHERE folder_id = ?1 ORDER BY uid DESC;".to_string()
+             FROM messages WHERE folder_id = ?1 ORDER BY date DESC, uid DESC;".to_string()
         } else {
-            // Keep limit parameter support for targeted queries, returning newest first
             format!(
                 "SELECT id, account_id, folder_id, uidvalidity, uid,
                         message_id, envelope, date, size, flags,
                         body_cache_state, created_at, updated_at
-                 FROM messages WHERE folder_id = ?1 ORDER BY uid DESC LIMIT {};",
+                 FROM messages WHERE folder_id = ?1 ORDER BY date DESC, uid DESC LIMIT {};",
                 limit
             )
         };

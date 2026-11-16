@@ -86,13 +86,16 @@ class EasyMailMainWindow(wx.Frame):
                 for acct in parsed:
                     self._add_account_to_tree(acct)
 
-                # Preload cached messages from local SQLite storage
+                # Preload cached messages from local SQLite storage without 250 cap
                 try:
-                    raw_msgs = self.core.query("message.list", json.dumps({"folder_id": "INBOX", "limit": 0}))
+                    if hasattr(self.core, "list_messages"):
+                        raw_msgs = self.core.list_messages("INBOX", 50000)
+                    else:
+                        raw_msgs = self.core.query("message.list", json.dumps({"folder_id": "INBOX", "limit": 50000}))
                     cached = json.loads(raw_msgs) if isinstance(raw_msgs, str) else raw_msgs
                     if isinstance(cached, list) and cached:
                         self._merge_incoming_messages(cached)
-                        self.SetStatusText(f"Načteno {len(self.messages)} uložených zpráv (offline)", 0)
+                        self.SetStatusText(f"Počet zpráv: {len(self.messages)} (uloženo offline)", 0)
                 except Exception:
                     pass
 
@@ -304,7 +307,7 @@ class EasyMailMainWindow(wx.Frame):
             if inbox_msgs:
                 self._merge_incoming_messages(inbox_msgs)
                 msg_count = len(self.messages)
-                self.SetStatusText(f"Přihlášení úspěšné – načteno {msg_count} zpráv", 0)
+                self.SetStatusText(f"Počet zpráv: {msg_count}", 0)
             else:
                 self.SetStatusText(f"Účet {email_addr} byl úspěšně připojen a ověřen", 0)
 
@@ -327,9 +330,9 @@ class EasyMailMainWindow(wx.Frame):
             msg_count = len(self.messages)
             has_more = payload.get("has_more", False)
             if has_more:
-                self.SetStatusText(f"Synchronizuji poštu... načteno {msg_count} zpráv", 0)
+                self.SetStatusText(f"Synchronizuji poštu... Počet zpráv: {msg_count}", 0)
             else:
-                self.SetStatusText(f"Synchronizace dokončena – načteno celkem {msg_count} zpráv", 0)
+                self.SetStatusText(f"Synchronizace dokončena. Počet zpráv: {msg_count}", 0)
 
         elif event_type == "vcf.imported":
             count = payload.get("imported_count", 0)
@@ -530,7 +533,7 @@ class EasyMailMainWindow(wx.Frame):
         if folder_name == "Doručená pošta":
             self.messages = list(self.all_messages)
             self._populate_message_list()
-            self.SetStatusText(f"Doručená pošta ({len(self.messages)} zpráv)", 0)
+            self.SetStatusText(f"Doručená pošta. Počet zpráv: {len(self.messages)}", 0)
         else:
             self.list_messages.DeleteAllItems()
             self.txt_preview.Clear()
@@ -1179,14 +1182,14 @@ class EasyMailMainWindow(wx.Frame):
                     self.core.execute("sync.all")
                     msg_count = len(self.messages)
                     self.SetStatusText(
-                        f"Probíhá synchronizace zpráv... (zatím načteno {msg_count} zpráv)", 0
+                        f"Probíhá synchronizace zpráv... Počet zpráv: {msg_count}", 0
                     )
                 except Exception as e:
                     err_text = f"Chyba přihlášení nebo synchronizace: {e}"
                     self.SetStatusText(err_text, 0)
                     wx.MessageBox(err_text, "Chyba synchronizace", wx.OK | wx.ICON_ERROR, self)
             else:
-                self.SetStatusText(f"Přihlášení úspěšné – v této složce načteno {len(self.messages)} zpráv", 0)
+                self.SetStatusText(f"Počet zpráv: {len(self.messages)}", 0)
         elif action_id == "view.focus_folders":
             self.focus_folders()
         elif action_id == "view.focus_messages":

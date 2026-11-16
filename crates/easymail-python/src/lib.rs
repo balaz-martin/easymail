@@ -140,6 +140,21 @@ impl EasyMailCorePy {
         Ok(result.to_string())
     }
 
+    /// List messages from local database storage for a folder without artificial 250 caps.
+    #[pyo3(signature = (folder_id = "INBOX", limit = 50000))]
+    fn list_messages(&self, py: Python<'_>, folder_id: &str, limit: usize) -> PyResult<String> {
+        let params = serde_json::json!({
+            "folder_id": folder_id,
+            "limit": limit
+        });
+        let q = QueryDto {
+            query_type: "message.list".to_string(),
+            params,
+        };
+        let result = py.allow_threads(|| self.inner.query(q)).map_err(|e| core_error_to_pyerr(&e))?;
+        Ok(result.to_string())
+    }
+
     /// Retrieve message body from cache or fetch directly from IMAP without blocking Python GIL.
     fn get_or_fetch_message_body(&self, py: Python<'_>, message_id: String) -> PyResult<String> {
         let result = py.allow_threads(|| self.inner.get_or_fetch_message_body(&message_id));

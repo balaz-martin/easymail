@@ -876,13 +876,13 @@ where
         });
     }
 
-    // Batch size of 10,000 ensures that typical mailboxes load completely in a single pass without artificial 250 limits
-    const BATCH_SIZE: u32 = 10_000;
+    // Progressive batch size of 500 headers keeps UI responsive while syncing entire mailboxes
+    const BATCH_SIZE: u32 = 500;
     let mut all_fetched_headers: Vec<FetchedHeader> = Vec::new();
     let mut current_high = exists_count;
     let mut tag_counter = 10;
 
-    // Fetch in batches of up to 10,000 from newest down to oldest (1)
+    // Fetch progressively from newest down to oldest (1) until all messages in folder are synced
     while current_high > 0 {
         if cancel_flag.load(Ordering::SeqCst) {
             break;
@@ -2713,7 +2713,9 @@ impl EasyMailCore {
         }
         if query.query_type == "message.list" {
             let folder_id = query.params.get("folder_id").and_then(|v| v.as_str()).unwrap_or("INBOX");
-            let limit = query.params.get("limit").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            // Default to 50,000 when limit is 0 to retrieve all messages in folder
+            let requested_limit = query.params.get("limit").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = if requested_limit == 0 { 50_000 } else { requested_limit };
 
             if let Ok(ref guard) = self.database.lock() {
                 if let Some(ref db) = **guard {
