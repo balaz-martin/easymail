@@ -117,6 +117,7 @@ impl EasyMailCorePy {
                     let _ = db.apply_migrations(easymail_storage::migrations::MIGRATIONS);
                     let _ = db.deduplicate_accounts();
                     let _ = db.init_account_passwords_table();
+                    let _ = db.ensure_account_password_column();
 
                     if let Ok(accounts) = db.accounts().list() {
                         for acc in accounts {
@@ -128,18 +129,21 @@ impl EasyMailCorePy {
                             let cred_key_id = account_credential_key(&acc.id);
                             let cred_key_email = account_credential_key(&acc.email_address.to_ascii_lowercase());
 
-                            // First check persistent SQLite database, then fallback to SecretStore
-                            let pwd_str = db
-                                .get_password(&acc.id)
-                                .or_else(|| db.get_password(&acc.email_address))
-                                .or_else(|| {
-                                    secret_store
-                                        .retrieve(&cred_key_id)
-                                        .unwrap_or(None)
-                                        .or_else(|| secret_store.retrieve(&cred_key_email).unwrap_or(None))
-                                        .map(|b| String::from_utf8_lossy(&b).to_string())
-                                })
-                                .unwrap_or_default();
+                            // Priority order: acc.password column -> account_passwords table -> SecretStore
+                            let pwd_str = if !acc.password.trim().is_empty() {
+                                acc.password.clone()
+                            } else {
+                                db.get_password(&acc.id)
+                                    .or_else(|| db.get_password(&acc.email_address))
+                                    .or_else(|| {
+                                        secret_store
+                                            .retrieve(&cred_key_id)
+                                            .unwrap_or(None)
+                                            .or_else(|| secret_store.retrieve(&cred_key_email).unwrap_or(None))
+                                            .map(|b| String::from_utf8_lossy(&b).to_string())
+                                    })
+                                    .unwrap_or_default()
+                            };
 
                             // Ensure credential is kept in SQLite and secret store
                             if !pwd_str.is_empty() {
@@ -212,6 +216,11 @@ impl EasyMailCorePy {
                 if let Some(pwd) = db.get_password(trimmed) {
                     if !pwd.is_empty() {
                         return Some(pwd);
+                    }
+                }
+                if let Ok(Some(acc)) = db.accounts().get_by_id(trimmed) {
+                    if !acc.password.is_empty() {
+                        return Some(acc.password);
                     }
                 }
             }
@@ -318,7 +327,6 @@ impl EasyMailCorePy {
                 for evt in &events {
                     if evt.event_type == "folder.synced" || evt.event_type == "account.created" {
                         let acct_id = evt.account_id.as_deref().unwrap_or("");
-                        let folder_id = deterministic_folder_id(acct_id, "INBOX");
 
                         // Upsert discovered folders
                         if let Some(folders_val) = evt.payload.get("folders").and_then(|v| v.as_array()) {
@@ -359,7 +367,7 @@ impl EasyMailCorePy {
                                     let date = m.get("date").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                     let size = m.get("size").and_then(|v| v.as_u64()).unwrap_or(1024) as u32;
                                     records.push(MessageRecord {
-                                        id: format!("{}:{}", folder_id, uid),
+                                        id: format!("{}:INBOX:{}", acct_id, uid),
                                         account_id: acct_id.to_string(),
                                         folder_id: "INBOX".to_string(),
                                         uidvalidity: m.get("uidvalidity").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
@@ -402,6 +410,7 @@ impl EasyMailCorePy {
                     if evt.event_type == "account.created" {
                         let email = evt.payload.get("email_address").and_then(|v| v.as_str()).unwrap_or("");
                         let email_lower = email.to_ascii_lowercase();
+                        let pwd_val = evt.payload.get("password").and_then(|v| v.as_str()).unwrap_or("");
 
                         // Reuse existing account ID if this email already exists in DB
                         let mut existing_id = None;
@@ -437,10 +446,14 @@ impl EasyMailCorePy {
                             imap_config: imap_cfg_str,
                             smtp_config: smtp_cfg_str,
                             sync_preferences: "{}".to_string(),
+                            password: pwd_val.to_string(),
                             created_at: now.clone(),
                             updated_at: now,
                         };
                         let _ = db.accounts().create(&rec);
+                        if !pwd_val.is_empty() {
+                            let _ = db.save_password(&id, email, pwd_val);
+                        }
                     }
                 }
             }
@@ -465,9 +478,13 @@ impl EasyMailCorePy {
                                     serde_json::from_str(&r.smtp_config).unwrap_or(serde_json::json!({}));
 
                                 // Fetch password directly from SQLite if available
-                                let pwd = db.get_password(&r.id)
-                                    .or_else(|| db.get_password(&r.email_address))
-                                    .unwrap_or_default();
+                                let pwd = if !r.password.is_empty() {
+                                    r.password.clone()
+                                } else {
+                                    db.get_password(&r.id)
+                                        .or_else(|| db.get_password(&r.email_address))
+                                        .unwrap_or_default()
+                                };
 
                                 accs.push(serde_json::json!({
                                     "id": r.id,

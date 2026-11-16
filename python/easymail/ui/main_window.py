@@ -88,6 +88,7 @@ class EasyMailMainWindow(wx.Frame):
         self.open_readers: List[MessageReaderWindow] = []
         self.open_composers: List[MessageComposerWindow] = []
         self._current_selected_msg_id: Optional[str] = None
+        self._current_folder_id: str = "INBOX"
 
         # Coalescing refresh timer and background list worker controls
         self._refresh_pending = False
@@ -247,15 +248,30 @@ class EasyMailMainWindow(wx.Frame):
                 self.tree_folders.DeleteChildren(self.tree_root)
 
                 has_valid_account = False
+                first_inbox_item = None
+
                 for acct in parsed:
-                    self._add_account_to_tree(acct)
+                    acct_node = self._add_account_to_tree(acct)
                     pwd = self._get_account_password(acct)
                     if pwd:
                         acct["password"] = pwd
                         has_valid_account = True
 
+                    # Find Inbox node to select it by default
+                    if acct_node and not first_inbox_item:
+                        child, cookie = self.tree_folders.GetFirstChild(acct_node)
+                        while child.IsOk():
+                            txt = self.tree_folders.GetItemText(child)
+                            if "Doručená pošta" in txt:
+                                first_inbox_item = child
+                                break
+                            child, cookie = self.tree_folders.GetNextChild(acct_node, cookie)
+
                 # Preload cached messages from local SQLite storage immediately
-                self._trigger_background_list_messages()
+                self._load_cached_messages_sync()
+
+                if first_inbox_item:
+                    self.tree_folders.SelectItem(first_inbox_item)
 
                 if has_valid_account:
                     # Password found in core/keyring: immediately sync, never ask user
@@ -269,6 +285,24 @@ class EasyMailMainWindow(wx.Frame):
                 wx.CallAfter(self.show_account_wizard)
         except Exception:
             wx.CallAfter(self.show_account_wizard)
+
+    def _load_cached_messages_sync(self) -> None:
+        """Immediately load messages from SQLite for INBOX on startup without waiting for thread."""
+        if not self.core:
+            return
+        try:
+            raw_msgs = None
+            if hasattr(self.core, "list_messages"):
+                raw_msgs = self.core.list_messages("INBOX", 100000)
+            else:
+                raw_msgs = self.core.query("message.list", json.dumps({"folder_id": "INBOX", "limit": 100000}))
+
+            parsed = json.loads(raw_msgs) if isinstance(raw_msgs, str) else raw_msgs
+            if isinstance(parsed, list) and parsed:
+                self._merge_incoming_messages(parsed)
+                self.SetStatusText(f"Doručená pošta: {len(self.messages)} zpráv", 0)
+        except Exception:
+            pass
 
     def refresh_accounts_and_state(self) -> None:
         """Reload accounts and message lists after changes in Account Manager."""
@@ -498,14 +532,15 @@ class EasyMailMainWindow(wx.Frame):
             return
 
         self._list_worker_running = True
+        folder_target = self._current_folder_id or "INBOX"
 
         def _worker() -> None:
             cached_msgs: List[Dict[str, Any]] = []
             try:
                 if hasattr(self.core, "list_messages"):
-                    raw_msgs = self.core.list_messages("INBOX", 100000)
+                    raw_msgs = self.core.list_messages(folder_target, 100000)
                 else:
-                    raw_msgs = self.core.query("message.list", json.dumps({"folder_id": "INBOX", "limit": 100000}))
+                    raw_msgs = self.core.query("message.list", json.dumps({"folder_id": folder_target, "limit": 100000}))
                 parsed = json.loads(raw_msgs) if isinstance(raw_msgs, str) else raw_msgs
                 if isinstance(parsed, list):
                     cached_msgs = parsed
@@ -661,7 +696,7 @@ class EasyMailMainWindow(wx.Frame):
                     self.list_messages.RefreshItem(idx)
                     break
 
-    def _add_account_to_tree(self, account_data: Dict[str, Any]) -> None:
+    def _add_account_to_tree(self, account_data: Dict[str, Any]) -> wx.TreeItemId:
         # Avoid duplicate tree additions
         acct_id = account_data.get("id")
         email_addr = account_data.get("email_address", "").strip().lower()
@@ -671,7 +706,7 @@ class EasyMailMainWindow(wx.Frame):
                 email_addr and existing.get("email_address", "").strip().lower() == email_addr
             ):
                 existing.update(account_data)
-                return
+                return self.tree_root
 
         self.accounts.append(account_data)
         display = account_data.get("display_name") or account_data.get("email_address", "Účet")
@@ -684,6 +719,7 @@ class EasyMailMainWindow(wx.Frame):
         self.tree_folders.AppendItem(acct_node, "Nevyžádaná pošta (Spam)")
 
         self.tree_folders.Expand(acct_node)
+        return acct_node
 
     def _merge_incoming_messages(self, incoming: List[Dict[str, Any]]) -> int:
         """Merge incoming sync messages and return number of newly added messages."""
@@ -708,6 +744,17 @@ class EasyMailMainWindow(wx.Frame):
         ]
 
         if not new_items:
+            # Still update status or subject in existing items
+            changed = False
+            for c_item in cleaned_incoming:
+                cid = str(c_item.get("id") or c_item.get("uid") or "")
+                for m in self.all_messages:
+                    if str(m.get("id") or m.get("uid") or "") == cid:
+                        if c_item.get("status") and m.get("status") != c_item.get("status"):
+                            m["status"] = c_item["status"]
+                            changed = True
+            if changed:
+                self._populate_message_list()
             return 0
 
         combined = list(self.all_messages) + new_items
@@ -779,7 +826,13 @@ class EasyMailMainWindow(wx.Frame):
         folder_name = self.tree_folders.GetItemText(item)
         self.SetStatusText(f"Složka: {folder_name}", 0)
 
-        if folder_name == "Doručená pošta":
+        # Treat both "Doručená pošta" and any Account header as Inbox
+        is_inbox = "Doručená pošta" in folder_name or "@" in folder_name
+        self._current_folder_id = "INBOX" if is_inbox else folder_name
+
+        if is_inbox:
+            # Query from SQLite to ensure we display all stored messages
+            self._load_cached_messages_sync()
             self.messages = list(self.all_messages)
             self._populate_message_list()
             self.SetStatusText(f"Doručená pošta. Počet zpráv: {len(self.messages)}", 0)

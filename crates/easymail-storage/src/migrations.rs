@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     imap_config TEXT NOT NULL,
     smtp_config TEXT NOT NULL,
     sync_preferences TEXT NOT NULL,
+    password TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -188,6 +189,11 @@ pub const STAGE4_INDEXES_DDL: &str = "
 CREATE INDEX IF NOT EXISTS idx_contacts_lookup ON contacts(display_name, email_address);
 CREATE INDEX IF NOT EXISTS idx_rules_execution_order ON rules(execution_order ASC);
 CREATE INDEX IF NOT EXISTS idx_messages_folder_uid ON messages(folder_id, uid DESC);
+";
+
+/// Migration 0003: Add password column to accounts if it was missing in earlier revisions.
+pub const MIGRATION_0003_PASSWORD_COLUMN_DDL: &str = "
+ALTER TABLE accounts ADD COLUMN password TEXT NOT NULL DEFAULT '';
 ";
 
 /// One schema migration.

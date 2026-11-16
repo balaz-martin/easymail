@@ -54,6 +54,7 @@ impl Database {
         db.verify_encryption_and_fts5()?;
         db.init_schema_migrations_table()?;
         db.init_account_passwords_table()?;
+        db.ensure_account_password_column()?;
 
         Ok(db)
     }
@@ -69,6 +70,7 @@ impl Database {
         db.verify_encryption_and_fts5()?;
         db.init_schema_migrations_table()?;
         db.init_account_passwords_table()?;
+        db.ensure_account_password_column()?;
 
         Ok(db)
     }
@@ -147,8 +149,34 @@ impl Database {
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.passwords_init_failed"))
     }
 
+    /// Ensure the `password` column is present in `accounts` table.
+    pub fn ensure_account_password_column(&self) -> CoreResult<()> {
+        let has_pwd = {
+            let mut stmt = match self.conn.prepare("PRAGMA table_info(accounts);") {
+                Ok(s) => s,
+                Err(_) => return Ok(()),
+            };
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1));
+            let mut found = false;
+            if let Ok(iter) = rows {
+                for col in iter.flatten() {
+                    if col.eq_ignore_ascii_case("password") {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            found
+        };
+
+        if !has_pwd {
+            let _ = self.conn.execute_batch("ALTER TABLE accounts ADD COLUMN password TEXT NOT NULL DEFAULT '';");
+        }
+        Ok(())
+    }
+
     /// Save password associated with an account ID and optional email address.
-    /// Inserts or replaces by both `account_id` and lowercase `email`.
+    /// Inserts or replaces in both `account_passwords` and `accounts` tables.
     pub fn save_password(&self, key: &str, email: &str, password: &str) -> CoreResult<()> {
         let trimmed_key = key.trim();
         let trimmed_email = email.trim();
@@ -179,6 +207,11 @@ impl Database {
                 params![trimmed_key, email_lower, trimmed_pwd],
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.save_password_failed"))?;
+
+            let _ = tx.execute(
+                "UPDATE accounts SET password = ?1 WHERE id = ?2 OR email_address = ?3;",
+                params![trimmed_pwd, trimmed_key, email_lower],
+            );
         }
 
         if !email_lower.is_empty() && email_lower != trimmed_key {
@@ -208,14 +241,27 @@ impl Database {
 
         let lower = trimmed.to_ascii_lowercase();
 
-        // 1. Direct match on account_id or email
+        // 1. Check account_passwords
         let query_res: Result<String, _> = self.conn.query_row(
             "SELECT password FROM account_passwords WHERE account_id = ?1 OR email = ?1 OR account_id = ?2 OR email = ?2 LIMIT 1;",
             params![trimmed, lower],
             |row| row.get(0),
         );
 
-        match query_res {
+        if let Ok(pwd) = query_res {
+            if !pwd.trim().is_empty() {
+                return Some(pwd);
+            }
+        }
+
+        // 2. Check accounts table password column
+        let acc_res: Result<String, _> = self.conn.query_row(
+            "SELECT password FROM accounts WHERE id = ?1 OR email_address = ?1 OR id = ?2 OR email_address = ?2 LIMIT 1;",
+            params![trimmed, lower],
+            |row| row.get(0),
+        );
+
+        match acc_res {
             Ok(pwd) if !pwd.trim().is_empty() => Some(pwd),
             _ => None,
         }
@@ -230,6 +276,10 @@ impl Database {
         let lower = trimmed.to_ascii_lowercase();
         let _ = self.conn.execute(
             "DELETE FROM account_passwords WHERE account_id = ?1 OR email = ?1 OR account_id = ?2 OR email = ?2;",
+            params![trimmed, lower],
+        );
+        let _ = self.conn.execute(
+            "UPDATE accounts SET password = '' WHERE id = ?1 OR email_address = ?1 OR id = ?2 OR email_address = ?2;",
             params![trimmed, lower],
         );
         Ok(())
@@ -466,6 +516,7 @@ mod tests {
             imap_config: "{}".to_string(),
             smtp_config: "{}".to_string(),
             sync_preferences: "{}".to_string(),
+            password: "p1".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -479,6 +530,7 @@ mod tests {
             imap_config: "{}".to_string(),
             smtp_config: "{}".to_string(),
             sync_preferences: "{}".to_string(),
+            password: "p2".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -515,6 +567,7 @@ mod tests {
             imap_config: "{}".to_string(),
             smtp_config: "{}".to_string(),
             sync_preferences: "{}".to_string(),
+            password: "".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -571,6 +624,7 @@ mod tests {
             imap_config: "{}".to_string(),
             smtp_config: "{}".to_string(),
             sync_preferences: "{}".to_string(),
+            password: "".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };

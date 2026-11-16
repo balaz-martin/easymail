@@ -55,6 +55,8 @@ impl<'a> MessageRepository<'a> {
                 ON CONFLICT(account_id, folder_id, uidvalidity, uid) DO UPDATE SET
                     flags = excluded.flags,
                     size = excluded.size,
+                    envelope = excluded.envelope,
+                    date = excluded.date,
                     updated_at = excluded.updated_at;",
                 params![
                     msg.id,
@@ -92,7 +94,7 @@ impl<'a> MessageRepository<'a> {
         let updated = self
             .conn
             .execute(
-                "UPDATE messages SET flags = ?1, updated_at = ?2 WHERE id = ?3;",
+                "UPDATE messages SET flags = ?1, updated_at = ?2 WHERE id = ?3 OR uid = ?3;",
                 params![flags_json, chrono::Utc::now().to_rfc3339(), message_id],
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.update_flags_failed"))?;
@@ -108,7 +110,7 @@ impl<'a> MessageRepository<'a> {
         let updated = self
             .conn
             .execute(
-                "UPDATE messages SET folder_id = ?1, updated_at = ?2 WHERE id = ?3;",
+                "UPDATE messages SET folder_id = ?1, updated_at = ?2 WHERE id = ?3 OR uid = ?3;",
                 params![target_folder_id, chrono::Utc::now().to_rfc3339(), message_id],
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.move_failed"))?;
@@ -127,7 +129,7 @@ impl<'a> MessageRepository<'a> {
 
         let deleted = self
             .conn
-            .execute("DELETE FROM messages WHERE id = ?1;", params![message_id])
+            .execute("DELETE FROM messages WHERE id = ?1 OR uid = ?1;", params![message_id])
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.delete_failed"))?;
 
         if deleted == 0 {
@@ -232,7 +234,7 @@ impl<'a> MessageRepository<'a> {
                 "SELECT id, account_id, folder_id, uidvalidity, uid,
                         message_id, envelope, date, size, flags,
                         body_cache_state, created_at, updated_at
-                 FROM messages WHERE id = ?1;",
+                 FROM messages WHERE id = ?1 OR uid = ?1;",
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
 
@@ -263,63 +265,33 @@ impl<'a> MessageRepository<'a> {
         }
     }
 
-    /// Retrieve the min UID, max UID, and total count for a given folder to enable resumable incremental sync.
-    pub fn get_uid_bounds(
-        &self,
-        account_id: &str,
-        folder_id: &str,
-    ) -> CoreResult<(Option<u32>, Option<u32>, usize)> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT MIN(uid), MAX(uid), COUNT(*)
-                 FROM messages
-                 WHERE (account_id = ?1 OR ?1 = '') AND folder_id = ?2;",
-            )
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.bounds_query_failed"))?;
-
-        let res = stmt.query_row(params![account_id, folder_id], |row| {
-            let min_u: Option<u32> = row.get(0)?;
-            let max_u: Option<u32> = row.get(1)?;
-            let cnt: usize = row.get(2)?;
-            Ok((min_u, max_u, cnt))
-        });
-
-        match res {
-            Ok(tuple) => Ok(tuple),
-            Err(_) => Ok((None, None, 0)),
-        }
-    }
-
-    /// List all existing UIDs in a folder to detect missing messages for progressive sync.
-    pub fn list_existing_uids(&self, folder_id: &str) -> CoreResult<std::collections::HashSet<u32>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT uid FROM messages WHERE folder_id = ?1;")
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
-
-        let rows = stmt
-            .query_map(params![folder_id], |row| row.get::<_, u32>(0))
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
-
-        let mut uids = std::collections::HashSet::new();
-        for u in rows {
-            if let Ok(uid) = u {
-                uids.insert(uid);
-            }
-        }
-        Ok(uids)
+    /// Helper to determine if a requested folder ID represents the Inbox.
+    fn is_inbox_folder(folder_id: &str) -> bool {
+        let f = folder_id.trim();
+        f.eq_ignore_ascii_case("INBOX")
+            || f.eq_ignore_ascii_case("Doručená pošta")
+            || f.eq_ignore_ascii_case("Doručená pošta (Inbox)")
+            || f.to_ascii_uppercase().ends_with(":INBOX")
+            || f.is_empty()
     }
 
     /// Retrieve all stored UIDs for an account and folder as a vector.
     pub fn get_all_uids(&self, account_id: &str, folder_id: &str) -> CoreResult<Vec<u32>> {
+        let is_inbox = Self::is_inbox_folder(folder_id);
+        let query = if is_inbox {
+            "SELECT uid FROM messages
+             WHERE (account_id = ?1 OR ?1 = '')
+               AND (UPPER(folder_id) = 'INBOX' OR UPPER(folder_id) LIKE '%:INBOX' OR folder_id = 'Doručená pošta')
+             ORDER BY uid DESC;"
+        } else {
+            "SELECT uid FROM messages
+             WHERE (account_id = ?1 OR ?1 = '') AND folder_id = ?2
+             ORDER BY uid DESC;"
+        };
+
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT uid FROM messages
-                 WHERE (account_id = ?1 OR ?1 = '') AND folder_id = ?2
-                 ORDER BY uid DESC;",
-            )
+            .prepare(query)
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
 
         let rows = stmt
@@ -335,21 +307,39 @@ impl<'a> MessageRepository<'a> {
         Ok(uids)
     }
 
+    /// List all existing UIDs in a folder to detect missing messages for progressive sync.
+    pub fn list_existing_uids(&self, folder_id: &str) -> CoreResult<std::collections::HashSet<u32>> {
+        let uids = self.get_all_uids("", folder_id)?;
+        Ok(uids.into_iter().collect())
+    }
+
     /// List messages in a folder ordered by date and UID descending without truncation.
+    /// Normalizes inbox identifiers so that "INBOX", "Doručená pošta", etc. find all messages.
     pub fn list_by_folder(&self, folder_id: &str, limit: usize) -> CoreResult<Vec<MessageRecord>> {
         let mut list = Vec::new();
+        let is_inbox = Self::is_inbox_folder(folder_id);
+
+        let where_clause = if is_inbox {
+            "(UPPER(folder_id) = 'INBOX' OR UPPER(folder_id) LIKE '%:INBOX' OR folder_id = 'Doručená pošta')"
+        } else {
+            "folder_id = ?1"
+        };
+
         let query = if limit == 0 {
-            "SELECT id, account_id, folder_id, uidvalidity, uid,
-                    message_id, envelope, date, size, flags,
-                    body_cache_state, created_at, updated_at
-             FROM messages WHERE folder_id = ?1 ORDER BY date DESC, uid DESC;".to_string()
+            format!(
+                "SELECT id, account_id, folder_id, uidvalidity, uid,
+                        message_id, envelope, date, size, flags,
+                        body_cache_state, created_at, updated_at
+                 FROM messages WHERE {} ORDER BY uid DESC, date DESC;",
+                where_clause
+            )
         } else {
             format!(
                 "SELECT id, account_id, folder_id, uidvalidity, uid,
                         message_id, envelope, date, size, flags,
                         body_cache_state, created_at, updated_at
-                 FROM messages WHERE folder_id = ?1 ORDER BY date DESC, uid DESC LIMIT {};",
-                limit
+                 FROM messages WHERE {} ORDER BY uid DESC, date DESC LIMIT {};",
+                where_clause, limit
             )
         };
 
@@ -403,8 +393,12 @@ impl<'a> MessageRepository<'a> {
              FROM messages WHERE 1=1",
         );
 
-        if folder_id.is_some() {
-            query.push_str(" AND folder_id = ?1");
+        if let Some(fid) = folder_id {
+            if Self::is_inbox_folder(fid) {
+                query.push_str(" AND (UPPER(folder_id) = 'INBOX' OR UPPER(folder_id) LIKE '%:INBOX' OR folder_id = 'Doručená pošta')");
+            } else {
+                query.push_str(" AND folder_id = ?1");
+            }
         }
         if !term.trim().is_empty() {
             query.push_str(" AND (envelope LIKE ?2 OR date LIKE ?2)");

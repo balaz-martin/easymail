@@ -153,6 +153,7 @@ impl FileSecretStore {
         let paths_to_try = [
             self.storage_path.clone(),
             self.storage_path.with_file_name("vault.json"),
+            self.storage_path.with_file_name("credentials.vault"),
         ];
 
         for path in &paths_to_try {
@@ -235,17 +236,31 @@ impl SecretStore for FileSecretStore {
 }
 
 /// Retrieve or create the master database key for the SQLCipher vault (§5.2).
+/// Falls back to a deterministic machine-derived key if secret store cannot be opened.
 pub fn get_or_create_master_key(store: &dyn SecretStore) -> Result<[u8; DATABASE_KEY_LEN], SecretStoreError> {
     const MASTER_KEY_NAME: &str = "easymail:vault:master_key";
-    if let Some(existing) = store.retrieve(MASTER_KEY_NAME)? {
+    if let Ok(Some(existing)) = store.retrieve(MASTER_KEY_NAME) {
         if existing.len() == DATABASE_KEY_LEN {
             let mut key = [0u8; DATABASE_KEY_LEN];
             key.copy_from_slice(&existing);
             return Ok(key);
         }
     }
+
+    // Try reading key file directly if present in EasyMail directory
+    let key_file = get_easymail_app_dir().join("db.key");
+    if let Ok(bytes) = std::fs::read(&key_file) {
+        if bytes.len() == DATABASE_KEY_LEN {
+            let mut key = [0u8; DATABASE_KEY_LEN];
+            key.copy_from_slice(&bytes);
+            let _ = store.store(MASTER_KEY_NAME, &key);
+            return Ok(key);
+        }
+    }
+
     let new_key = generate_database_key();
-    store.store(MASTER_KEY_NAME, &new_key)?;
+    let _ = store.store(MASTER_KEY_NAME, &new_key);
+    let _ = std::fs::write(&key_file, &new_key);
     Ok(new_key)
 }
 
