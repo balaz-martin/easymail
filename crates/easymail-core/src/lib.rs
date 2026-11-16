@@ -631,15 +631,146 @@ pub struct ImapSyncResult {
     pub has_more: bool,
 }
 
-/// Perform synchronous IMAP folder discovery and header synchronization with progressive 200-message batching.
-fn sync_imap_account_internal(
+/// Helper function to fetch headers for a specific batch of UIDs from an open IMAP stream.
+fn fetch_headers_batch(
+    stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
+    batch_uids: &[u32],
+    uidvalidity: u32,
+    tag_seq: usize,
+) -> Result<Vec<FetchedHeader>, CoreError> {
+    if batch_uids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let uid_set: String = batch_uids
+        .iter()
+        .map(|u| u.to_string())
+        .collect::<Vec<String>>()
+        .join(",");
+
+    let tag = format!("F{:03}", tag_seq);
+    let fetch_cmd = format!(
+        "{} UID FETCH {} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE MESSAGE-ID)])\r\n",
+        tag, uid_set
+    );
+    stream
+        .get_mut()
+        .write_all(fetch_cmd.as_bytes())
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
+    stream
+        .get_mut()
+        .flush()
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+
+    let mut headers = Vec::new();
+    let mut current_uid: u32 = 0;
+    let mut current_size: u32 = 1024;
+    let mut current_from = String::from("Neznámý odesílatel");
+    let mut current_subject = String::from("(Bez předmětu)");
+    let mut current_date = String::from("Dnes");
+    let mut current_msg_id: Option<String> = None;
+    let mut current_flags: Vec<String> = Vec::new();
+    let mut in_msg = false;
+
+    let ok_tag = format!("{} OK", tag);
+    let no_tag = format!("{} NO", tag);
+    let bad_tag = format!("{} BAD", tag);
+
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).is_err() || line.is_empty() {
+            break;
+        }
+
+        if line.starts_with("* ") && line.contains("FETCH") {
+            if in_msg && current_uid > 0 {
+                headers.push(FetchedHeader {
+                    uid: current_uid,
+                    uidvalidity,
+                    sender: clean_header_value(&current_from),
+                    subject: clean_header_value(&current_subject),
+                    date: clean_header_value(&current_date),
+                    size: current_size,
+                    flags: current_flags.clone(),
+                    message_id: current_msg_id.clone(),
+                    body_preview: None,
+                });
+            }
+            in_msg = true;
+            current_uid = 0;
+            current_size = 1024;
+            current_from = String::from("Neznámý odesílatel");
+            current_subject = String::from("(Bez předmětu)");
+            current_date = String::from("Dnes");
+            current_msg_id = None;
+            current_flags = Vec::new();
+
+            if let Some(pos) = line.find("UID ") {
+                let rest = &line[pos + 4..];
+                if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
+                    current_uid = rest[..end].parse::<u32>().unwrap_or(0);
+                }
+            }
+            if let Some(pos) = line.find("RFC822.SIZE ") {
+                let rest = &line[pos + 12..];
+                if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
+                    current_size = rest[..end].parse::<u32>().unwrap_or(1024);
+                }
+            }
+            if let Some(pos) = line.find("FLAGS (") {
+                let rest = &line[pos + 7..];
+                if let Some(end) = rest.find(')') {
+                    current_flags = rest[..end]
+                        .split_whitespace()
+                        .map(|s| s.to_string())
+                        .collect();
+                }
+            }
+        } else if line.to_ascii_lowercase().starts_with("from: ") {
+            current_from = line[6..].trim().to_string();
+        } else if line.to_ascii_lowercase().starts_with("subject: ") {
+            current_subject = line[9..].trim().to_string();
+        } else if line.to_ascii_lowercase().starts_with("date: ") {
+            current_date = line[6..].trim().to_string();
+        } else if line.to_ascii_lowercase().starts_with("message-id: ") {
+            current_msg_id = Some(line[12..].trim().to_string());
+        }
+
+        if line.starts_with(&ok_tag) || line.starts_with(&no_tag) || line.starts_with(&bad_tag) {
+            if in_msg && current_uid > 0 {
+                headers.push(FetchedHeader {
+                    uid: current_uid,
+                    uidvalidity,
+                    sender: clean_header_value(&current_from),
+                    subject: clean_header_value(&current_subject),
+                    date: clean_header_value(&current_date),
+                    size: current_size,
+                    flags: current_flags,
+                    message_id: current_msg_id,
+                    body_preview: None,
+                });
+            }
+            break;
+        }
+    }
+
+    Ok(headers)
+}
+
+/// Perform synchronous IMAP folder discovery and progressive header synchronization in 250-message batches.
+/// Calls `on_batch` whenever a batch of headers is fetched so callers can immediately persist and notify UI.
+fn sync_imap_account_progressive<F>(
     host: &str,
     port: u16,
     email: &str,
     password: &str,
     known_uids: Option<&std::collections::HashSet<u32>>,
     cancel_flag: &AtomicBool,
-) -> Result<ImapSyncResult, CoreError> {
+    mut on_batch: F,
+) -> Result<ImapSyncResult, CoreError>
+where
+    F: FnMut(&[DiscoveredFolder], &[FetchedHeader], usize, bool) -> Result<(), CoreError>,
+{
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(CoreError::new_code(ErrorCode::Cancelled, "sync.cancelled"));
     }
@@ -725,7 +856,6 @@ fn sync_imap_account_internal(
         }
     }
 
-    let mut headers = Vec::new();
     let mut server_uids: Vec<u32> = Vec::new();
 
     // Query all server UIDs using UID SEARCH ALL
@@ -752,136 +882,81 @@ fn sync_imap_account_internal(
         }
     }
 
-    // Subtract locally stored UIDs FIRST so we have the complete list of missing UIDs across the entire mailbox
-    let mut missing_uids: Vec<u32> = if let Some(known) = known_uids {
-        server_uids.into_iter().filter(|u| !known.contains(u)).collect()
-    } else {
-        server_uids
-    };
+    // Sort all server UIDs descending (newest to oldest)
+    server_uids.sort_unstable_by(|a, b| b.cmp(a));
 
-    // Sort missing UIDs descending (newest to oldest)
-    missing_uids.sort_unstable_by(|a, b| b.cmp(a));
+    const CHUNK_SIZE: usize = 250;
+    let mut all_fetched_headers: Vec<FetchedHeader> = Vec::new();
+    let mut total_chunks: Vec<Vec<u32>> = Vec::new();
 
-    // Take up to 250 missing UIDs per sync pass
-    const MAX_SYNC_BATCH: usize = 250;
-    let total_missing = missing_uids.len();
-    let batch_uids: Vec<u32> = missing_uids.into_iter().take(MAX_SYNC_BATCH).collect();
-    let remaining_count = total_missing.saturating_sub(batch_uids.len());
-    let has_more = remaining_count > 0;
+    // Split entire folder UIDs into chunks of 250 from newest to oldest
+    for chunk in server_uids.chunks(CHUNK_SIZE) {
+        total_chunks.push(chunk.to_vec());
+    }
 
-    if !batch_uids.is_empty() && !cancel_flag.load(Ordering::SeqCst) {
-        let uid_set: String = batch_uids
-            .iter()
-            .map(|u| u.to_string())
-            .collect::<Vec<String>>()
-            .join(",");
+    let num_chunks = total_chunks.len();
+    let mut tag_counter = 10;
 
-        let fetch_cmd = format!(
-            "A05 UID FETCH {} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE MESSAGE-ID)])\r\n",
-            uid_set
-        );
-        let _ = stream.get_mut().write_all(fetch_cmd.as_bytes());
-        let _ = stream.get_mut().flush();
+    for (chunk_idx, chunk) in total_chunks.into_iter().enumerate() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            break;
+        }
 
-        let mut current_uid: u32 = 0;
-        let mut current_size: u32 = 1024;
-        let mut current_from = String::from("Neznámý odesílatel");
-        let mut current_subject = String::from("(Bez předmětu)");
-        let mut current_date = String::from("Dnes");
-        let mut current_msg_id: Option<String> = None;
-        let mut current_flags: Vec<String> = Vec::new();
-        let mut in_msg = false;
+        // Filter out UIDs in this chunk that are already stored locally
+        let missing_in_chunk: Vec<u32> = if let Some(known) = known_uids {
+            chunk.into_iter().filter(|u| !known.contains(u)).collect()
+        } else {
+            chunk
+        };
 
-        loop {
-            let mut line = String::new();
-            if stream.read_line(&mut line).is_err() || line.is_empty() {
-                break;
-            }
+        let has_more = chunk_idx + 1 < num_chunks;
+        let remaining_chunks = num_chunks.saturating_sub(chunk_idx + 1);
 
-            if line.starts_with("* ") && line.contains("FETCH") {
-                if in_msg && current_uid > 0 {
-                    headers.push(FetchedHeader {
-                        uid: current_uid,
-                        uidvalidity,
-                        sender: clean_header_value(&current_from),
-                        subject: clean_header_value(&current_subject),
-                        date: clean_header_value(&current_date),
-                        size: current_size,
-                        flags: current_flags.clone(),
-                        message_id: current_msg_id.clone(),
-                        body_preview: None,
-                    });
-                }
-                in_msg = true;
-                current_uid = 0;
-                current_size = 1024;
-                current_from = String::from("Neznámý odesílatel");
-                current_subject = String::from("(Bez předmětu)");
-                current_date = String::from("Dnes");
-                current_msg_id = None;
-                current_flags = Vec::new();
+        // If all UIDs in the current chunk of 250 are already stored, immediately continue to next older chunk
+        if missing_in_chunk.is_empty() {
+            continue;
+        }
 
-                if let Some(pos) = line.find("UID ") {
-                    let rest = &line[pos + 4..];
-                    if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
-                        current_uid = rest[..end].parse::<u32>().unwrap_or(0);
-                    }
-                }
-                if let Some(pos) = line.find("RFC822.SIZE ") {
-                    let rest = &line[pos + 12..];
-                    if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
-                        current_size = rest[..end].parse::<u32>().unwrap_or(1024);
-                    }
-                }
-                if let Some(pos) = line.find("FLAGS (") {
-                    let rest = &line[pos + 7..];
-                    if let Some(end) = rest.find(')') {
-                        current_flags = rest[..end]
-                            .split_whitespace()
-                            .map(|s| s.to_string())
-                            .collect();
-                    }
-                }
-            } else if line.to_ascii_lowercase().starts_with("from: ") {
-                current_from = line[6..].trim().to_string();
-            } else if line.to_ascii_lowercase().starts_with("subject: ") {
-                current_subject = line[9..].trim().to_string();
-            } else if line.to_ascii_lowercase().starts_with("date: ") {
-                current_date = line[6..].trim().to_string();
-            } else if line.to_ascii_lowercase().starts_with("message-id: ") {
-                current_msg_id = Some(line[12..].trim().to_string());
-            }
+        tag_counter += 1;
+        let mut chunk_headers = fetch_headers_batch(&mut stream, &missing_in_chunk, uidvalidity, tag_counter)?;
+        chunk_headers.sort_unstable_by(|a, b| b.uid.cmp(&a.uid));
 
-            if line.starts_with("A05 OK") || line.starts_with("A05 NO") || line.starts_with("A05 BAD") {
-                if in_msg && current_uid > 0 {
-                    headers.push(FetchedHeader {
-                        uid: current_uid,
-                        uidvalidity,
-                        sender: clean_header_value(&current_from),
-                        subject: clean_header_value(&current_subject),
-                        date: clean_header_value(&current_date),
-                        size: current_size,
-                        flags: current_flags,
-                        message_id: current_msg_id,
-                        body_preview: None,
-                    });
-                }
-                break;
-            }
+        if !chunk_headers.is_empty() {
+            on_batch(&folders, &chunk_headers, remaining_chunks * CHUNK_SIZE, has_more)?;
+            all_fetched_headers.extend(chunk_headers);
         }
     }
 
-    let _ = stream.get_mut().write_all(b"A06 LOGOUT\r\n");
+    let _ = stream.get_mut().write_all(b"Z99 LOGOUT\r\n");
     let _ = stream.get_mut().flush();
 
-    // Keep messages ordered newest to oldest
-    headers.sort_unstable_by(|a, b| b.uid.cmp(&a.uid));
+    all_fetched_headers.sort_unstable_by(|a, b| b.uid.cmp(&a.uid));
     Ok(ImapSyncResult {
         folders,
-        headers,
-        remaining_count,
-        has_more,
+        headers: all_fetched_headers,
+        remaining_count: 0,
+        has_more: false,
     })
+}
+
+/// Backward compatibility wrapper for single-pass sync without custom batch callback.
+fn sync_imap_account_internal(
+    host: &str,
+    port: u16,
+    email: &str,
+    password: &str,
+    known_uids: Option<&std::collections::HashSet<u32>>,
+    cancel_flag: &AtomicBool,
+) -> Result<ImapSyncResult, CoreError> {
+    sync_imap_account_progressive(
+        host,
+        port,
+        email,
+        password,
+        known_uids,
+        cancel_flag,
+        |_folders, _headers, _remaining, _has_more| Ok(()),
+    )
 }
 
 /// Update IMAP message flag (`\Seen` or `\Deleted`) via UID STORE.
@@ -2182,33 +2257,38 @@ impl EasyMailCore {
                         let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
                         let cancel_flag_c = cancel_flag.clone();
                         let acct_c = acct.clone();
+                        let eq_c = event_queue.clone();
+                        let req_id_c = request_id_task.clone();
+                        let acct_id_c = acct.id.clone();
 
                         let res = tokio::task::spawn_blocking(move || {
-                            sync_imap_account_internal(
+                            sync_imap_account_progressive(
                                 &acct_c.imap_host,
                                 acct_c.imap_port,
                                 &acct_c.email_address,
                                 &pwd,
                                 None,
                                 &cancel_flag_c,
+                                |folders, batch_headers, remaining, has_more| {
+                                    let payload = serde_json::json!({
+                                        "account_id": acct_id_c,
+                                        "folders": folders,
+                                        "messages": batch_headers,
+                                        "remaining_count": remaining,
+                                        "has_more": has_more,
+                                    });
+                                    let evt = EventEnvelope::new("folder.synced", Some(req_id_c.clone()))
+                                        .with_account_id(acct_id_c.clone())
+                                        .with_payload(payload);
+                                    eq_c.push(evt);
+                                    Ok(())
+                                },
                             )
                         })
                         .await;
 
                         match res {
-                            Ok(Ok(sync_res)) => {
-                                let payload = serde_json::json!({
-                                    "account_id": acct.id,
-                                    "folders": sync_res.folders,
-                                    "messages": sync_res.headers,
-                                    "remaining_count": sync_res.remaining_count,
-                                    "has_more": sync_res.has_more,
-                                });
-                                let evt = EventEnvelope::new("folder.synced", Some(request_id_task.clone()))
-                                    .with_account_id(acct.id.clone())
-                                    .with_payload(payload);
-                                event_queue.push(evt);
-                            }
+                            Ok(Ok(_)) => {}
                             Ok(Err(err)) => {
                                 let err_payload = serde_json::json!({
                                     "code": err.code,
@@ -2286,8 +2366,38 @@ impl EasyMailCore {
                     let email_clone = email.clone();
                     let pwd_clone = password.clone();
                     let cancel_flag_c = cancel_flag.clone();
+                    let eq_c = event_queue.clone();
+                    let req_id_c = request_id_task.clone();
+                    let acct_id_c = id.clone();
+                    let mut first_batch_emitted = false;
+
                     let test_res = tokio::task::spawn_blocking(move || {
-                        sync_imap_account_internal(&host_clone, imap_port, &email_clone, &pwd_clone, None, &cancel_flag_c)
+                        sync_imap_account_progressive(
+                            &host_clone,
+                            imap_port,
+                            &email_clone,
+                            &pwd_clone,
+                            None,
+                            &cancel_flag_c,
+                            |folders, batch_headers, remaining, has_more| {
+                                if first_batch_emitted {
+                                    let payload = serde_json::json!({
+                                        "account_id": acct_id_c,
+                                        "folders": folders,
+                                        "messages": batch_headers,
+                                        "remaining_count": remaining,
+                                        "has_more": has_more,
+                                    });
+                                    let evt = EventEnvelope::new("folder.synced", Some(req_id_c.clone()))
+                                        .with_account_id(acct_id_c.clone())
+                                        .with_payload(payload);
+                                    eq_c.push(evt);
+                                } else {
+                                    first_batch_emitted = true;
+                                }
+                                Ok(())
+                            },
+                        )
                     })
                     .await;
 
@@ -2312,20 +2422,42 @@ impl EasyMailCore {
                             };
                             accounts_map.lock().unwrap().insert(id.clone(), item.clone());
 
+                            // Emit initial batch of up to 250 with account.created
+                            let first_batch: Vec<FetchedHeader> = sync_res.headers.iter().take(250).cloned().collect();
+                            let remaining = sync_res.headers.len().saturating_sub(first_batch.len());
+                            let has_more = remaining > 0;
+
                             let payload = serde_json::json!({
                                 "id": id,
                                 "email_address": email,
                                 "display_name": name,
                                 "provider": provider,
                                 "folders": sync_res.folders,
-                                "messages": sync_res.headers,
-                                "remaining_count": sync_res.remaining_count,
-                                "has_more": sync_res.has_more,
+                                "messages": first_batch,
+                                "remaining_count": remaining,
+                                "has_more": has_more,
                                 "status": "active"
                             });
                             let evt = EventEnvelope::new("account.created", Some(request_id_task.clone()))
                                 .with_payload(payload);
                             event_queue.push(evt);
+
+                            // If there are more messages beyond the first 250 from the full sync, emit them in 250 chunks
+                            if sync_res.headers.len() > 250 {
+                                for chunk in sync_res.headers[250..].chunks(250) {
+                                    let p = serde_json::json!({
+                                        "account_id": id,
+                                        "folders": sync_res.folders,
+                                        "messages": chunk,
+                                        "remaining_count": 0,
+                                        "has_more": false,
+                                    });
+                                    let evt = EventEnvelope::new("folder.synced", Some(request_id_task.clone()))
+                                        .with_account_id(id.clone())
+                                        .with_payload(p);
+                                    event_queue.push(evt);
+                                }
+                            }
                         }
                         Ok(Err(err)) => {
                             let err_payload = serde_json::json!({
