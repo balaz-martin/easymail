@@ -25,7 +25,6 @@ from easymail.ui.account_wizard import (
     AddAccountDialog,
     delete_gui_session,
     get_gui_session_path,
-    save_gui_session,
 )
 from easymail.ui.composer_window import (
     MessageComposerWindow,
@@ -55,6 +54,62 @@ def load_gui_session() -> Optional[Dict[str, Any]]:
     except Exception:
         pass
     return None
+
+
+def save_gui_session(credentials: Dict[str, Any]) -> None:
+    """Save active account credentials dictionary to gui_session.json preserving existing password."""
+    try:
+        path = get_gui_session_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        existing: Dict[str, Any] = {}
+        if path.exists():
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    content = json.load(f)
+                    if isinstance(content, dict):
+                        existing = content
+            except Exception:
+                existing = {}
+
+        data_to_save = dict(credentials)
+
+        # Protect password: if data does not contain a non-empty password, preserve existing
+        new_pwd = data_to_save.get("password") or data_to_save.get("credential")
+        if not new_pwd or not str(new_pwd).strip():
+            existing_pwd = existing.get("password") or existing.get("credential")
+            if existing_pwd and str(existing_pwd).strip():
+                data_to_save["password"] = str(existing_pwd).strip()
+
+        # Normalize email address fields
+        email_val = (
+            data_to_save.get("email_address")
+            or data_to_save.get("email")
+            or existing.get("email_address")
+            or existing.get("email")
+            or ""
+        ).strip()
+        if email_val:
+            data_to_save.setdefault("email_address", email_val)
+            data_to_save.setdefault("email", email_val)
+
+        # Ensure exact wizard structure keys
+        data_to_save.setdefault("id", existing.get("id") or f"acc:{email_val.lower()}")
+        data_to_save.setdefault("display_name", existing.get("display_name") or email_val)
+        data_to_save.setdefault("provider", existing.get("provider", "seznam"))
+        data_to_save.setdefault("imap_host", existing.get("imap_host", "imap.seznam.cz"))
+        data_to_save.setdefault("imap_port", existing.get("imap_port", 993))
+        data_to_save.setdefault("imap_tls", existing.get("imap_tls", "ssl_tls"))
+        data_to_save.setdefault("smtp_host", existing.get("smtp_host", "smtp.seznam.cz"))
+        data_to_save.setdefault("smtp_port", existing.get("smtp_port", 465))
+        data_to_save.setdefault("smtp_tls", existing.get("smtp_tls", "ssl_tls"))
+        data_to_save.setdefault("use_tls", existing.get("use_tls", True))
+        data_to_save.setdefault("auth_method", existing.get("auth_method", "password"))
+
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data_to_save, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
 
 
 class VirtualMessageListCtrl(wx.ListCtrl):
@@ -272,57 +327,56 @@ class EasyMailMainWindow(wx.Frame):
             "smtp_host": sess.get("smtp_host", "smtp.seznam.cz"),
             "smtp_port": sess.get("smtp_port", 465),
             "smtp_tls": "ssl_tls" if sess.get("use_tls", True) else "none",
+            "use_tls": sess.get("use_tls", True),
             "auth_method": sess.get("auth_method", "password"),
         }
 
-        # Persist password to core and keyring
+        # Step a: Persist password to core and keyring
         if pwd:
             self._persist_account_password(acct_id, email_addr, pwd)
 
-        # Register or update account in core
+        # Step b: Send full payload to core (both create and update so core guarantees password in memory)
         if self.core:
             try:
                 self.core.execute("account.create", json.dumps(account_payload))
-            except Exception:
-                try:
-                    self.core.execute("account.update", json.dumps(account_payload))
-                except Exception:
-                    pass
+            except Exception as e_create:
+                self.SetStatusText(f"Informace: Účet již existuje nebo create: {e_create}", 0)
 
-        # Add account to UI folder tree
-        acct_node = self._add_account_to_tree(account_payload)
+            try:
+                self.core.execute("account.update", json.dumps(account_payload))
+            except Exception as e_update:
+                self.SetStatusText(f"Chyba při aktualizaci účtu: {e_update}", 0)
 
-        # Select INBOX in folder tree
-        first_inbox_item = None
-        if acct_node:
-            child, cookie = self.tree_folders.GetFirstChild(acct_node)
-            while child.IsOk():
-                txt = self.tree_folders.GetItemText(child)
-                if "Doručená pošta" in txt:
-                    first_inbox_item = child
-                    break
-                child, cookie = self.tree_folders.GetNextChild(acct_node, cookie)
-
-        if first_inbox_item:
-            self.tree_folders.SelectItem(first_inbox_item)
-
-        # Preload cached messages from local SQLite storage immediately
+        # Step c: Run the exact same flow as show_account_wizard
+        self.refresh_accounts_and_state()
         self._load_cached_messages_sync()
-
-        # Start IMAP sync
         self.on_action("sync.all")
+
+        # Select INBOX in folder tree if available
+        if self.accounts:
+            root_child, cookie = self.tree_folders.GetFirstChild(self.tree_root)
+            while root_child.IsOk():
+                child, c_cookie = self.tree_folders.GetFirstChild(root_child)
+                while child.IsOk():
+                    txt = self.tree_folders.GetItemText(child)
+                    if "Doručená pošta" in txt:
+                        self.tree_folders.SelectItem(child)
+                        break
+                    child, c_cookie = self.tree_folders.GetNextChild(root_child, c_cookie)
+                root_child, cookie = self.tree_folders.GetNextChild(self.tree_root, cookie)
+
         return True
 
     def _load_initial_state(self) -> None:
         """Query existing accounts from session or core, verify password, load cached messages and start sync."""
         # 1. First priority: Check guaranteed saved gui_session.json
         saved_sess = load_gui_session()
-        if saved_sess:
+        if saved_sess and (saved_sess.get("password") or "").strip():
             try:
-                self._apply_saved_session(saved_sess)
-                return
-            except Exception:
-                pass
+                if self._apply_saved_session(saved_sess):
+                    return
+            except Exception as ex:
+                self.SetStatusText(f"Chyba při načítání uložené relace: {ex}", 0)
 
         if not self.core:
             return
@@ -359,7 +413,7 @@ class EasyMailMainWindow(wx.Frame):
                         save_gui_session(acct)
 
                     # Find Inbox node to select it by default
-                    if acct_node and not first_inbox_item:
+                    if acct_node and acct_node.IsOk() and not first_inbox_item:
                         child, cookie = self.tree_folders.GetFirstChild(acct_node)
                         while child.IsOk():
                             txt = self.tree_folders.GetItemText(child)
@@ -388,22 +442,45 @@ class EasyMailMainWindow(wx.Frame):
             wx.CallAfter(self.show_account_wizard)
 
     def _load_cached_messages_sync(self) -> None:
-        """Immediately load messages from SQLite for INBOX on startup without waiting for thread."""
+        """Immediately load messages from SQLite for INBOX on startup trying INBOX, Doručená pošta and acct:INBOX."""
         if not self.core:
             return
-        try:
-            raw_msgs = None
-            if hasattr(self.core, "list_messages"):
-                raw_msgs = self.core.list_messages("INBOX", 100000)
-            else:
-                raw_msgs = self.core.query("message.list", json.dumps({"folder_id": "INBOX", "limit": 100000}))
 
-            parsed = json.loads(raw_msgs) if isinstance(raw_msgs, str) else raw_msgs
-            if isinstance(parsed, list) and parsed:
-                self._merge_incoming_messages(parsed)
-                self.SetStatusText(f"Doručená pošta: {len(self.messages)} zpráv", 0)
-        except Exception:
-            pass
+        candidates: List[str] = ["INBOX", "Doručená pošta"]
+        for acct in self.accounts:
+            acct_id = acct.get("id") or ""
+            if acct_id:
+                candidates.append(f"{acct_id}:INBOX")
+
+        loaded_msgs: Optional[List[Dict[str, Any]]] = None
+
+        for folder_target in candidates:
+            try:
+                raw_msgs = None
+                if hasattr(self.core, "list_messages"):
+                    raw_msgs = self.core.list_messages(folder_target, 100000)
+                else:
+                    raw_msgs = self.core.query(
+                        "message.list",
+                        json.dumps({"folder_id": folder_target, "limit": 100000}),
+                    )
+
+                parsed = json.loads(raw_msgs) if isinstance(raw_msgs, str) else raw_msgs
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    loaded_msgs = parsed
+                    self._current_folder_id = folder_target
+                    break
+            except Exception:
+                continue
+
+        if loaded_msgs is not None:
+            self._merge_incoming_messages(loaded_msgs)
+            self._populate_message_list()
+            self.SetStatusText(f"Doručená pošta: {len(self.messages)} zpráv", 0)
+        else:
+            self._populate_message_list()
+            if not self.messages:
+                self.SetStatusText("Doručená pošta: 0 zpráv", 0)
 
     def refresh_accounts_and_state(self) -> None:
         """Reload accounts and message lists after changes in Account Manager."""
@@ -814,11 +891,25 @@ class EasyMailMainWindow(wx.Frame):
         acct_id = account_data.get("id")
         email_addr = account_data.get("email_address", "").strip().lower()
 
+        # Check if already present in self.accounts
         for existing in self.accounts:
             if (acct_id and existing.get("id") == acct_id) or (
                 email_addr and existing.get("email_address", "").strip().lower() == email_addr
             ):
                 existing.update(account_data)
+
+                # Find and return the actual account TreeItemId node instead of self.tree_root
+                child, cookie = self.tree_folders.GetFirstChild(self.tree_root)
+                while child.IsOk():
+                    display_text = self.tree_folders.GetItemText(child)
+                    if (
+                        display_text == (account_data.get("display_name") or "")
+                        or display_text == (account_data.get("email_address") or "")
+                        or display_text == (existing.get("display_name") or "")
+                        or display_text == (existing.get("email_address") or "")
+                    ):
+                        return child
+                    child, cookie = self.tree_folders.GetNextChild(self.tree_root, cookie)
                 return self.tree_root
 
         self.accounts.append(account_data)
