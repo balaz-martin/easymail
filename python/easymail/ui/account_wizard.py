@@ -150,11 +150,25 @@ class AddAccountDialog(wx.Dialog):
 
     def _prefill_data(self, data: Dict[str, Any]) -> None:
         self.txt_name.SetValue(data.get("display_name", ""))
-        self.txt_email.SetValue(data.get("email_address", ""))
+        email = data.get("email_address", "")
+        self.txt_email.SetValue(email)
         if data.get("provider") == "seznam":
             self.choice_provider.SetSelection(0)
         else:
             self.choice_provider.SetSelection(1)
+
+        # If existing password exists in secret store, prefill for seamless editing
+        acct_id = data.get("id") or ""
+        pwd = data.get("password") or ""
+        if not pwd and self.core and hasattr(self.core, "get_account_password"):
+            try:
+                pwd = (self.core.get_account_password(acct_id) if acct_id else None) or (
+                    self.core.get_account_password(email) if email else None
+                ) or ""
+            except Exception:
+                pwd = ""
+        if pwd:
+            self.txt_pwd.SetValue(pwd)
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         if event.GetKeyCode() == wx.WXK_ESCAPE:

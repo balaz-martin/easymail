@@ -113,29 +113,139 @@ class EasyMailMainWindow(wx.Frame):
 
         self.Bind(wx.EVT_CLOSE, self.on_close)
 
+    def _get_account_password(self, account: Dict[str, Any]) -> Optional[str]:
+        """Try retrieving stored password from core or keyring for an account."""
+        if not self.core:
+            return None
+
+        acct_id = account.get("id") or ""
+        email = account.get("email_address") or ""
+
+        # 1. Direct core.get_account_password method
+        if hasattr(self.core, "get_account_password"):
+            if acct_id:
+                try:
+                    pwd = self.core.get_account_password(acct_id)
+                    if pwd:
+                        return pwd
+                except Exception:
+                    pass
+            if email:
+                try:
+                    pwd = self.core.get_account_password(email)
+                    if pwd:
+                        return pwd
+                except Exception:
+                    pass
+
+        # 2. Keyring fallback
+        try:
+            import keyring
+            if email:
+                pwd = keyring.get_password("EasyMail", email)
+                if pwd:
+                    return pwd
+            if acct_id:
+                pwd = keyring.get_password("EasyMail", acct_id)
+                if pwd:
+                    return pwd
+        except Exception:
+            pass
+
+        return None
+
+    def _persist_account_password(self, account_id: str, email: str, password: str) -> None:
+        """Persistently save password into EasyMailCore secret store and keyring."""
+        if not password or not self.core:
+            return
+
+        # 1. Direct core helper if present
+        if hasattr(self.core, "save_account_password"):
+            try:
+                self.core.save_account_password(account_id, password)
+            except Exception:
+                pass
+            if email and email != account_id:
+                try:
+                    self.core.save_account_password(email, password)
+                except Exception:
+                    pass
+
+        # 2. Secret store helper if present
+        if hasattr(self.core, "store_secret"):
+            try:
+                key = f"easymail:account:{account_id}:credential"
+                self.core.store_secret(key, password.encode("utf-8"))
+            except Exception:
+                pass
+            if email and email != account_id:
+                try:
+                    key_email = f"easymail:account:{email.strip().lower()}:credential"
+                    self.core.store_secret(key_email, password.encode("utf-8"))
+                except Exception:
+                    pass
+
+        # 3. Core command execution
+        try:
+            self.core.execute(
+                "account.save_password",
+                json.dumps({"account_id": account_id, "email": email, "password": password}),
+            )
+        except Exception:
+            pass
+
+        # 4. Keyring persistence fallback
+        try:
+            import keyring
+            if email:
+                keyring.set_password("EasyMail", email, password)
+            if account_id:
+                keyring.set_password("EasyMail", account_id, password)
+        except Exception:
+            pass
+
     def _load_initial_state(self) -> None:
-        """Query existing accounts from core, load cached messages and start sync (§3.2, §6)."""
+        """Query existing accounts from core, verify password, load cached messages and start sync."""
         if not self.core:
             return
         try:
-            raw_accs = self.core.query("account.list", None)
-            parsed = json.loads(raw_accs) if isinstance(raw_accs, str) else raw_accs
+            parsed = None
+            if hasattr(self.core, "list_accounts"):
+                try:
+                    raw_accs = self.core.list_accounts()
+                    parsed = json.loads(raw_accs) if isinstance(raw_accs, str) else raw_accs
+                except Exception:
+                    parsed = None
+
+            if not parsed:
+                raw_accs = self.core.query("account.list", None)
+                parsed = json.loads(raw_accs) if isinstance(raw_accs, str) else raw_accs
+
+            has_valid_account = False
             if isinstance(parsed, list) and len(parsed) > 0:
                 self.accounts = []
                 self.tree_folders.DeleteChildren(self.tree_root)
                 for acct in parsed:
                     self._add_account_to_tree(acct)
+                    pwd = self._get_account_password(acct)
+                    if pwd:
+                        acct["password"] = pwd
+                        has_valid_account = True
 
-                # Preload cached messages from local storage in background worker thread
+                # Preload cached messages from local SQLite storage immediately
                 self._trigger_background_list_messages()
 
-                # Automatically trigger background IMAP resumable sync without asking user
-                self.on_action("sync.all")
+                if has_valid_account:
+                    # Automatically trigger background IMAP resumable sync using saved password
+                    self.on_action("sync.all")
+                else:
+                    # Account exists but password is truly missing: prompt to enter credentials
+                    wx.CallAfter(self.show_account_wizard)
             else:
                 # No accounts saved in persistent storage: show Add Account wizard
                 wx.CallAfter(self.show_account_wizard)
         except Exception:
-            pass
+            wx.CallAfter(self.show_account_wizard)
 
     def _init_layout(self) -> None:
         """Create the three primary panes with accessibility attributes (§10.1)."""
@@ -999,7 +1109,7 @@ class EasyMailMainWindow(wx.Frame):
             if attachments is not None:
                 self._update_preview_attachments(attachments)
 
-    def _update_preview_attachments(self, attachments: List[Dict[str, Any]]) -> None:
+    def _update_preview_attachments(self, attachments: List[Dict[str, Any]] | None) -> None:
         """Show or hide attachment box in preview pane with Czech labels."""
         self.preview_attachments = attachments or []
         self.list_preview_att.Clear()
@@ -1180,7 +1290,16 @@ class EasyMailMainWindow(wx.Frame):
         try:
             if dlg.ShowModal() == wx.ID_OK and dlg.account_data:
                 data = dlg.account_data
-                self.SetStatusText(f"Ověřuji a připojuji účet {data['email_address']}...", 0)
+                account_id = data.get("id") or f"acc:{data['email_address'].strip().lower()}"
+                email_addr = data.get("email_address", "").strip()
+                password = data.get("password", "")
+
+                self.SetStatusText(f"Ověřuji a připojuji účet {email_addr}...", 0)
+
+                # Persist credentials securely
+                if password:
+                    self._persist_account_password(account_id, email_addr, password)
+
                 if self.core:
                     try:
                         self.core.execute("account.create", json.dumps(data))
@@ -1192,7 +1311,7 @@ class EasyMailMainWindow(wx.Frame):
                         )
                 else:
                     self._add_account_to_tree(data)
-                    self.SetStatusText(f"Účet {data['email_address']} byl přidán (offline režim)", 0)
+                    self.SetStatusText(f"Účet {email_addr} byl přidán (offline režim)", 0)
         finally:
             dlg.Destroy()
 
