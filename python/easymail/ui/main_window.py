@@ -76,16 +76,31 @@ class EasyMailMainWindow(wx.Frame):
         self.Bind(wx.EVT_CLOSE, self.on_close)
 
     def _load_initial_state(self) -> None:
-        """Query existing accounts from core and start synchronization (§3.2, §6)."""
+        """Query existing accounts from core, load cached messages and start sync (§3.2, §6)."""
         if not self.core:
             return
         try:
             raw_accs = self.core.query("account.list", None)
             parsed = json.loads(raw_accs) if isinstance(raw_accs, str) else raw_accs
-            if isinstance(parsed, list) and parsed:
+            if isinstance(parsed, list) and len(parsed) > 0:
                 for acct in parsed:
                     self._add_account_to_tree(acct)
+
+                # Preload cached messages from local SQLite storage
+                try:
+                    raw_msgs = self.core.query("message.list", json.dumps({"folder_id": "INBOX", "limit": 0}))
+                    cached = json.loads(raw_msgs) if isinstance(raw_msgs, str) else raw_msgs
+                    if isinstance(cached, list) and cached:
+                        self._merge_incoming_messages(cached)
+                        self.SetStatusText(f"Načteno {len(self.messages)} uložených zpráv (offline)", 0)
+                except Exception:
+                    pass
+
+                # Automatically trigger background IMAP sync using persisted credentials
                 self.on_action("sync.all")
+            else:
+                # No accounts saved: automatically display Add Account dialog
+                wx.CallAfter(self.show_account_wizard)
         except Exception:
             pass
 
