@@ -311,6 +311,30 @@ impl<'a> MessageRepository<'a> {
         Ok(uids)
     }
 
+    /// Retrieve all stored UIDs for an account and folder as a vector.
+    pub fn get_all_uids(&self, account_id: &str, folder_id: &str) -> CoreResult<Vec<u32>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT uid FROM messages
+                 WHERE (account_id = ?1 OR ?1 = '') AND folder_id = ?2
+                 ORDER BY uid DESC;",
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+
+        let rows = stmt
+            .query_map(params![account_id, folder_id], |row| row.get::<_, u32>(0))
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+
+        let mut uids = Vec::new();
+        for u in rows {
+            if let Ok(uid) = u {
+                uids.push(uid);
+            }
+        }
+        Ok(uids)
+    }
+
     /// List messages in a folder ordered by date and UID descending without truncation.
     pub fn list_by_folder(&self, folder_id: &str, limit: usize) -> CoreResult<Vec<MessageRecord>> {
         let mut list = Vec::new();
