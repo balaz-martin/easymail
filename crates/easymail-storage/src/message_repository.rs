@@ -272,82 +272,54 @@ impl<'a> MessageRepository<'a> {
         Ok(uids)
     }
 
-    /// List messages in a folder ordered by UID descending.
-    /// When limit is 0, all stored messages for the folder are returned without truncation.
+    /// List messages in a folder ordered by UID descending without truncation.
     pub fn list_by_folder(&self, folder_id: &str, limit: usize) -> CoreResult<Vec<MessageRecord>> {
         let mut list = Vec::new();
-        if limit == 0 {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, account_id, folder_id, uidvalidity, uid,
-                            message_id, envelope, date, size, flags,
-                            body_cache_state, created_at, updated_at
-                     FROM messages WHERE folder_id = ?1 ORDER BY uid DESC;",
-                )
-                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
-
-            let rows = stmt
-                .query_map(params![folder_id], |row| {
-                    Ok(MessageRecord {
-                        id: row.get(0)?,
-                        account_id: row.get(1)?,
-                        folder_id: row.get(2)?,
-                        uidvalidity: row.get(3)?,
-                        uid: row.get(4)?,
-                        message_id: row.get(5)?,
-                        envelope: row.get(6)?,
-                        date: row.get(7)?,
-                        size: row.get(8)?,
-                        flags: row.get(9)?,
-                        body_cache_state: row.get(10)?,
-                        created_at: row.get(11)?,
-                        updated_at: row.get(12)?,
-                    })
-                })
-                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
-
-            for m in rows {
-                list.push(
-                    m.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.read_failed"))?,
-                );
-            }
+        let query = if limit == 0 {
+            "SELECT id, account_id, folder_id, uidvalidity, uid,
+                    message_id, envelope, date, size, flags,
+                    body_cache_state, created_at, updated_at
+             FROM messages WHERE folder_id = ?1 ORDER BY uid DESC;".to_string()
         } else {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, account_id, folder_id, uidvalidity, uid,
-                            message_id, envelope, date, size, flags,
-                            body_cache_state, created_at, updated_at
-                     FROM messages WHERE folder_id = ?1 ORDER BY uid DESC LIMIT ?2;",
-                )
-                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+            // Keep limit parameter support for targeted queries, returning newest first
+            format!(
+                "SELECT id, account_id, folder_id, uidvalidity, uid,
+                        message_id, envelope, date, size, flags,
+                        body_cache_state, created_at, updated_at
+                 FROM messages WHERE folder_id = ?1 ORDER BY uid DESC LIMIT {};",
+                limit
+            )
+        };
 
-            let rows = stmt
-                .query_map(params![folder_id, limit as i64], |row| {
-                    Ok(MessageRecord {
-                        id: row.get(0)?,
-                        account_id: row.get(1)?,
-                        folder_id: row.get(2)?,
-                        uidvalidity: row.get(3)?,
-                        uid: row.get(4)?,
-                        message_id: row.get(5)?,
-                        envelope: row.get(6)?,
-                        date: row.get(7)?,
-                        size: row.get(8)?,
-                        flags: row.get(9)?,
-                        body_cache_state: row.get(10)?,
-                        created_at: row.get(11)?,
-                        updated_at: row.get(12)?,
-                    })
+        let mut stmt = self
+            .conn
+            .prepare(&query)
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+
+        let rows = stmt
+            .query_map(params![folder_id], |row| {
+                Ok(MessageRecord {
+                    id: row.get(0)?,
+                    account_id: row.get(1)?,
+                    folder_id: row.get(2)?,
+                    uidvalidity: row.get(3)?,
+                    uid: row.get(4)?,
+                    message_id: row.get(5)?,
+                    envelope: row.get(6)?,
+                    date: row.get(7)?,
+                    size: row.get(8)?,
+                    flags: row.get(9)?,
+                    body_cache_state: row.get(10)?,
+                    created_at: row.get(11)?,
+                    updated_at: row.get(12)?,
                 })
-                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+            })
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
 
-            for m in rows {
-                list.push(
-                    m.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.read_failed"))?,
-                );
-            }
+        for m in rows {
+            list.push(
+                m.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.read_failed"))?,
+            );
         }
         Ok(list)
     }

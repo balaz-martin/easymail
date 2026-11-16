@@ -786,69 +786,128 @@ pub fn decode_html_entities(input: &str) -> String {
     out
 }
 
-/// Robust recursive MIME parser for RFC 5322 payloads with guaranteed non-empty fallback (§9.1, §9.2).
-pub fn parse_raw_mime(raw_email: &str) -> ParsedMessage {
-    let mut parsed = parse_mime_part(raw_email, 0);
+/// Recursively collect text/plain, text/html, and attachments from parsed mail part using mailparse.
+fn extract_mail_part_recursive(
+    part: &mailparse::ParsedMail,
+    text_plain: &mut String,
+    text_html: &mut Option<String>,
+    attachments: &mut Vec<AttachmentMetadata>,
+    has_remote_images: &mut bool,
+    depth: usize,
+) {
+    if depth > MAX_MIME_DEPTH {
+        return;
+    }
 
-    // CRITICAL FALLBACK: If MIME parser extracted an empty body from non-empty raw input,
-    // split by header boundary and extract body directly.
+    let c_type = part.ctype.mimetype.to_lowercase();
+    let c_disp = part.get_content_disposition();
+    let is_attachment = c_disp.disposition == mailparse::DispositionType::Attachment
+        || c_disp.params.contains_key("filename")
+        || part.ctype.params.contains_key("name");
+
+    if is_attachment {
+        let filename = c_disp
+            .params
+            .get("filename")
+            .or_else(|| part.ctype.params.get("name"))
+            .map(|s| clean_header_value(s))
+            .unwrap_or_else(|| "priloha.dat".to_string());
+
+        let raw_data = part.get_body_raw().unwrap_or_default();
+        let size = raw_data.len();
+        attachments.push(AttachmentMetadata {
+            mime_part_id: format!("{}", depth),
+            filename,
+            content_type: c_type,
+            size,
+            is_inline: c_disp.disposition == mailparse::DispositionType::Inline,
+            data: raw_data,
+        });
+        return;
+    }
+
+    if part.subparts.is_empty() {
+        // Leaf body part
+        let raw_body = part.get_body_raw().unwrap_or_default();
+        let declared_charset = part.ctype.params.get("charset").map(|s| s.as_str());
+        let decoded_str = decode_bytes_with_charset(&raw_body, declared_charset);
+
+        if c_type.contains("text/plain") {
+            if !text_plain.is_empty() {
+                text_plain.push_str("\n\n");
+            }
+            text_plain.push_str(&decoded_str);
+        } else if c_type.contains("text/html") {
+            let (sanitized, remote_imgs) = sanitize_html(&decoded_str);
+            if remote_imgs {
+                *has_remote_images = true;
+            }
+            if text_html.is_none() {
+                *text_html = Some(sanitized);
+            }
+        }
+    } else {
+        for sub in &part.subparts {
+            extract_mail_part_recursive(
+                sub,
+                text_plain,
+                text_html,
+                attachments,
+                has_remote_images,
+                depth + 1,
+            );
+        }
+    }
+}
+
+/// Robust recursive MIME parser for RFC 5322 payloads using mailparse with Czech Windows-1250 fallback (§9.1, §9.2).
+pub fn parse_raw_mime(raw_email: &str) -> ParsedMessage {
+    let bytes = raw_email.as_bytes();
+    if let Ok(parsed_mail) = mailparse::parse_mail(bytes) {
+        let mut text_plain = String::new();
+        let mut text_html = None;
+        let mut attachments = Vec::new();
+        let mut has_remote_images = false;
+
+        extract_mail_part_recursive(
+            &parsed_mail,
+            &mut text_plain,
+            &mut text_html,
+            &mut attachments,
+            &mut has_remote_images,
+            0,
+        );
+
+        let is_html_only = text_plain.trim().is_empty() && text_html.is_some();
+        if text_plain.trim().is_empty() {
+            if let Some(ref html_content) = text_html {
+                text_plain = html_to_plain_text(html_content);
+            }
+        }
+
+        if !text_plain.trim().is_empty() || !attachments.is_empty() {
+            return ParsedMessage {
+                text_body: text_plain,
+                html_body_sanitized: text_html,
+                attachments,
+                has_remote_images,
+                is_html_only,
+            };
+        }
+    }
+
+    // Fallback to internal part parser
+    let mut parsed = parse_mime_part(raw_email, 0);
     if parsed.text_body.trim().is_empty() && !raw_email.trim().is_empty() {
-        let (headers, body_section) = if let Some(sep) = raw_email.find("\r\n\r\n") {
+        let (_headers, body_section) = if let Some(sep) = raw_email.find("\r\n\r\n") {
             (&raw_email[..sep], &raw_email[sep + 4..])
         } else if let Some(sep) = raw_email.find("\n\n") {
             (&raw_email[..sep], &raw_email[sep + 2..])
         } else {
             ("", raw_email)
         };
-
-        if !body_section.trim().is_empty() {
-            let mut enc = "7bit";
-            let mut charset = "utf-8";
-            let mut is_html = false;
-
-            for line in headers.lines() {
-                let l_low = line.to_lowercase();
-                if l_low.starts_with("content-transfer-encoding:") {
-                    if l_low.contains("base64") {
-                        enc = "base64";
-                    } else if l_low.contains("quoted-printable") {
-                        enc = "quoted-printable";
-                    }
-                } else if l_low.starts_with("content-type:") {
-                    if l_low.contains("text/html") {
-                        is_html = true;
-                    }
-                    if let Some(cs_pos) = l_low.find("charset=") {
-                        let sub = &line[cs_pos + 8..];
-                        charset = sub.trim_matches('"').split(';').next().unwrap_or("utf-8").trim_matches('"');
-                    }
-                }
-            }
-
-            let raw_bytes = if enc == "base64" {
-                decode_base64_safely(body_section)
-            } else if enc == "quoted-printable" {
-                decode_quoted_printable_bytes(body_section.as_bytes())
-            } else {
-                body_section.as_bytes().to_vec()
-            };
-
-            let decoded_text = decode_bytes_with_charset(&raw_bytes, Some(charset));
-            if is_html {
-                let (sanitized, remote_imgs) = sanitize_html(&decoded_text);
-                parsed.text_body = html_to_plain_text(&sanitized);
-                parsed.html_body_sanitized = Some(sanitized);
-                parsed.has_remote_images = remote_imgs;
-            } else {
-                parsed.text_body = decoded_text;
-            }
-
-            if parsed.text_body.trim().is_empty() {
-                parsed.text_body = body_section.trim().to_string();
-            }
-        }
+        parsed.text_body = decode_bytes_with_charset(body_section.as_bytes(), None);
     }
-
     parsed
 }
 

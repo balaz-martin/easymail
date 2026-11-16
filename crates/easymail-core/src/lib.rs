@@ -752,17 +752,18 @@ fn sync_imap_account_internal(
         }
     }
 
-    // Filter out UIDs already cached in local storage
+    // Subtract locally stored UIDs FIRST so we have the complete list of missing UIDs across the entire mailbox
     let mut missing_uids: Vec<u32> = if let Some(known) = known_uids {
         server_uids.into_iter().filter(|u| !known.contains(u)).collect()
     } else {
         server_uids
     };
 
-    // Sort missing UIDs from newest (highest UID) to oldest
+    // Sort missing UIDs descending (newest to oldest)
     missing_uids.sort_unstable_by(|a, b| b.cmp(a));
 
-    const MAX_SYNC_BATCH: usize = 200;
+    // Take up to 250 missing UIDs per sync pass
+    const MAX_SYNC_BATCH: usize = 250;
     let total_missing = missing_uids.len();
     let batch_uids: Vec<u32> = missing_uids.into_iter().take(MAX_SYNC_BATCH).collect();
     let remaining_count = total_missing.saturating_sub(batch_uids.len());
@@ -1128,12 +1129,13 @@ impl EasyMailCore {
     pub fn get_or_fetch_message_body(&self, message_id_or_uid: &str) -> Result<String, CoreError> {
         let msg_id = message_id_or_uid.trim();
 
-        // 1. Check in-memory parsed bodies cache, verifying it is clean without replacement characters or raw MIME headers
+        // Check in-memory parsed bodies cache: only return if clean, non-empty, and free of artifacts/corruptions
         {
             let cache = self.cached_bodies.lock().unwrap();
             if let Some(parsed) = cache.get(msg_id) {
                 let trimmed = parsed.text_body.trim();
                 let is_corrupt = trimmed.contains('\u{FFFD}')
+                    || trimmed.contains("=?")
                     || trimmed.contains("This is a multi-part message in MIME format")
                     || (trimmed.starts_with("Content-Type:") && trimmed.contains("boundary="));
                 if !trimmed.is_empty() && !is_corrupt {
