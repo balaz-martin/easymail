@@ -39,7 +39,17 @@ impl<'a> AccountRepository<'a> {
                     id, provider, display_name, email_address, status,
                     auth_method, imap_config, smtp_config, sync_preferences,
                     created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                ON CONFLICT(id) DO UPDATE SET
+                    provider = excluded.provider,
+                    display_name = excluded.display_name,
+                    email_address = excluded.email_address,
+                    status = excluded.status,
+                    auth_method = excluded.auth_method,
+                    imap_config = excluded.imap_config,
+                    smtp_config = excluded.smtp_config,
+                    sync_preferences = excluded.sync_preferences,
+                    updated_at = excluded.updated_at;",
                 params![
                     account.id,
                     account.provider,
