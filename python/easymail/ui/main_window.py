@@ -55,7 +55,6 @@ class EasyMailMainWindow(wx.Frame):
         self.open_readers: List[MessageReaderWindow] = []
         self.open_composers: List[MessageComposerWindow] = []
         self._current_selected_msg_id: Optional[str] = None
-        self._is_syncing_more: bool = False
 
         # Menu bar
         self.menu_bar = EasyMailMenuBar(self.registry, dispatcher=self.on_action)
@@ -271,18 +270,13 @@ class EasyMailMainWindow(wx.Frame):
 
             inbox_msgs = payload.get("messages", [])
             if inbox_msgs:
-                added_count = self._merge_incoming_messages(inbox_msgs)
+                self._merge_incoming_messages(inbox_msgs)
                 msg_count = len(self.messages)
-                if added_count > 0:
-                    self.SetStatusText(f"Synchronizováno: načteno {msg_count} zpráv...", 0)
-                    self._schedule_next_sync_batch()
-                else:
-                    self.SetStatusText(f"Přihlášení úspěšné – v této složce načteno {msg_count} zpráv", 0)
+                self.SetStatusText(f"Přihlášení úspěšné – načteno {msg_count} zpráv", 0)
             else:
                 self.SetStatusText(f"Účet {email_addr} byl úspěšně připojen a ověřen", 0)
 
         elif event_type in ("account.create_failed", "sync.failed", "sync.error"):
-            self._is_syncing_more = False
             reason = (
                 payload.get("error")
                 or payload.get("reason")
@@ -295,15 +289,15 @@ class EasyMailMainWindow(wx.Frame):
             wx.MessageBox(status_msg, "Chyba přihlášení nebo synchronizace", wx.OK | wx.ICON_ERROR, self)
 
         elif event_type == "folder.synced":
-            self._is_syncing_more = False
             synced_msgs = payload.get("messages", [])
-            added_count = self._merge_incoming_messages(synced_msgs) if synced_msgs else 0
+            if synced_msgs:
+                self._merge_incoming_messages(synced_msgs)
             msg_count = len(self.messages)
-            if added_count > 0:
-                self.SetStatusText(f"Synchronizováno: načteno {msg_count} zpráv...", 0)
-                self._schedule_next_sync_batch()
+            has_more = payload.get("has_more", False)
+            if has_more:
+                self.SetStatusText(f"Synchronizuji poštu... načteno {msg_count} zpráv", 0)
             else:
-                self.SetStatusText(f"Přihlášení úspěšné – v této složce načteno {msg_count} zpráv", 0)
+                self.SetStatusText(f"Synchronizace dokončena – načteno celkem {msg_count} zpráv", 0)
 
         elif event_type == "vcf.imported":
             count = payload.get("imported_count", 0)
@@ -464,23 +458,6 @@ class EasyMailMainWindow(wx.Frame):
             self._populate_message_list()
 
         return len(new_items)
-
-    def _schedule_next_sync_batch(self) -> None:
-        """Seamlessly trigger next sync batch after 1500 ms to fetch older messages."""
-        if self._is_syncing_more or not self.core:
-            return
-        self._is_syncing_more = True
-
-        def _delayed_sync():
-            if self.core:
-                try:
-                    self.core.execute("sync.all")
-                except Exception:
-                    self._is_syncing_more = False
-            else:
-                self._is_syncing_more = False
-
-        wx.CallLater(1500, _delayed_sync)
 
     def _populate_message_list(self, preferred_index: int = 0) -> None:
         count = len(self.messages)
@@ -1202,13 +1179,12 @@ class EasyMailMainWindow(wx.Frame):
         elif action_id == "tools.accounts":
             self.show_account_manager()
         elif action_id == "sync.all":
-            self._is_syncing_more = False
             if self.core:
                 try:
                     self.core.execute("sync.all")
                     msg_count = len(self.messages)
                     self.SetStatusText(
-                        f"Přihlášení úspěšné – v této složce načteno {msg_count} zpráv (stahuji další dávku)...", 0
+                        f"Probíhá synchronizace zpráv... (zatím načteno {msg_count} zpráv)", 0
                     )
                 except Exception as e:
                     err_text = f"Chyba přihlášení nebo synchronizace: {e}"

@@ -2380,21 +2380,17 @@ impl EasyMailCore {
                             None,
                             &cancel_flag_c,
                             |folders, batch_headers, remaining, has_more| {
-                                if first_batch_emitted {
-                                    let payload = serde_json::json!({
-                                        "account_id": acct_id_c,
-                                        "folders": folders,
-                                        "messages": batch_headers,
-                                        "remaining_count": remaining,
-                                        "has_more": has_more,
-                                    });
-                                    let evt = EventEnvelope::new("folder.synced", Some(req_id_c.clone()))
-                                        .with_account_id(acct_id_c.clone())
-                                        .with_payload(payload);
-                                    eq_c.push(evt);
-                                } else {
-                                    first_batch_emitted = true;
-                                }
+                                let payload = serde_json::json!({
+                                    "account_id": acct_id_c,
+                                    "folders": folders,
+                                    "messages": batch_headers,
+                                    "remaining_count": remaining,
+                                    "has_more": has_more,
+                                });
+                                let evt = EventEnvelope::new("folder.synced", Some(req_id_c.clone()))
+                                    .with_account_id(acct_id_c.clone())
+                                    .with_payload(payload);
+                                eq_c.push(evt);
                                 Ok(())
                             },
                         )
@@ -2422,42 +2418,21 @@ impl EasyMailCore {
                             };
                             accounts_map.lock().unwrap().insert(id.clone(), item.clone());
 
-                            // Emit initial batch of up to 250 with account.created
-                            let first_batch: Vec<FetchedHeader> = sync_res.headers.iter().take(250).cloned().collect();
-                            let remaining = sync_res.headers.len().saturating_sub(first_batch.len());
-                            let has_more = remaining > 0;
-
+                            // Emit account.created with all fetched messages to ensure unlimited list
                             let payload = serde_json::json!({
                                 "id": id,
                                 "email_address": email,
                                 "display_name": name,
                                 "provider": provider,
                                 "folders": sync_res.folders,
-                                "messages": first_batch,
-                                "remaining_count": remaining,
-                                "has_more": has_more,
+                                "messages": sync_res.headers,
+                                "remaining_count": 0,
+                                "has_more": false,
                                 "status": "active"
                             });
                             let evt = EventEnvelope::new("account.created", Some(request_id_task.clone()))
                                 .with_payload(payload);
                             event_queue.push(evt);
-
-                            // If there are more messages beyond the first 250 from the full sync, emit them in 250 chunks
-                            if sync_res.headers.len() > 250 {
-                                for chunk in sync_res.headers[250..].chunks(250) {
-                                    let p = serde_json::json!({
-                                        "account_id": id,
-                                        "folders": sync_res.folders,
-                                        "messages": chunk,
-                                        "remaining_count": 0,
-                                        "has_more": false,
-                                    });
-                                    let evt = EventEnvelope::new("folder.synced", Some(request_id_task.clone()))
-                                        .with_account_id(id.clone())
-                                        .with_payload(p);
-                                    event_queue.push(evt);
-                                }
-                            }
                         }
                         Ok(Err(err)) => {
                             let err_payload = serde_json::json!({
