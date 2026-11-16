@@ -1268,6 +1268,38 @@ impl EasyMailCore {
         Ok(())
     }
 
+    /// Delete account by ID and clean up credentials and associated in-memory records.
+    pub fn delete_account(&self, account_id: &str) -> CoreResult<()> {
+        let trimmed = account_id.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"));
+        }
+
+        let email_addr = {
+            let mut map = self.accounts.lock().unwrap();
+            map.remove(trimmed).map(|a| a.email_address)
+        };
+
+        let cred_key_id = account_credential_key(trimmed);
+        let _ = self.secret_store.delete(&cred_key_id);
+
+        if let Some(email) = email_addr {
+            let cred_key_email = account_credential_key(&email.to_ascii_lowercase());
+            let _ = self.secret_store.delete(&cred_key_email);
+        }
+
+        let evt = EventEnvelope::new("account.deleted", None)
+            .with_payload(serde_json::json!({ "id": trimmed, "status": "deleted" }));
+        self.event_queue.push(evt);
+
+        Ok(())
+    }
+
+    /// Alias for delete_account.
+    pub fn remove_account(&self, account_id: &str) -> CoreResult<()> {
+        self.delete_account(account_id)
+    }
+
     pub fn get_or_fetch_message_body(&self, message_id_or_uid: &str) -> Result<String, CoreError> {
         let msg_id = message_id_or_uid.trim();
 
@@ -2386,12 +2418,23 @@ impl EasyMailCore {
                     .unwrap_or("")
                     .to_string();
 
+                let email_lower = email.to_ascii_lowercase();
+
+                // Check if account already exists by lowercase email to deduplicate
+                let existing_id = {
+                    let map = accounts_map.lock().unwrap();
+                    map.values()
+                        .find(|a| a.email_address.to_ascii_lowercase() == email_lower)
+                        .map(|a| a.id.clone())
+                };
+
                 let id = params
                     .get("id")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string())
-                    .unwrap_or_else(|| deterministic_account_id(&email));
+                    .or(existing_id)
+                    .unwrap_or_else(|| deterministic_account_id(&email_lower));
 
                 let password = params
                     .get("password")
@@ -2428,7 +2471,7 @@ impl EasyMailCore {
                     .unwrap_or(465) as u16;
 
                 let cred_key_id = account_credential_key(&id);
-                let cred_key_email = account_credential_key(&email.to_ascii_lowercase());
+                let cred_key_email = account_credential_key(&email_lower);
 
                 let effective_password = if password.is_empty() {
                     secret_store
@@ -2619,7 +2662,7 @@ impl EasyMailCore {
                 return;
             }
 
-            if command_type == "account.delete" {
+            if command_type == "account.delete" || command_type == "account.remove" {
                 let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let email_addr = {
                     let mut map = accounts_map.lock().unwrap();
@@ -2969,6 +3012,11 @@ mod tests {
 
         let pwd_by_email = store.retrieve(&cred_key_email).unwrap();
         assert_eq!(pwd_by_email.map(|b| String::from_utf8(b).unwrap()), Some("SuperSecretPassword123".to_string()));
+
+        // Test delete_account
+        core.delete_account("acc-pers-1").unwrap();
+        assert!(core.get_account_password("acc-pers-1").is_none());
+        assert!(core.get_account_password("test@seznam.cz").is_none());
 
         core.shutdown(1000).unwrap();
     }

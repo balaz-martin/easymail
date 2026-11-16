@@ -24,6 +24,7 @@ use migrations::{
     SCHEMA_MIGRATIONS_DDL, SELECT_APPLIED_VERSIONS_SQL,
 };
 use rusqlite::{params, Connection, OpenFlags};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Key length expected for database encryption (256 bits).
@@ -189,6 +190,77 @@ impl Database {
         Ok(applied_count)
     }
 
+    /// Delete all duplicate account rows sharing the same lowercase email address,
+    /// keeping the oldest account record and cascading deletions.
+    pub fn deduplicate_accounts(&self) -> CoreResult<usize> {
+        let accounts = match self.accounts().list() {
+            Ok(accs) => accs,
+            Err(_) => return Ok(0),
+        };
+
+        let mut seen_emails = HashSet::new();
+        let mut ids_to_delete = Vec::new();
+
+        for acc in accounts {
+            let lower = acc.email_address.trim().to_ascii_lowercase();
+            if !seen_emails.insert(lower) {
+                ids_to_delete.push(acc.id);
+            }
+        }
+
+        let count = ids_to_delete.len();
+        for id in ids_to_delete {
+            let _ = self.delete_account(&id);
+        }
+
+        Ok(count)
+    }
+
+    /// Delete an account and all its associated data (messages, bodies, folders, drafts, outbox) completely.
+    pub fn delete_account(&self, account_id: &str) -> CoreResult<()> {
+        let trimmed_id = account_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"));
+        }
+
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.tx_failed"))?;
+
+        // Delete message bodies for all messages belonging to this account
+        let _ = tx.execute(
+            "DELETE FROM message_bodies WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1);",
+            params![trimmed_id],
+        );
+
+        // Delete messages
+        let _ = tx.execute("DELETE FROM messages WHERE account_id = ?1;", params![trimmed_id]);
+
+        // Delete folders
+        let _ = tx.execute("DELETE FROM folders WHERE account_id = ?1;", params![trimmed_id]);
+
+        // Delete drafts
+        let _ = tx.execute("DELETE FROM drafts WHERE account_id = ?1;", params![trimmed_id]);
+
+        // Delete outbox items
+        let _ = tx.execute("DELETE FROM outbox WHERE account_id = ?1;", params![trimmed_id]);
+
+        // Delete account record
+        let deleted = tx
+            .execute("DELETE FROM accounts WHERE id = ?1;", params![trimmed_id])
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.delete_failed"))?;
+
+        tx.commit()
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.commit_failed"))?;
+
+        if deleted == 0 {
+            return Err(CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"));
+        }
+
+        Ok(())
+    }
+
     /// Access the underlying connection reference.
     pub fn connection(&self) -> &Connection {
         &self.conn
@@ -239,6 +311,55 @@ mod tests {
 
         let reapplied = db.apply_migrations(migrations::MIGRATIONS).unwrap();
         assert_eq!(reapplied, 0);
+    }
+
+    #[test]
+    fn account_deduplication_and_delete_account() {
+        let key = generate_database_key();
+        let mut db = Database::open_in_memory(&key).unwrap();
+        db.apply_migrations(migrations::MIGRATIONS).unwrap();
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let acc1 = AccountRecord {
+            id: "a-1".to_string(),
+            provider: "seznam".to_string(),
+            display_name: "Original".to_string(),
+            email_address: "duplicate@example.com".to_string(),
+            status: "active".to_string(),
+            auth_method: "password".to_string(),
+            imap_config: "{}".to_string(),
+            smtp_config: "{}".to_string(),
+            sync_preferences: "{}".to_string(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let acc2 = AccountRecord {
+            id: "a-2".to_string(),
+            provider: "seznam".to_string(),
+            display_name: "Duplicate".to_string(),
+            email_address: "DUPLICATE@example.com".to_string(),
+            status: "active".to_string(),
+            auth_method: "password".to_string(),
+            imap_config: "{}".to_string(),
+            smtp_config: "{}".to_string(),
+            sync_preferences: "{}".to_string(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+
+        db.accounts().create(&acc1).unwrap();
+        db.accounts().create(&acc2).unwrap();
+        assert_eq!(db.accounts().list().unwrap().len(), 2);
+
+        let removed = db.deduplicate_accounts().unwrap();
+        assert_eq!(removed, 1);
+        let remaining = db.accounts().list().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "a-1");
+
+        // Delete account completely
+        db.delete_account("a-1").unwrap();
+        assert!(db.accounts().list().unwrap().is_empty());
     }
 
     #[test]

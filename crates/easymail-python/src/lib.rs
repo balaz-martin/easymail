@@ -115,6 +115,8 @@ impl EasyMailCorePy {
             if let Ok(key) = get_or_create_master_key(secret_store.as_ref()) {
                 if let Ok(mut db) = Database::open(db_path, &key) {
                     let _ = db.apply_migrations(easymail_storage::migrations::MIGRATIONS);
+                    let _ = db.deduplicate_accounts();
+
                     if let Ok(accounts) = db.accounts().list() {
                         for acc in accounts {
                             let imap_cfg: serde_json::Value =
@@ -160,6 +162,32 @@ impl EasyMailCorePy {
             }
         }
         self.inner.lock().unwrap().start().map_err(|e| core_error_to_pyerr(&e))
+    }
+
+    /// Delete account and clean up database, storage, passwords and core state.
+    pub fn delete_account(&self, py: Python<'_>, account_id: String) -> PyResult<bool> {
+        let acc_id = account_id.trim().to_string();
+        let db_opt = self.database.clone();
+
+        // 1. Delete from SQLite database
+        py.allow_threads(|| {
+            if let Ok(guard) = db_opt.lock() {
+                if let Some(ref db) = *guard {
+                    let _ = db.delete_account(&acc_id);
+                }
+            }
+        });
+
+        // 2. Delete from inner core and secret store
+        let inner_c = self.inner.clone();
+        let res = py.allow_threads(move || inner_c.lock().unwrap().delete_account(&acc_id));
+
+        res.map(|_| true).map_err(|e| core_error_to_pyerr(&e))
+    }
+
+    /// Alias for delete_account.
+    pub fn remove_account(&self, py: Python<'_>, account_id: String) -> PyResult<bool> {
+        self.delete_account(py, account_id)
     }
 
     /// Retrieve the stored password for an account by id or lowercase email.
@@ -326,10 +354,27 @@ impl EasyMailCorePy {
                     }
                     if evt.event_type == "account.created" {
                         let email = evt.payload.get("email_address").and_then(|v| v.as_str()).unwrap_or("");
-                        let id = evt.payload.get("id").and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| deterministic_account_id(email));
+                        let email_lower = email.to_ascii_lowercase();
+
+                        // Reuse existing account ID if this email already exists in DB
+                        let mut existing_id = None;
+                        if let Ok(records) = db.accounts().list() {
+                            for r in records {
+                                if r.email_address.to_ascii_lowercase() == email_lower {
+                                    existing_id = Some(r.id);
+                                    break;
+                                }
+                            }
+                        }
+
+                        let id = existing_id
+                            .or_else(|| {
+                                evt.payload.get("id").and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string())
+                            })
+                            .unwrap_or_else(|| deterministic_account_id(&email_lower));
+
                         let name = evt.payload.get("display_name").and_then(|v| v.as_str()).unwrap_or(email);
                         let provider = evt.payload.get("provider").and_then(|v| v.as_str()).unwrap_or("custom");
                         let imap_cfg_str = evt.payload.get("imap_config").map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string());
