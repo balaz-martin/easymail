@@ -1148,6 +1148,7 @@ pub struct EasyMailCore {
     outbox: Arc<Mutex<HashMap<String, OutboxItem>>>,
     contacts: Arc<Mutex<HashMap<String, ContactItem>>>,
     rules: Arc<Mutex<HashMap<String, RuleItem>>>,
+    #[allow(dead_code)]
     config: CoreConfig,
 }
 
@@ -2361,8 +2362,6 @@ impl EasyMailCore {
                     let eq_c = event_queue.clone();
                     let req_id_c = request_id_task.clone();
                     let acct_id_c = id.clone();
-                    let mut first_batch_emitted = false;
-
                     let test_res = tokio::task::spawn_blocking(move || {
                         let mut first_pass = true;
                         sync_imap_account_progressive(
