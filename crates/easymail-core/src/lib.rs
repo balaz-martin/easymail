@@ -18,7 +18,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use easymail_crypto::{
-    account_credential_key, create_default_secret_store, get_default_database_path, SecretStore,
+    account_credential_key, create_default_secret_store, deterministic_account_id,
+    deterministic_folder_id, get_default_database_path, SecretStore,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -1239,8 +1240,8 @@ impl EasyMailCore {
             }
         }
 
-        let parsed_uid = if let Some((_, u_str)) = msg_id.split_once(':') {
-            u_str.parse::<u32>().unwrap_or(0)
+        let parsed_uid = if let Some(last_colon) = msg_id.rfind(':') {
+            msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0)
         } else {
             msg_id.parse::<u32>().unwrap_or(0)
         };
@@ -1301,8 +1302,8 @@ impl EasyMailCore {
             }
         }
 
-        let parsed_uid = if let Some((_, u_str)) = msg_id.split_once(':') {
-            u_str.parse::<u32>().unwrap_or(0)
+        let parsed_uid = if let Some(last_colon) = msg_id.rfind(':') {
+            msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0)
         } else {
             msg_id.parse::<u32>().unwrap_or(0)
         };
@@ -2124,8 +2125,8 @@ impl EasyMailCore {
                 let folder = params.get("folder").and_then(|v| v.as_str()).unwrap_or("INBOX");
 
                 if uid == 0 {
-                    if let Some((_, u_str)) = msg_id.split_once(':') {
-                        uid = u_str.parse::<u32>().unwrap_or(0);
+                    if let Some(last_colon) = msg_id.rfind(':') {
+                        uid = msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0);
                     } else {
                         uid = msg_id.parse::<u32>().unwrap_or(0);
                     }
@@ -2332,17 +2333,19 @@ impl EasyMailCore {
             }
 
             if command_type == "account.create" {
-                let id = params
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| Uuid::new_v4().to_string());
                 let email = params
                     .get("email_address")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| deterministic_account_id(&email));
+
                 let password = params
                     .get("password")
                     .and_then(|v| v.as_str())
@@ -2713,8 +2716,8 @@ impl EasyMailCore {
 
     pub fn delete_message(&self, message_id: &str) -> CoreResult<()> {
         let msg_id = message_id.trim();
-        let uid = if let Some((_, u_str)) = msg_id.split_once(':') {
-            u_str.parse::<u32>().unwrap_or(0)
+        let uid = if let Some(last_colon) = msg_id.rfind(':') {
+            msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0)
         } else {
             msg_id.parse::<u32>().unwrap_or(0)
         };
@@ -2757,8 +2760,8 @@ impl EasyMailCore {
 
     pub fn mark_message_read(&self, message_id: &str, is_read: bool) -> CoreResult<()> {
         let msg_id = message_id.trim();
-        let uid = if let Some((_, u_str)) = msg_id.split_once(':') {
-            u_str.parse::<u32>().unwrap_or(0)
+        let uid = if let Some(last_colon) = msg_id.rfind(':') {
+            msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0)
         } else {
             msg_id.parse::<u32>().unwrap_or(0)
         };
@@ -2805,8 +2808,8 @@ impl EasyMailCore {
         for (id, parsed) in cache.iter() {
             let match_body = parsed.text_body.to_lowercase().contains(&q);
             if q.is_empty() || match_body {
-                let uid = if let Some((_, u_str)) = id.split_once(':') {
-                    u_str.parse::<u32>().unwrap_or(0)
+                let uid = if let Some(last_colon) = id.rfind(':') {
+                    id[last_colon + 1..].parse::<u32>().unwrap_or(0)
                 } else {
                     id.parse::<u32>().unwrap_or(0)
                 };

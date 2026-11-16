@@ -15,7 +15,6 @@ Accessibility:
 
 import re
 from typing import Any, Dict, Optional
-import uuid
 import wx
 
 
@@ -35,6 +34,11 @@ def is_valid_email(address: str) -> bool:
     """Validate email address format with a strict pattern (§27.1)."""
     pattern = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
     return bool(re.match(pattern, address.strip()))
+
+
+def deterministic_account_id(email: str) -> str:
+    """Compute deterministic account ID from lowercase email."""
+    return f"acc:{email.strip().lower()}"
 
 
 class AddAccountDialog(wx.Dialog):
@@ -195,7 +199,7 @@ class AddAccountDialog(wx.Dialog):
         account_id = (
             self.account_to_edit.get("id")
             if (self.account_to_edit and self.account_to_edit.get("id"))
-            else str(uuid.uuid4())
+            else deterministic_account_id(email)
         )
 
         self.account_data = {

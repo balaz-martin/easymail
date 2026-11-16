@@ -4,18 +4,19 @@
 //! and events. Transfers DTOs, never internal Rust objects, database handles
 //! or wx references.
 //!
-//! Stage 1 & 3 slice: full facade per specification section 3.3, structured
-//! errors per section 3.5, and dedicated draft/outbox/sending methods.
+//! Full facade per specification section 3.3, structured errors per section 3.5,
+//! and dedicated draft/outbox/sending methods with persistent SQLite storage.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use easymail_core::{CommandDto, CoreConfig, CoreError, EasyMailCore, QueryDto};
 use easymail_crypto::{
-    account_credential_key, create_default_secret_store, get_default_database_path,
-    get_or_create_master_key,
+    account_credential_key, create_default_secret_store, deterministic_account_id,
+    deterministic_folder_id, get_default_database_path, get_or_create_master_key,
 };
-use easymail_storage::{AccountRecord, Database, MessageBodyRecord, MessageRecord};
+use easymail_storage::{AccountRecord, Database, FolderRecord, MessageBodyRecord, MessageRecord};
 use pyo3::prelude::*;
 
 /// Python-facing event envelope.
@@ -159,13 +160,19 @@ impl EasyMailCorePy {
         if command_type == "sync.all" || command_type == "sync.account" {
             if let Ok(guard) = self.database.lock() {
                 if let Some(ref db) = *guard {
+                    let mut existing_uids: HashSet<u32> = HashSet::new();
                     if let Ok(uids) = db.messages().get_all_uids("", "INBOX") {
-                        if let Some(obj) = params.as_object_mut() {
-                            obj.insert(
-                                "existing_uids".to_string(),
-                                serde_json::to_value(uids).unwrap_or(serde_json::json!([])),
-                            );
-                        }
+                        existing_uids.extend(uids);
+                    }
+                    if let Ok(uids) = db.messages().list_existing_uids("INBOX") {
+                        existing_uids.extend(uids);
+                    }
+                    let uid_list: Vec<u32> = existing_uids.into_iter().collect();
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.insert(
+                            "existing_uids".to_string(),
+                            serde_json::to_value(uid_list).unwrap_or(serde_json::json!([])),
+                        );
                     }
                 }
             }
@@ -189,6 +196,33 @@ impl EasyMailCorePy {
                 for evt in &events {
                     if evt.event_type == "folder.synced" || evt.event_type == "account.created" {
                         let acct_id = evt.account_id.as_deref().unwrap_or("");
+                        let folder_id = deterministic_folder_id(acct_id, "INBOX");
+
+                        // Upsert discovered folders
+                        if let Some(folders_val) = evt.payload.get("folders").and_then(|v| v.as_array()) {
+                            for f in folders_val {
+                                let rname = f.get("remote_name").and_then(|v| v.as_str()).unwrap_or("");
+                                if !rname.is_empty() {
+                                    let now = chrono::Utc::now().to_rfc3339();
+                                    let fid = deterministic_folder_id(acct_id, rname);
+                                    let spec = f.get("special_use").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                    let folder_rec = FolderRecord {
+                                        id: fid,
+                                        account_id: acct_id.to_string(),
+                                        parent_id: None,
+                                        remote_name: rname.to_string(),
+                                        special_use: spec,
+                                        uidvalidity: Some(1),
+                                        sync_state: "synced".to_string(),
+                                        created_at: now.clone(),
+                                        updated_at: now,
+                                    };
+                                    let _ = db.folders().upsert(&folder_rec);
+                                }
+                            }
+                        }
+
+                        // Upsert fetched message headers
                         if let Some(msgs_val) = evt.payload.get("messages").and_then(|v| v.as_array()) {
                             let mut records = Vec::with_capacity(msgs_val.len());
                             for m in msgs_val {
@@ -203,7 +237,7 @@ impl EasyMailCorePy {
                                     let date = m.get("date").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                     let size = m.get("size").and_then(|v| v.as_u64()).unwrap_or(1024) as u32;
                                     records.push(MessageRecord {
-                                        id: format!("{}:{}", acct_id, uid),
+                                        id: format!("{}:{}", folder_id, uid),
                                         account_id: acct_id.to_string(),
                                         folder_id: "INBOX".to_string(),
                                         uidvalidity: m.get("uidvalidity").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
@@ -244,8 +278,11 @@ impl EasyMailCorePy {
                         }
                     }
                     if evt.event_type == "account.created" {
-                        let id = evt.payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
                         let email = evt.payload.get("email_address").and_then(|v| v.as_str()).unwrap_or("");
+                        let id = evt.payload.get("id").and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| deterministic_account_id(email));
                         let name = evt.payload.get("display_name").and_then(|v| v.as_str()).unwrap_or(email);
                         let provider = evt.payload.get("provider").and_then(|v| v.as_str()).unwrap_or("custom");
                         let imap_cfg_str = evt.payload.get("imap_config").map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string());
@@ -275,6 +312,40 @@ impl EasyMailCorePy {
     #[pyo3(signature = (query_type, params_json = None))]
     fn query(&self, query_type: String, params_json: Option<String>) -> PyResult<String> {
         let params = parse_params(params_json.as_deref())?;
+
+        if query_type == "account.list" {
+            if let Ok(guard) = self.database.lock() {
+                if let Some(ref db) = *guard {
+                    if let Ok(records) = db.accounts().list() {
+                        if !records.is_empty() {
+                            let mut accs = Vec::new();
+                            for r in records {
+                                let imap_cfg: serde_json::Value =
+                                    serde_json::from_str(&r.imap_config).unwrap_or(serde_json::json!({}));
+                                let smtp_cfg: serde_json::Value =
+                                    serde_json::from_str(&r.smtp_config).unwrap_or(serde_json::json!({}));
+                                accs.push(serde_json::json!({
+                                    "id": r.id,
+                                    "provider": r.provider,
+                                    "display_name": r.display_name,
+                                    "email_address": r.email_address,
+                                    "status": r.status,
+                                    "auth_method": r.auth_method,
+                                    "imap_host": imap_cfg.get("host").and_then(|v| v.as_str()).unwrap_or(""),
+                                    "imap_port": imap_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(993),
+                                    "imap_tls": imap_cfg.get("tls").and_then(|v| v.as_str()).unwrap_or("ssl_tls"),
+                                    "smtp_host": smtp_cfg.get("host").and_then(|v| v.as_str()).unwrap_or(""),
+                                    "smtp_port": smtp_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(465),
+                                    "smtp_tls": smtp_cfg.get("tls").and_then(|v| v.as_str()).unwrap_or("ssl_tls"),
+                                }));
+                            }
+                            return Ok(serde_json::to_string(&accs).unwrap_or_else(|_| "[]".to_string()));
+                        }
+                    }
+                }
+            }
+        }
+
         let q = QueryDto {
             query_type,
             params,
