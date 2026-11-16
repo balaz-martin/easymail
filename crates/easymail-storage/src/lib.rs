@@ -53,6 +53,7 @@ impl Database {
         db.configure_performance_pragmas()?;
         db.verify_encryption_and_fts5()?;
         db.init_schema_migrations_table()?;
+        db.init_account_passwords_table()?;
 
         Ok(db)
     }
@@ -67,6 +68,7 @@ impl Database {
         db.configure_performance_pragmas()?;
         db.verify_encryption_and_fts5()?;
         db.init_schema_migrations_table()?;
+        db.init_account_passwords_table()?;
 
         Ok(db)
     }
@@ -129,6 +131,108 @@ impl Database {
         self.conn
             .execute_batch(SCHEMA_MIGRATIONS_DDL)
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.migration_init_failed"))
+    }
+
+    /// Ensure the `account_passwords` table exists for reliable persistence across restarts.
+    pub fn init_account_passwords_table(&self) -> CoreResult<()> {
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS account_passwords (
+                    account_id TEXT PRIMARY KEY,
+                    email TEXT,
+                    password TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_account_passwords_email ON account_passwords(email);",
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.passwords_init_failed"))
+    }
+
+    /// Save password associated with an account ID and optional email address.
+    /// Inserts or replaces by both `account_id` and lowercase `email`.
+    pub fn save_password(&self, key: &str, email: &str, password: &str) -> CoreResult<()> {
+        let trimmed_key = key.trim();
+        let trimmed_email = email.trim();
+        let trimmed_pwd = password.trim();
+
+        if trimmed_pwd.is_empty() {
+            return Ok(());
+        }
+
+        let email_lower = if trimmed_email.is_empty() {
+            trimmed_key.to_ascii_lowercase()
+        } else {
+            trimmed_email.to_ascii_lowercase()
+        };
+
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.tx_failed"))?;
+
+        if !trimmed_key.is_empty() {
+            tx.execute(
+                "INSERT INTO account_passwords (account_id, email, password)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(account_id) DO UPDATE SET
+                     email = excluded.email,
+                     password = excluded.password;",
+                params![trimmed_key, email_lower, trimmed_pwd],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.save_password_failed"))?;
+        }
+
+        if !email_lower.is_empty() && email_lower != trimmed_key {
+            tx.execute(
+                "INSERT INTO account_passwords (account_id, email, password)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(account_id) DO UPDATE SET
+                     email = excluded.email,
+                     password = excluded.password;",
+                params![email_lower, email_lower, trimmed_pwd],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.save_password_failed"))?;
+        }
+
+        tx.commit()
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.commit_failed"))?;
+
+        Ok(())
+    }
+
+    /// Retrieve password by account ID or email address.
+    pub fn get_password(&self, key_or_email: &str) -> Option<String> {
+        let trimmed = key_or_email.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+
+        // 1. Direct match on account_id or email
+        let query_res: Result<String, _> = self.conn.query_row(
+            "SELECT password FROM account_passwords WHERE account_id = ?1 OR email = ?1 OR account_id = ?2 OR email = ?2 LIMIT 1;",
+            params![trimmed, lower],
+            |row| row.get(0),
+        );
+
+        match query_res {
+            Ok(pwd) if !pwd.trim().is_empty() => Some(pwd),
+            _ => None,
+        }
+    }
+
+    /// Delete password entry for an account ID and/or email address.
+    pub fn delete_password(&self, key_or_email: &str) -> CoreResult<()> {
+        let trimmed = key_or_email.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let _ = self.conn.execute(
+            "DELETE FROM account_passwords WHERE account_id = ?1 OR email = ?1 OR account_id = ?2 OR email = ?2;",
+            params![trimmed, lower],
+        );
+        Ok(())
     }
 
     /// Retrieve the list of applied migration versions from `schema_migrations`.
@@ -216,12 +320,18 @@ impl Database {
         Ok(count)
     }
 
-    /// Delete an account and all its associated data (messages, bodies, folders, drafts, outbox) completely.
+    /// Delete an account and all its associated data (messages, bodies, folders, drafts, outbox, passwords) completely.
     pub fn delete_account(&self, account_id: &str) -> CoreResult<()> {
         let trimmed_id = account_id.trim();
         if trimmed_id.is_empty() {
             return Err(CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"));
         }
+
+        let email_addr: Option<String> = self.conn.query_row(
+            "SELECT email_address FROM accounts WHERE id = ?1 LIMIT 1;",
+            params![trimmed_id],
+            |row| row.get(0),
+        ).ok();
 
         let tx = self
             .conn
@@ -245,6 +355,13 @@ impl Database {
 
         // Delete outbox items
         let _ = tx.execute("DELETE FROM outbox WHERE account_id = ?1;", params![trimmed_id]);
+
+        // Delete account passwords
+        let _ = tx.execute("DELETE FROM account_passwords WHERE account_id = ?1;", params![trimmed_id]);
+        if let Some(ref email) = email_addr {
+            let email_lower = email.trim().to_ascii_lowercase();
+            let _ = tx.execute("DELETE FROM account_passwords WHERE email = ?1 OR account_id = ?1;", params![email_lower]);
+        }
 
         // Delete account record
         let deleted = tx
@@ -311,6 +428,25 @@ mod tests {
 
         let reapplied = db.apply_migrations(migrations::MIGRATIONS).unwrap();
         assert_eq!(reapplied, 0);
+    }
+
+    #[test]
+    fn test_password_storage_persistence() {
+        let key = generate_database_key();
+        let db = Database::open_in_memory(&key).unwrap();
+
+        db.save_password("acc:user@test.cz", "user@test.cz", "Heslo123").unwrap();
+
+        // Retrieval by account_id
+        assert_eq!(db.get_password("acc:user@test.cz").as_deref(), Some("Heslo123"));
+        // Retrieval by email
+        assert_eq!(db.get_password("user@test.cz").as_deref(), Some("Heslo123"));
+        // Case-insensitive retrieval
+        assert_eq!(db.get_password("USER@TEST.CZ").as_deref(), Some("Heslo123"));
+
+        // Deletion
+        db.delete_password("user@test.cz").unwrap();
+        assert_eq!(db.get_password("user@test.cz"), None);
     }
 
     #[test]

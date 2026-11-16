@@ -116,6 +116,7 @@ impl EasyMailCorePy {
                 if let Ok(mut db) = Database::open(db_path, &key) {
                     let _ = db.apply_migrations(easymail_storage::migrations::MIGRATIONS);
                     let _ = db.deduplicate_accounts();
+                    let _ = db.init_account_passwords_table();
 
                     if let Ok(accounts) = db.accounts().list() {
                         for acc in accounts {
@@ -127,15 +128,22 @@ impl EasyMailCorePy {
                             let cred_key_id = account_credential_key(&acc.id);
                             let cred_key_email = account_credential_key(&acc.email_address.to_ascii_lowercase());
 
-                            let pwd_str = secret_store
-                                .retrieve(&cred_key_id)
-                                .unwrap_or(None)
-                                .or_else(|| secret_store.retrieve(&cred_key_email).unwrap_or(None))
-                                .map(|b| String::from_utf8_lossy(&b).to_string())
+                            // First check persistent SQLite database, then fallback to SecretStore
+                            let pwd_str = db
+                                .get_password(&acc.id)
+                                .or_else(|| db.get_password(&acc.email_address))
+                                .or_else(|| {
+                                    secret_store
+                                        .retrieve(&cred_key_id)
+                                        .unwrap_or(None)
+                                        .or_else(|| secret_store.retrieve(&cred_key_email).unwrap_or(None))
+                                        .map(|b| String::from_utf8_lossy(&b).to_string())
+                                })
                                 .unwrap_or_default();
 
-                            // Ensure credential is kept in both keys
+                            // Ensure credential is kept in SQLite and secret store
                             if !pwd_str.is_empty() {
+                                let _ = db.save_password(&acc.id, &acc.email_address, &pwd_str);
                                 let _ = secret_store.store(&cred_key_id, pwd_str.as_bytes());
                                 let _ = secret_store.store(&cred_key_email, pwd_str.as_bytes());
                             }
@@ -169,11 +177,12 @@ impl EasyMailCorePy {
         let acc_id = account_id.trim().to_string();
         let db_opt = self.database.clone();
 
-        // 1. Delete from SQLite database
+        // 1. Delete from SQLite database (including account_passwords)
         py.allow_threads(|| {
             if let Ok(guard) = db_opt.lock() {
                 if let Some(ref db) = *guard {
                     let _ = db.delete_account(&acc_id);
+                    let _ = db.delete_password(&acc_id);
                 }
             }
         });
@@ -197,9 +206,20 @@ impl EasyMailCorePy {
             return None;
         }
 
+        // 1. Check persistent SQLite database directly
+        if let Ok(guard) = self.database.lock() {
+            if let Some(ref db) = *guard {
+                if let Some(pwd) = db.get_password(trimmed) {
+                    if !pwd.is_empty() {
+                        return Some(pwd);
+                    }
+                }
+            }
+        }
+
         let secret_store = create_default_secret_store();
 
-        // 1. Check secret store by id
+        // 2. Check secret store by id
         let key_id = account_credential_key(trimmed);
         if let Ok(Some(bytes)) = secret_store.retrieve(&key_id) {
             let pwd = String::from_utf8_lossy(&bytes).to_string();
@@ -208,7 +228,7 @@ impl EasyMailCorePy {
             }
         }
 
-        // 2. Check secret store by lowercase email
+        // 3. Check secret store by lowercase email
         let lower = trimmed.to_ascii_lowercase();
         let key_email = account_credential_key(&lower);
         if let Ok(Some(bytes)) = secret_store.retrieve(&key_email) {
@@ -218,7 +238,7 @@ impl EasyMailCorePy {
             }
         }
 
-        // 3. Check via inner core
+        // 4. Check via inner core
         if let Ok(core) = self.inner.lock() {
             if let Some(pwd) = core.get_account_password(trimmed) {
                 return Some(pwd);
@@ -231,6 +251,33 @@ impl EasyMailCorePy {
     #[pyo3(signature = (command_type, params_json = None))]
     fn execute(&self, command_type: String, params_json: Option<String>) -> PyResult<String> {
         let mut params = parse_params(params_json.as_deref())?;
+
+        // Intercept password saving / account creation to persist password in SQLite
+        if command_type == "account.create" || command_type == "account.update" || command_type == "account.save_password" {
+            let pwd = params.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            let acct_id = params.get("id").or_else(|| params.get("account_id")).and_then(|v| v.as_str()).unwrap_or("");
+            let email = params.get("email_address").or_else(|| params.get("email")).and_then(|v| v.as_str()).unwrap_or("");
+
+            if !pwd.is_empty() {
+                if let Ok(guard) = self.database.lock() {
+                    if let Some(ref db) = *guard {
+                        let _ = db.save_password(acct_id, email, pwd);
+                    }
+                }
+            }
+        }
+
+        if command_type == "account.delete" || command_type == "account.remove" {
+            let acct_id = params.get("id").or_else(|| params.get("account_id")).and_then(|v| v.as_str()).unwrap_or("");
+            if !acct_id.is_empty() {
+                if let Ok(guard) = self.database.lock() {
+                    if let Some(ref db) = *guard {
+                        let _ = db.delete_password(acct_id);
+                        let _ = db.delete_account(acct_id);
+                    }
+                }
+            }
+        }
 
         if command_type == "sync.all" || command_type == "sync.account" {
             if let Ok(guard) = self.database.lock() {
@@ -416,11 +463,18 @@ impl EasyMailCorePy {
                                     serde_json::from_str(&r.imap_config).unwrap_or(serde_json::json!({}));
                                 let smtp_cfg: serde_json::Value =
                                     serde_json::from_str(&r.smtp_config).unwrap_or(serde_json::json!({}));
+
+                                // Fetch password directly from SQLite if available
+                                let pwd = db.get_password(&r.id)
+                                    .or_else(|| db.get_password(&r.email_address))
+                                    .unwrap_or_default();
+
                                 accs.push(serde_json::json!({
                                     "id": r.id,
                                     "provider": r.provider,
                                     "display_name": r.display_name,
                                     "email_address": r.email_address,
+                                    "password": pwd,
                                     "status": r.status,
                                     "auth_method": r.auth_method,
                                     "imap_host": imap_cfg.get("host").and_then(|v| v.as_str()).unwrap_or(""),
