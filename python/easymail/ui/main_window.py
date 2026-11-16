@@ -303,7 +303,7 @@ class EasyMailMainWindow(wx.Frame):
             self.Bind(wx.EVT_TIMER, self.on_poll_events, self.event_timer)
             self.event_timer.Start(50)
 
-            # Coalescing timer to batch UI list updates to at most once per 2.5 seconds during fast sync
+            # Coalescing timer to batch UI list updates smoothly during fast sync
             self._coalescing_timer = wx.Timer(self)
             self.Bind(wx.EVT_TIMER, self._on_coalescing_timeout, self._coalescing_timer)
         except Exception:
@@ -313,7 +313,7 @@ class EasyMailMainWindow(wx.Frame):
         """Schedule coalesced refresh to avoid event flooding in wxPython."""
         self._refresh_pending = True
         if self._coalescing_timer and not self._coalescing_timer.IsRunning():
-            self._coalescing_timer.StartOnce(2500)
+            self._coalescing_timer.StartOnce(1000)
 
     def _on_coalescing_timeout(self, _event: wx.TimerEvent) -> None:
         """Trigger message list refresh when coalescing timer expires."""
@@ -332,9 +332,9 @@ class EasyMailMainWindow(wx.Frame):
             cached_msgs: List[Dict[str, Any]] = []
             try:
                 if hasattr(self.core, "list_messages"):
-                    raw_msgs = self.core.list_messages("INBOX", 50000)
+                    raw_msgs = self.core.list_messages("INBOX", 100000)
                 else:
-                    raw_msgs = self.core.query("message.list", json.dumps({"folder_id": "INBOX", "limit": 50000}))
+                    raw_msgs = self.core.query("message.list", json.dumps({"folder_id": "INBOX", "limit": 100000}))
                 parsed = json.loads(raw_msgs) if isinstance(raw_msgs, str) else raw_msgs
                 if isinstance(parsed, list):
                     cached_msgs = parsed
@@ -347,15 +347,16 @@ class EasyMailMainWindow(wx.Frame):
 
     def _on_background_messages_loaded(self, incoming: List[Dict[str, Any]]) -> None:
         """Handle background messages arrival on GUI thread."""
-        self._list_worker_running = False
-        if incoming:
-            self._merge_incoming_messages(incoming)
-            self.SetStatusText(f"Počet zpráv: {len(self.messages)}", 0)
-
-        # If another batch arrived while worker was busy, schedule one more refresh
-        if self._refresh_pending:
-            self._refresh_pending = False
-            self._trigger_background_list_messages()
+        try:
+            if incoming:
+                self._merge_incoming_messages(incoming)
+                self.SetStatusText(f"Počet zpráv: {len(self.messages)}", 0)
+        finally:
+            self._list_worker_running = False
+            # If another batch arrived while worker was busy, trigger one more refresh
+            if self._refresh_pending:
+                self._refresh_pending = False
+                self._trigger_background_list_messages()
 
     def on_poll_events(self, _event: wx.TimerEvent) -> None:
         """Poll backend events and dispatch UI updates on GUI thread."""
@@ -405,11 +406,7 @@ class EasyMailMainWindow(wx.Frame):
             synced_msgs = payload.get("messages", [])
             has_more = payload.get("has_more", False)
             if synced_msgs:
-                if has_more:
-                    # Ingest without rebuilding list immediately; schedule coalesced refresh
-                    self._schedule_coalesced_refresh()
-                else:
-                    self._merge_incoming_messages(synced_msgs)
+                self._merge_incoming_messages(synced_msgs)
 
             msg_count = len(self.messages)
             if has_more:

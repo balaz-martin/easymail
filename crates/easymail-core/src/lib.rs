@@ -9,7 +9,7 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -633,26 +633,26 @@ pub struct ImapSyncResult {
     pub has_more: bool,
 }
 
-/// Fetch message headers for a contiguous sequence range `seq_start..=seq_end` (RFC 3501 §6.4.5)
-/// or UID range if `is_uid` is set.
-fn fetch_headers_range(
+/// Fetch message headers for a list of discrete UIDs using `UID FETCH <uid1,uid2,...>`.
+fn fetch_headers_by_uids(
     stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
-    range_start: u32,
-    range_end: u32,
+    uids: &[u32],
     uidvalidity: u32,
     tag_seq: usize,
-    is_uid: bool,
 ) -> Result<Vec<FetchedHeader>, CoreError> {
-    if range_start > range_end || range_end == 0 {
+    if uids.is_empty() {
         return Ok(Vec::new());
     }
 
-    let tag = format!("F{:04}", tag_seq);
-    let cmd_prefix = if is_uid { "UID FETCH" } else { "FETCH" };
+    let uid_list_str: Vec<String> = uids.iter().map(|u| u.to_string()).collect();
+    let uid_sequence = uid_list_str.join(",");
+
+    let tag = format!("FU{:04}", tag_seq);
     let fetch_cmd = format!(
-        "{} {} {}:{} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE MESSAGE-ID)])\r\n",
-        tag, cmd_prefix, range_start, range_end
+        "{} UID FETCH {} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE MESSAGE-ID)])\r\n",
+        tag, uid_sequence
     );
+
     stream
         .get_mut()
         .write_all(fetch_cmd.as_bytes())
@@ -683,10 +683,9 @@ fn fetch_headers_range(
         }
 
         if line.starts_with("* ") && line.contains("FETCH") {
-            if in_msg {
-                let final_uid = if current_uid > 0 { current_uid } else { (headers.len() + 1) as u32 };
+            if in_msg && current_uid > 0 {
                 headers.push(FetchedHeader {
-                    uid: final_uid,
+                    uid: current_uid,
                     uidvalidity,
                     sender: clean_header_value(&current_from),
                     subject: clean_header_value(&current_subject),
@@ -744,10 +743,9 @@ fn fetch_headers_range(
         }
 
         if line.starts_with(&ok_tag) || line.starts_with(&no_tag) || line.starts_with(&bad_tag) {
-            if in_msg {
-                let final_uid = if current_uid > 0 { current_uid } else { (headers.len() + 1) as u32 };
+            if in_msg && current_uid > 0 {
                 headers.push(FetchedHeader {
-                    uid: final_uid,
+                    uid: current_uid,
                     uidvalidity,
                     sender: clean_header_value(&current_from),
                     subject: clean_header_value(&current_subject),
@@ -765,14 +763,49 @@ fn fetch_headers_range(
     Ok(headers)
 }
 
-/// Perform synchronous IMAP folder discovery and progressive header synchronization in 200-message batches.
-/// Supports forward sync for brand-new emails (UID > max_uid) and resumable backfill for older messages (min_uid - 1 down to 1).
+/// Query all UIDs from the selected IMAP folder using `UID SEARCH ALL`.
+fn query_all_server_uids(
+    stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
+) -> Result<Vec<u32>, CoreError> {
+    let search_cmd = "S01 UID SEARCH ALL\r\n";
+    stream
+        .get_mut()
+        .write_all(search_cmd.as_bytes())
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
+    stream
+        .get_mut()
+        .flush()
+        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+
+    let mut uids = Vec::new();
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).is_err() || line.is_empty() {
+            break;
+        }
+        if line.starts_with("* SEARCH") {
+            for token in line[8..].split_whitespace() {
+                if let Ok(uid) = token.parse::<u32>() {
+                    uids.push(uid);
+                }
+            }
+        }
+        if line.starts_with("S01 OK") || line.starts_with("S01 NO") || line.starts_with("S01 BAD") {
+            break;
+        }
+    }
+
+    Ok(uids)
+}
+
+/// Perform synchronous IMAP folder discovery and progressive header synchronization using exact UID set diffing.
+/// Loops over ALL chunks of missing UIDs (chunks of 200) without ever stopping at 200 items.
 fn sync_imap_account_progressive<F>(
     host: &str,
     port: u16,
     email: &str,
     password: &str,
-    local_bounds: Option<(Option<u32>, Option<u32>, usize)>,
+    existing_uids: Option<&HashSet<u32>>,
     cancel_flag: &AtomicBool,
     mut on_batch: F,
 ) -> Result<ImapSyncResult, CoreError>
@@ -835,7 +868,6 @@ where
 
     let mut exists_count: u32 = 0;
     let mut uidvalidity: u32 = 1;
-    let mut uidnext: u32 = 0;
 
     loop {
         let mut line = String::new();
@@ -861,16 +893,6 @@ where
                 }
             }
         }
-        if line.to_ascii_uppercase().contains("UIDNEXT") {
-            if let Some(pos) = line.to_ascii_uppercase().find("UIDNEXT ") {
-                let rest = &line[pos + 8..];
-                if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
-                    if let Ok(un) = rest[..end].parse::<u32>() {
-                        uidnext = un;
-                    }
-                }
-            }
-        }
         if line.starts_with("A03 OK") || line.starts_with("A03 NO") || line.starts_with("A03 BAD") {
             break;
         }
@@ -887,166 +909,71 @@ where
         });
     }
 
-    const BATCH_SIZE: u32 = 200;
-    let mut all_fetched_headers: Vec<FetchedHeader> = Vec::new();
-    let mut tag_counter = 10;
-
-    let (opt_min_uid, opt_max_uid, _local_count) = local_bounds.unwrap_or((None, None, 0));
-
-    // Step 1: Forward Sync - Check for new messages if we already have a max_uid
-    if let Some(max_u) = opt_max_uid {
-        if uidnext == 0 || uidnext > max_u + 1 {
-            tag_counter += 1;
-            // Fetch messages with UID from (max_u + 1) to *
-            let tag = format!("FN{:04}", tag_counter);
-            let fetch_cmd = format!(
-                "{} UID FETCH {}:* (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE MESSAGE-ID)])\r\n",
-                tag, max_u + 1
-            );
-            if stream.get_mut().write_all(fetch_cmd.as_bytes()).is_ok() && stream.get_mut().flush().is_ok() {
-                let mut new_headers = Vec::new();
-                let mut cur_u = 0u32;
-                let mut cur_sz = 1024u32;
-                let mut cur_from = String::from("Neznámý odesílatel");
-                let mut cur_subj = String::from("(Bez předmětu)");
-                let mut cur_dt = String::from("Dnes");
-                let mut cur_mid: Option<String> = None;
-                let mut cur_fl = Vec::new();
-                let mut in_m = false;
-                let ok_t = format!("{} OK", tag);
-                let no_t = format!("{} NO", tag);
-                let bad_t = format!("{} BAD", tag);
-
-                loop {
-                    let mut line = String::new();
-                    if stream.read_line(&mut line).is_err() || line.is_empty() {
-                        break;
-                    }
-                    if line.starts_with("* ") && line.contains("FETCH") {
-                        if in_m && cur_u > max_u {
-                            new_headers.push(FetchedHeader {
-                                uid: cur_u,
-                                uidvalidity,
-                                sender: clean_header_value(&cur_from),
-                                subject: clean_header_value(&cur_subj),
-                                date: clean_header_value(&cur_dt),
-                                size: cur_sz,
-                                flags: cur_fl.clone(),
-                                message_id: cur_mid.clone(),
-                                body_preview: None,
-                            });
-                        }
-                        in_m = true;
-                        cur_u = 0;
-                        cur_sz = 1024;
-                        cur_from = String::from("Neznámý odesílatel");
-                        cur_subj = String::from("(Bez předmětu)");
-                        cur_dt = String::from("Dnes");
-                        cur_mid = None;
-                        cur_fl = Vec::new();
-
-                        if let Some(pos) = line.find("RFC822.SIZE ") {
-                            let rest = &line[pos + 12..];
-                            if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
-                                cur_sz = rest[..end].parse::<u32>().unwrap_or(1024);
-                            }
-                        }
-                        if let Some(pos) = line.find("FLAGS (") {
-                            let rest = &line[pos + 7..];
-                            if let Some(end) = rest.find(')') {
-                                cur_fl = rest[..end].split_whitespace().map(|s| s.to_string()).collect();
-                            }
-                        }
-                    }
-
-                    if let Some(pos) = line.find("UID ") {
-                        let rest = &line[pos + 4..];
-                        let end_idx = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-                        if let Ok(u) = rest[..end_idx].parse::<u32>() {
-                            cur_u = u;
-                        }
-                    }
-
-                    if line.to_ascii_lowercase().starts_with("from: ") {
-                        cur_from = line[6..].trim().to_string();
-                    } else if line.to_ascii_lowercase().starts_with("subject: ") {
-                        cur_subj = line[9..].trim().to_string();
-                    } else if line.to_ascii_lowercase().starts_with("date: ") {
-                        cur_dt = line[6..].trim().to_string();
-                    } else if line.to_ascii_lowercase().starts_with("message-id: ") {
-                        cur_mid = Some(line[12..].trim().to_string());
-                    }
-
-                    if line.starts_with(&ok_t) || line.starts_with(&no_t) || line.starts_with(&bad_t) {
-                        if in_m && cur_u > max_u {
-                            new_headers.push(FetchedHeader {
-                                uid: cur_u,
-                                uidvalidity,
-                                sender: clean_header_value(&cur_from),
-                                subject: clean_header_value(&cur_subj),
-                                date: clean_header_value(&cur_dt),
-                                size: cur_sz,
-                                flags: cur_fl,
-                                message_id: cur_mid,
-                                body_preview: None,
-                            });
-                        }
-                        break;
+    // Exact UID set diffing: query all server UIDs
+    let mut server_uids = query_all_server_uids(&mut stream)?;
+    // Fallback if SEARCH returned nothing but exists_count > 0: fetch 1:* (UID)
+    if server_uids.is_empty() && exists_count > 0 {
+        let uid_cmd = format!("S02 FETCH 1:{} (UID)\r\n", exists_count);
+        let _ = stream.get_mut().write_all(uid_cmd.as_bytes());
+        let _ = stream.get_mut().flush();
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).is_err() || line.is_empty() {
+                break;
+            }
+            if let Some(pos) = line.find("UID ") {
+                let rest = &line[pos + 4..];
+                let end_idx = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+                if let Ok(u) = rest[..end_idx].parse::<u32>() {
+                    if u > 0 {
+                        server_uids.push(u);
                     }
                 }
-
-                if !new_headers.is_empty() {
-                    new_headers.sort_unstable_by(|a, b| b.uid.cmp(&a.uid));
-                    on_batch(&folders, &new_headers, 0, false)?;
-                    all_fetched_headers.extend(new_headers);
-                }
+            }
+            if line.starts_with("S02 OK") || line.starts_with("S02 NO") || line.starts_with("S02 BAD") {
+                break;
             }
         }
     }
 
-    // Step 2: Backfill Historical Sync (fetch older messages in batches of 200)
-    let mut current_high = exists_count;
+    // Compute missing UIDs
+    let empty_set = HashSet::new();
+    let local_set = existing_uids.unwrap_or(&empty_set);
 
-    // If we have an existing min_uid, we can resume downloading older messages below min_uid
-    while current_high > 0 {
+    let mut missing_uids: Vec<u32> = server_uids
+        .into_iter()
+        .filter(|uid| !local_set.contains(uid))
+        .collect();
+
+    // Sort descending: newest messages first
+    missing_uids.sort_unstable_by(|a, b| b.cmp(a));
+
+    const CHUNK_SIZE: usize = 200;
+    let mut all_fetched_headers: Vec<FetchedHeader> = Vec::new();
+    let mut tag_counter = 10;
+    let total_missing = missing_uids.len();
+    let mut processed_so_far = 0;
+
+    for chunk in missing_uids.chunks(CHUNK_SIZE) {
         if cancel_flag.load(Ordering::SeqCst) {
             break;
         }
 
-        let current_low = if current_high >= BATCH_SIZE {
-            current_high - BATCH_SIZE + 1
-        } else {
-            1
-        };
-
         tag_counter += 1;
-        let mut batch_headers = fetch_headers_range(&mut stream, current_low, current_high, uidvalidity, tag_counter, false)?;
-
-        // If min_uid is known and all headers in this batch are already >= min_uid, we can skip or pass through
-        if let Some(min_u) = opt_min_uid {
-            if batch_headers.iter().all(|h| h.uid >= min_u) && opt_max_uid.is_some() {
-                // Already cached segment, continue downwards
-                if current_low <= 1 {
-                    break;
-                }
-                current_high = current_low - 1;
-                continue;
-            }
-        }
-
+        let mut batch_headers = fetch_headers_by_uids(&mut stream, chunk, uidvalidity, tag_counter)?;
         batch_headers.sort_unstable_by(|a, b| b.uid.cmp(&a.uid));
-        let has_more = current_low > 1;
-        let remaining_count = (current_low.saturating_sub(1)) as usize;
+
+        processed_so_far += chunk.len();
+        let remaining_count = total_missing.saturating_sub(processed_so_far);
+        let has_more = remaining_count > 0;
 
         if !batch_headers.is_empty() {
             on_batch(&folders, &batch_headers, remaining_count, has_more)?;
             all_fetched_headers.extend(batch_headers);
         }
 
-        if current_low <= 1 {
-            break;
-        }
-        current_high = current_low - 1;
+        // Brief delay between chunks to keep network/DB cooperative
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     let _ = stream.get_mut().write_all(b"Z99 LOGOUT\r\n");
@@ -2386,14 +2313,11 @@ impl EasyMailCore {
 
                 let accounts: Vec<AccountItem> = accounts_map.lock().unwrap().values().cloned().collect();
 
-                let bounds_opt = if let Some(bounds_val) = params.get("bounds") {
-                    let min_u = bounds_val.get("min_uid").and_then(|v| v.as_u64()).map(|u| u as u32);
-                    let max_u = bounds_val.get("max_uid").and_then(|v| v.as_u64()).map(|u| u as u32);
-                    let cnt = bounds_val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    Some((min_u, max_u, cnt))
-                } else {
-                    None
-                };
+                let existing_uids_set: Option<HashSet<u32>> = params.get("existing_uids").and_then(|v| {
+                    v.as_array().map(|arr| {
+                        arr.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect()
+                    })
+                });
 
                 for acct in accounts {
                     let cred_key = account_credential_key(&acct.id);
@@ -2405,7 +2329,7 @@ impl EasyMailCore {
                         let eq_c = event_queue.clone();
                         let req_id_c = request_id_task.clone();
                         let acct_id_c = acct.id.clone();
-                        let bounds_c = bounds_opt;
+                        let local_uids_c = existing_uids_set.clone();
 
                         let res = tokio::task::spawn_blocking(move || {
                             sync_imap_account_progressive(
@@ -2413,7 +2337,7 @@ impl EasyMailCore {
                                 acct_c.imap_port,
                                 &acct_c.email_address,
                                 &pwd,
-                                bounds_c,
+                                local_uids_c.as_ref(),
                                 &cancel_flag_c,
                                 |folders, batch_headers, remaining, has_more| {
                                     let payload = serde_json::json!({

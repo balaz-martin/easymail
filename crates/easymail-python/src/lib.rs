@@ -157,19 +157,15 @@ impl EasyMailCorePy {
     fn execute(&mut self, command_type: String, params_json: Option<String>) -> PyResult<String> {
         let mut params = parse_params(params_json.as_deref())?;
 
-        // If command is sync.all or sync.account, inject current local bounds for INBOX
+        // If command is sync.all or sync.account, inject exact list of already cached UIDs for INBOX
         if command_type == "sync.all" || command_type == "sync.account" {
             if let Ok(guard) = self.database.lock() {
                 if let Some(ref db) = *guard {
-                    if let Ok((min_u, max_u, cnt)) = db.messages().get_uid_bounds("", "INBOX") {
+                    if let Ok(uids) = db.messages().get_all_uids("", "INBOX") {
                         if let Some(obj) = params.as_object_mut() {
                             obj.insert(
-                                "bounds".to_string(),
-                                serde_json::json!({
-                                    "min_uid": min_u,
-                                    "max_uid": max_u,
-                                    "count": cnt,
-                                }),
+                                "existing_uids".to_string(),
+                                serde_json::to_value(uids).unwrap_or(serde_json::json!([])),
                             );
                         }
                     }
@@ -289,8 +285,8 @@ impl EasyMailCorePy {
         Ok(result.to_string())
     }
 
-    /// List messages from local database storage for a folder without artificial caps.
-    #[pyo3(signature = (folder_id = "INBOX", limit = 50000))]
+    /// List messages from local database storage for a folder without artificial limits.
+    #[pyo3(signature = (folder_id = "INBOX", limit = 100000))]
     fn list_messages(&self, py: Python<'_>, folder_id: &str, limit: usize) -> PyResult<String> {
         let db_opt = self.database.clone();
         let fid = folder_id.to_string();
