@@ -23,7 +23,7 @@ import json
 from typing import Any, Dict, List, Optional
 import wx
 
-from easymail.ui.account_wizard import AddAccountDialog
+from easymail.ui.account_wizard import AddAccountDialog, delete_gui_session, save_gui_session
 
 
 class AccountManagerDialog(wx.Dialog):
@@ -285,6 +285,9 @@ class AccountManagerDialog(wx.Dialog):
             new_sel = min(idx, new_count - 1)
             self.list_accounts.Select(new_sel)
             self.list_accounts.Focus(new_sel)
+        else:
+            # Last account was removed: clean up saved gui session
+            delete_gui_session()
 
         # Announce to screen readers
         self.lbl_status.SetLabel("Účet byl odstraněn.")

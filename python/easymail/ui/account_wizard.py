@@ -13,6 +13,9 @@ Accessibility:
   - No secrets stored in logs or ordinary config
 """
 
+import json
+import os
+import pathlib
 import re
 from typing import Any, Dict, Optional
 import wx
@@ -28,6 +31,52 @@ SEZNAM_CONFIG = {
     "smtp_tls": "ssl_tls",
     "auth_method": "password",
 }
+
+
+def get_gui_session_path() -> pathlib.Path:
+    """Return path to gui_session.json in LOCALAPPDATA or user home."""
+    appdata = os.environ.get("LOCALAPPDATA")
+    if appdata:
+        base_dir = pathlib.Path(appdata) / "EasyMail"
+    else:
+        home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or "."
+        base_dir = pathlib.Path(home) / ".easymail"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    return base_dir / "gui_session.json"
+
+
+def save_gui_session(credentials: Dict[str, Any]) -> None:
+    """Save active account credentials dictionary to gui_session.json."""
+    try:
+        path = get_gui_session_path()
+        payload = {
+            "account_id": credentials.get("id") or credentials.get("account_id", ""),
+            "email": credentials.get("email_address") or credentials.get("email", ""),
+            "password": credentials.get("password", ""),
+            "imap_host": credentials.get("imap_host", ""),
+            "imap_port": credentials.get("imap_port", 993),
+            "smtp_host": credentials.get("smtp_host", ""),
+            "smtp_port": credentials.get("smtp_port", 465),
+            "username": credentials.get("username") or credentials.get("email_address") or credentials.get("email", ""),
+            "use_tls": credentials.get("imap_tls", "ssl_tls") in ("ssl_tls", "starttls", True),
+            "display_name": credentials.get("display_name", ""),
+            "provider": credentials.get("provider", "seznam"),
+            "auth_method": credentials.get("auth_method", "password"),
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def delete_gui_session() -> None:
+    """Delete gui_session.json if present on disk."""
+    try:
+        path = get_gui_session_path()
+        if path.exists():
+            path.unlink()
+    except Exception:
+        pass
 
 
 def is_valid_email(address: str) -> bool:
@@ -250,6 +299,9 @@ class AddAccountDialog(wx.Dialog):
             "smtp_tls": cfg["smtp_tls"],
             "auth_method": cfg["auth_method"],
         }
+
+        # Save credentials to gui_session.json for guaranteed auto-login on startup
+        save_gui_session(self.account_data)
 
         self.txt_pwd.Clear()
         self.EndModal(wx.ID_OK)

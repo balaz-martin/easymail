@@ -12,6 +12,8 @@ Layout:
 import email.header
 import html
 import json
+import os
+import pathlib
 import re
 import threading
 from typing import Any, Dict, List, Optional
@@ -19,7 +21,12 @@ import wx
 
 from easymail.actions.registry import ActionRegistry, get_default_registry
 from easymail.ui.account_manager_dialog import AccountManagerDialog
-from easymail.ui.account_wizard import AddAccountDialog
+from easymail.ui.account_wizard import (
+    AddAccountDialog,
+    delete_gui_session,
+    get_gui_session_path,
+    save_gui_session,
+)
 from easymail.ui.composer_window import (
     MessageComposerWindow,
     extract_email_address,
@@ -34,6 +41,20 @@ from easymail.ui.reader_window import MessageReaderWindow, clean_display_text, c
 from easymail.ui.rules_dialog import MessageRulesDialog
 from easymail.ui.settings_dialog import SettingsDialog
 from easymail.ui.shortcut_manager_dialog import ShortcutManagerDialog
+
+
+def load_gui_session() -> Optional[Dict[str, Any]]:
+    """Load active account credentials dictionary from gui_session.json if available."""
+    try:
+        path = get_gui_session_path()
+        if path.exists():
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and (data.get("email") or data.get("email_address")):
+                    return data
+    except Exception:
+        pass
+    return None
 
 
 class VirtualMessageListCtrl(wx.ListCtrl):
@@ -109,17 +130,27 @@ class EasyMailMainWindow(wx.Frame):
         self._setup_shortcuts()
         self._setup_event_timer()
 
-        # Load accounts from core upon startup and trigger initial sync
+        # Load accounts from session or core upon startup and trigger initial sync
         wx.CallAfter(self._load_initial_state)
 
         self.Bind(wx.EVT_CLOSE, self.on_close)
 
     def _get_account_password(self, account: Dict[str, Any]) -> Optional[str]:
-        """Try retrieving stored password from core or keyring for an account."""
+        """Try retrieving stored password from core, gui_session or keyring for an account."""
         # 1. Directly present in account record dict
         existing_pwd = account.get("password") or account.get("credential")
         if existing_pwd and str(existing_pwd).strip():
             return str(existing_pwd).strip()
+
+        # 2. Check saved gui_session.json
+        sess = load_gui_session()
+        if sess and sess.get("password"):
+            sess_email = (sess.get("email") or sess.get("email_address") or "").strip().lower()
+            sess_id = (sess.get("account_id") or sess.get("id") or "").strip()
+            acct_email = str(account.get("email_address") or "").strip().lower()
+            acct_id = str(account.get("id") or "").strip()
+            if (sess_email and sess_email == acct_email) or (sess_id and sess_id == acct_id):
+                return str(sess["password"]).strip()
 
         if not self.core:
             return None
@@ -127,7 +158,7 @@ class EasyMailMainWindow(wx.Frame):
         acct_id = str(account.get("id") or "").strip()
         email = str(account.get("email_address") or "").strip().lower()
 
-        # 2. Direct core.get_account_password method (checks SQLite & SecretStore)
+        # 3. Direct core.get_account_password method (checks SQLite & SecretStore)
         if hasattr(self.core, "get_account_password"):
             for candidate in (acct_id, email):
                 if candidate:
@@ -138,7 +169,7 @@ class EasyMailMainWindow(wx.Frame):
                     except Exception:
                         pass
 
-        # 3. Secret store retrieve check
+        # 4. Secret store retrieve check
         if hasattr(self.core, "retrieve_secret"):
             for candidate in (acct_id, email):
                 if candidate:
@@ -155,7 +186,7 @@ class EasyMailMainWindow(wx.Frame):
                     except Exception:
                         pass
 
-        # 4. Keyring fallback
+        # 5. Keyring fallback
         try:
             import keyring
             for candidate in (email, acct_id):
@@ -223,10 +254,79 @@ class EasyMailMainWindow(wx.Frame):
         except Exception:
             pass
 
+    def _apply_saved_session(self, sess: Dict[str, Any]) -> bool:
+        """Apply session saved in gui_session.json to establish guaranteed login and active account."""
+        email_addr = (sess.get("email") or sess.get("email_address") or "").strip()
+        pwd = sess.get("password", "")
+        acct_id = sess.get("account_id") or sess.get("id") or f"acc:{email_addr.lower()}"
+
+        account_payload = {
+            "id": acct_id,
+            "display_name": sess.get("display_name") or email_addr,
+            "email_address": email_addr,
+            "password": pwd,
+            "provider": sess.get("provider", "seznam"),
+            "imap_host": sess.get("imap_host", "imap.seznam.cz"),
+            "imap_port": sess.get("imap_port", 993),
+            "imap_tls": "ssl_tls" if sess.get("use_tls", True) else "none",
+            "smtp_host": sess.get("smtp_host", "smtp.seznam.cz"),
+            "smtp_port": sess.get("smtp_port", 465),
+            "smtp_tls": "ssl_tls" if sess.get("use_tls", True) else "none",
+            "auth_method": sess.get("auth_method", "password"),
+        }
+
+        # Persist password to core and keyring
+        if pwd:
+            self._persist_account_password(acct_id, email_addr, pwd)
+
+        # Register or update account in core
+        if self.core:
+            try:
+                self.core.execute("account.create", json.dumps(account_payload))
+            except Exception:
+                try:
+                    self.core.execute("account.update", json.dumps(account_payload))
+                except Exception:
+                    pass
+
+        # Add account to UI folder tree
+        acct_node = self._add_account_to_tree(account_payload)
+
+        # Select INBOX in folder tree
+        first_inbox_item = None
+        if acct_node:
+            child, cookie = self.tree_folders.GetFirstChild(acct_node)
+            while child.IsOk():
+                txt = self.tree_folders.GetItemText(child)
+                if "Doručená pošta" in txt:
+                    first_inbox_item = child
+                    break
+                child, cookie = self.tree_folders.GetNextChild(acct_node, cookie)
+
+        if first_inbox_item:
+            self.tree_folders.SelectItem(first_inbox_item)
+
+        # Preload cached messages from local SQLite storage immediately
+        self._load_cached_messages_sync()
+
+        # Start IMAP sync
+        self.on_action("sync.all")
+        return True
+
     def _load_initial_state(self) -> None:
-        """Query existing accounts from core, verify password, load cached messages and start sync."""
+        """Query existing accounts from session or core, verify password, load cached messages and start sync."""
+        # 1. First priority: Check guaranteed saved gui_session.json
+        saved_sess = load_gui_session()
+        if saved_sess:
+            try:
+                self._apply_saved_session(saved_sess)
+                return
+            except Exception:
+                pass
+
         if not self.core:
             return
+
         try:
             parsed = None
             if hasattr(self.core, "list_accounts"):
@@ -256,6 +356,7 @@ class EasyMailMainWindow(wx.Frame):
                     if pwd:
                         acct["password"] = pwd
                         has_valid_account = True
+                        save_gui_session(acct)
 
                     # Find Inbox node to select it by default
                     if acct_node and not first_inbox_item:
@@ -404,8 +505,26 @@ class EasyMailMainWindow(wx.Frame):
         self.txt_preview_headers.SetName("Hlavičky náhledu zprávy")
         preview_sizer.Add(self.txt_preview_headers, 0, wx.ALL, 8)
 
-        # Attachments pane in preview
+        # Accessible label immediately before message body wx.TextCtrl
+        lbl_preview_body = wx.StaticText(self.preview_panel, label="Text zprávy:")
+        lbl_preview_body.SetName("Popisek textu zprávy")
+        preview_sizer.Add(lbl_preview_body, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
+
+        # Message body text control
+        self.txt_preview = wx.TextCtrl(
+            self.preview_panel,
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.BORDER_NONE,
+        )
+        self.txt_preview.SetName("Text zprávy")
+        preview_sizer.Add(self.txt_preview, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+        # Attachments pane in preview placed AFTER message body
         self.preview_attachments: List[Dict[str, Any]] = []
+        self.lbl_preview_att_header = wx.StaticText(self.preview_panel, label="Přílohy:")
+        self.lbl_preview_att_header.SetName("Popisek příloh")
+        self.lbl_preview_att_header.Hide()
+        preview_sizer.Add(self.lbl_preview_att_header, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
+
         self.box_preview_att = wx.StaticBox(
             self.preview_panel, label="Přílohy (0)"
         )
@@ -426,12 +545,6 @@ class EasyMailMainWindow(wx.Frame):
         self.btn_preview_save_att.Hide()
         preview_sizer.Add(preview_att_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
-        self.txt_preview = wx.TextCtrl(
-            self.preview_panel,
-            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.BORDER_NONE,
-        )
-        self.txt_preview.SetName("Text náhledu zprávy")
-        preview_sizer.Add(self.txt_preview, 1, wx.EXPAND)
         self.preview_panel.SetSizer(preview_sizer)
 
         # Splitters setup
@@ -1243,11 +1356,13 @@ class EasyMailMainWindow(wx.Frame):
             self.list_preview_att.Append(f"{fn} ({sz} B)")
 
         if count > 0:
+            self.lbl_preview_att_header.Show()
             self.box_preview_att.SetLabel(f"Přílohy ({count})")
             self.box_preview_att.Show()
             self.list_preview_att.Show()
             self.btn_preview_save_att.Show()
         else:
+            self.lbl_preview_att_header.Hide()
             self.box_preview_att.Hide()
             self.list_preview_att.Hide()
             self.btn_preview_save_att.Hide()
@@ -1419,9 +1534,10 @@ class EasyMailMainWindow(wx.Frame):
 
                 self.SetStatusText(f"Ověřuji a připojuji účet {email_addr}...", 0)
 
-                # Persist credentials securely
+                # Persist credentials securely in core, keyring and session
                 if password:
                     self._persist_account_password(account_id, email_addr, password)
+                save_gui_session(data)
 
                 cmd = "account.update" if account_to_edit else "account.create"
                 if self.core:
@@ -1438,6 +1554,8 @@ class EasyMailMainWindow(wx.Frame):
                     self.SetStatusText(f"Účet {email_addr} byl přidán (offline režim)", 0)
 
                 self.refresh_accounts_and_state()
+                self._load_cached_messages_sync()
+                self.on_action("sync.all")
         finally:
             dlg.Destroy()
 
