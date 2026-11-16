@@ -393,12 +393,15 @@ class EasyMailMainWindow(wx.Frame):
         cleaned_incoming = []
         for m in incoming:
             item = dict(m)
+            uid_val = item.get("uid")
+            if not item.get("id") and uid_val is not None:
+                item["id"] = str(uid_val)
             item["subject"] = clean_header_text(item.get("subject", ""))
             item["sender"] = clean_header_text(item.get("sender", ""))
             item["date"] = clean_header_text(item.get("date", ""))
             cleaned_incoming.append(item)
 
-        existing_ids = {str(m.get("id") or m.get("uid") or "") for m in self.all_messages}
+        existing_ids = {str(m.get("id") or m.get("uid") or "") for m in self.all_messages if (m.get("id") or m.get("uid"))}
         new_items = [
             m for m in cleaned_incoming
             if str(m.get("id") or m.get("uid") or "") not in existing_ids
@@ -407,55 +410,15 @@ class EasyMailMainWindow(wx.Frame):
         if not new_items:
             return 0
 
-        # Check if list was empty or if new items are older messages that belong at the end
-        if not self.all_messages:
-            self.all_messages = new_items
-            self.all_messages.sort(
-                key=lambda x: int(x.get("uid") or 0),
-                reverse=True,
-            )
-            self.messages = list(self.all_messages)
-            self._populate_message_list()
-            return len(new_items)
-
-        # Check lowest existing UID to verify if new items are strictly older
-        min_existing_uid = min(int(m.get("uid") or 0) for m in self.all_messages)
-        are_all_older = all(int(m.get("uid") or 0) < min_existing_uid for m in new_items)
-
-        if are_all_older and len(self.messages) == len(self.all_messages):
-            # Sort new older items descending by UID
-            new_items.sort(
-                key=lambda x: int(x.get("uid") or 0),
-                reverse=True,
-            )
-            start_index = len(self.messages)
-            self.all_messages.extend(new_items)
-            self.messages.extend(new_items)
-
-            # Safely append only the new rows without resetting selection or focus
-            self.list_messages.Freeze()
-            try:
-                for offset, m in enumerate(new_items):
-                    index = self.list_messages.InsertItem(start_index + offset, str(m.get("status", "Nová")))
-                    clean_from = clean_header_text(m.get("sender", ""))
-                    clean_subj = clean_header_text(m.get("subject", ""))
-                    clean_dt = clean_header_text(m.get("date", ""))
-                    self.list_messages.SetItem(index, 1, clean_from)
-                    self.list_messages.SetItem(index, 2, clean_subj)
-                    self.list_messages.SetItem(index, 3, clean_dt)
-                    self.list_messages.SetItem(index, 4, str(m.get("size", "")))
-            finally:
-                self.list_messages.Thaw()
-        else:
-            # Re-sort and repopulate maintaining selection
-            combined = list(self.all_messages) + new_items
-            combined.sort(
-                key=lambda x: int(x.get("uid") or 0),
-                reverse=True,
-            )
-            self.all_messages = combined
-            self.messages = list(combined)
-            self._populate_message_list()
+        # Sort combined messages descending by UID (newest to oldest)
+        combined = list(self.all_messages) + new_items
+        combined.sort(
+            key=lambda x: int(x.get("uid") or 0),
+            reverse=True,
+        )
+        self.all_messages = combined
+        self.messages = list(combined)
+        self._populate_message_list()
 
         return len(new_items)
 
