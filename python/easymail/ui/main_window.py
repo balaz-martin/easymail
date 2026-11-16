@@ -270,14 +270,11 @@ class EasyMailMainWindow(wx.Frame):
             self._add_account_to_tree(payload)
 
             inbox_msgs = payload.get("messages", [])
-            has_more = payload.get("has_more", False)
             if inbox_msgs:
-                self._merge_incoming_messages(inbox_msgs)
+                added_count = self._merge_incoming_messages(inbox_msgs)
                 msg_count = len(self.messages)
-                if has_more:
-                    self.SetStatusText(
-                        f"Přihlášení úspěšné – v této složce načteno {msg_count} zpráv (stahuji další na pozadí...)", 0
-                    )
+                if added_count > 0:
+                    self.SetStatusText(f"Synchronizováno: načteno {msg_count} zpráv...", 0)
                     self._schedule_next_sync_batch()
                 else:
                     self.SetStatusText(f"Přihlášení úspěšné – v této složce načteno {msg_count} zpráv", 0)
@@ -285,6 +282,7 @@ class EasyMailMainWindow(wx.Frame):
                 self.SetStatusText(f"Účet {email_addr} byl úspěšně připojen a ověřen", 0)
 
         elif event_type in ("account.create_failed", "sync.failed", "sync.error"):
+            self._is_syncing_more = False
             reason = (
                 payload.get("error")
                 or payload.get("reason")
@@ -299,14 +297,10 @@ class EasyMailMainWindow(wx.Frame):
         elif event_type == "folder.synced":
             self._is_syncing_more = False
             synced_msgs = payload.get("messages", [])
-            has_more = payload.get("has_more", False)
-            if synced_msgs:
-                self._merge_incoming_messages(synced_msgs)
+            added_count = self._merge_incoming_messages(synced_msgs) if synced_msgs else 0
             msg_count = len(self.messages)
-            if has_more:
-                self.SetStatusText(
-                    f"Přihlášení úspěšné – v této složce načteno {msg_count} zpráv (stahuji další na pozadí...)", 0
-                )
+            if added_count > 0:
+                self.SetStatusText(f"Synchronizováno: načteno {msg_count} zpráv...", 0)
                 self._schedule_next_sync_batch()
             else:
                 self.SetStatusText(f"Přihlášení úspěšné – v této složce načteno {msg_count} zpráv", 0)
@@ -397,8 +391,11 @@ class EasyMailMainWindow(wx.Frame):
 
         self.tree_folders.Expand(acct_node)
 
-    def _merge_incoming_messages(self, incoming: List[Dict[str, Any]]) -> None:
-        """Merge incoming sync messages preserving order and updating UI smoothly."""
+    def _merge_incoming_messages(self, incoming: List[Dict[str, Any]]) -> int:
+        """Merge incoming sync messages and return number of newly added messages."""
+        if not incoming:
+            return 0
+
         cleaned_incoming = []
         for m in incoming:
             item = dict(m)
@@ -413,9 +410,51 @@ class EasyMailMainWindow(wx.Frame):
             if str(m.get("id") or m.get("uid") or "") not in existing_ids
         ]
 
-        if new_items or not self.all_messages:
+        if not new_items:
+            return 0
+
+        # Check if list was empty or if new items are older messages that belong at the end
+        if not self.all_messages:
+            self.all_messages = new_items
+            self.all_messages.sort(
+                key=lambda x: int(x.get("uid") or 0),
+                reverse=True,
+            )
+            self.messages = list(self.all_messages)
+            self._populate_message_list()
+            return len(new_items)
+
+        # Check lowest existing UID to verify if new items are strictly older
+        min_existing_uid = min(int(m.get("uid") or 0) for m in self.all_messages)
+        are_all_older = all(int(m.get("uid") or 0) < min_existing_uid for m in new_items)
+
+        if are_all_older and len(self.messages) == len(self.all_messages):
+            # Sort new older items descending by UID
+            new_items.sort(
+                key=lambda x: int(x.get("uid") or 0),
+                reverse=True,
+            )
+            start_index = len(self.messages)
+            self.all_messages.extend(new_items)
+            self.messages.extend(new_items)
+
+            # Safely append only the new rows without resetting selection or focus
+            self.list_messages.Freeze()
+            try:
+                for offset, m in enumerate(new_items):
+                    index = self.list_messages.InsertItem(start_index + offset, str(m.get("status", "Nová")))
+                    clean_from = clean_header_text(m.get("sender", ""))
+                    clean_subj = clean_header_text(m.get("subject", ""))
+                    clean_dt = clean_header_text(m.get("date", ""))
+                    self.list_messages.SetItem(index, 1, clean_from)
+                    self.list_messages.SetItem(index, 2, clean_subj)
+                    self.list_messages.SetItem(index, 3, clean_dt)
+                    self.list_messages.SetItem(index, 4, str(m.get("size", "")))
+            finally:
+                self.list_messages.Thaw()
+        else:
+            # Re-sort and repopulate maintaining selection
             combined = list(self.all_messages) + new_items
-            # Sort newest first by numeric UID if available
             combined.sort(
                 key=lambda x: int(x.get("uid") or 0),
                 reverse=True,
@@ -424,8 +463,10 @@ class EasyMailMainWindow(wx.Frame):
             self.messages = list(combined)
             self._populate_message_list()
 
+        return len(new_items)
+
     def _schedule_next_sync_batch(self) -> None:
-        """Seamlessly trigger next sync batch after a brief interval to fetch older messages."""
+        """Seamlessly trigger next sync batch after 1500 ms to fetch older messages."""
         if self._is_syncing_more or not self.core:
             return
         self._is_syncing_more = True
@@ -436,8 +477,10 @@ class EasyMailMainWindow(wx.Frame):
                     self.core.execute("sync.all")
                 except Exception:
                     self._is_syncing_more = False
+            else:
+                self._is_syncing_more = False
 
-        wx.CallLater(2500, _delayed_sync)
+        wx.CallLater(1500, _delayed_sync)
 
     def _populate_message_list(self, preferred_index: int = 0) -> None:
         count = len(self.messages)
