@@ -37,7 +37,7 @@ pub struct Database {
 impl Database {
     /// Open or create an encrypted database at the given path with the provided key.
     ///
-    /// Executes PRAGMA key, checks encryption integrity, and verifies FTS5 support.
+    /// Executes PRAGMA key, sets WAL pragmas, checks encryption integrity, and verifies FTS5 support.
     pub fn open(path: &Path, key: &[u8; DATABASE_KEY_LEN]) -> CoreResult<Self> {
         let conn = Connection::open_with_flags(
             path,
@@ -49,6 +49,7 @@ impl Database {
 
         let db = Self { conn };
         db.apply_key(key)?;
+        db.configure_performance_pragmas()?;
         db.verify_encryption_and_fts5()?;
         db.init_schema_migrations_table()?;
 
@@ -62,6 +63,7 @@ impl Database {
 
         let db = Self { conn };
         db.apply_key(key)?;
+        db.configure_performance_pragmas()?;
         db.verify_encryption_and_fts5()?;
         db.init_schema_migrations_table()?;
 
@@ -75,6 +77,19 @@ impl Database {
         self.conn
             .execute_batch(&pragma)
             .map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.key_failed"))?;
+        Ok(())
+    }
+
+    /// Configure SQLite performance and concurrency pragmas including WAL mode and non-blocking timeout.
+    fn configure_performance_pragmas(&self) -> CoreResult<()> {
+        self.conn
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA temp_store = MEMORY;",
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.pragma_config_failed"))?;
         Ok(())
     }
 

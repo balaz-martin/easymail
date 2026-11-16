@@ -190,13 +190,14 @@ impl EasyMailCorePy {
 
     fn poll_events(&self, max_items: usize, timeout_ms: u64) -> Vec<EventEnvelopePy> {
         let events = self.inner.poll_events(max_items, timeout_ms);
-        // Persist accounts and synced message headers into local SQLite vault
+        // Persist accounts and synced message headers into local SQLite vault using fast batch operations
         if let Ok(mut db_guard) = self.database.lock() {
             if let Some(ref mut db) = *db_guard {
                 for evt in &events {
                     if evt.event_type == "folder.synced" || evt.event_type == "account.created" {
                         let acct_id = evt.account_id.as_deref().unwrap_or("");
                         if let Some(msgs_val) = evt.payload.get("messages").and_then(|v| v.as_array()) {
+                            let mut records = Vec::with_capacity(msgs_val.len());
                             for m in msgs_val {
                                 let uid = m.get("uid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                                 if uid > 0 {
@@ -208,7 +209,7 @@ impl EasyMailCorePy {
                                     }).to_string();
                                     let date = m.get("date").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                     let size = m.get("size").and_then(|v| v.as_u64()).unwrap_or(1024) as u32;
-                                    let rec = MessageRecord {
+                                    records.push(MessageRecord {
                                         id: format!("{}:{}", acct_id, uid),
                                         account_id: acct_id.to_string(),
                                         folder_id: "INBOX".to_string(),
@@ -222,9 +223,16 @@ impl EasyMailCorePy {
                                         body_cache_state: "headers_only".to_string(),
                                         created_at: now.clone(),
                                         updated_at: now,
-                                    };
-                                    let _ = db.messages().upsert(&rec);
+                                    });
                                 }
+                            }
+                            if !records.is_empty() {
+                                // Execute batch upsert inside a single quick transaction
+                                let _ = db.connection().execute("BEGIN IMMEDIATE;", []);
+                                for rec in &records {
+                                    let _ = db.messages().upsert(rec);
+                                }
+                                let _ = db.connection().execute("COMMIT;", []);
                             }
                         }
                     }

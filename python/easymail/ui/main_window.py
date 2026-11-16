@@ -2,7 +2,7 @@
 
 Layout:
   1. Folder and account tree (Ctrl+1)
-  2. Message list (Ctrl+2)
+  2. Message list (Ctrl+2) using virtual ListCtrl for non-blocking 5,000+ item performance
   3. Message preview (Ctrl+3, toggle F8)
   4. Separate Message Reader Window (Enter/Escape)
   5. Message Composer Window (Ctrl+N, Ctrl+R, Ctrl+Shift+R, Ctrl+L)
@@ -36,6 +36,39 @@ from easymail.ui.settings_dialog import SettingsDialog
 from easymail.ui.shortcut_manager_dialog import ShortcutManagerDialog
 
 
+class VirtualMessageListCtrl(wx.ListCtrl):
+    """Accessible virtual ListCtrl that supports 50,000+ items without UI freeze (§10.1)."""
+
+    def __init__(self, parent: wx.Window):
+        super().__init__(
+            parent,
+            style=wx.LC_REPORT | wx.LC_VIRTUAL | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
+        )
+        self._items: List[Dict[str, Any]] = []
+
+    def set_items(self, items: List[Dict[str, Any]]) -> None:
+        self._items = items
+        self.SetItemCount(len(items))
+
+    def get_items(self) -> List[Dict[str, Any]]:
+        return self._items
+
+    def OnGetItemText(self, item: int, column: int) -> str:
+        if 0 <= item < len(self._items):
+            m = self._items[item]
+            if column == 0:
+                return str(m.get("status", "Nová"))
+            elif column == 1:
+                return clean_header_text(m.get("sender", ""))
+            elif column == 2:
+                return clean_header_text(m.get("subject", ""))
+            elif column == 3:
+                return clean_header_text(m.get("date", ""))
+            elif column == 4:
+                return str(m.get("size", ""))
+        return ""
+
+
 class EasyMailMainWindow(wx.Frame):
     """Accessible three-pane main window for EasyMail."""
 
@@ -55,6 +88,11 @@ class EasyMailMainWindow(wx.Frame):
         self.open_readers: List[MessageReaderWindow] = []
         self.open_composers: List[MessageComposerWindow] = []
         self._current_selected_msg_id: Optional[str] = None
+
+        # Coalescing refresh timer and background list worker controls
+        self._refresh_pending = False
+        self._list_worker_running = False
+        self._coalescing_timer: Optional[wx.Timer] = None
 
         # Menu bar
         self.menu_bar = EasyMailMenuBar(self.registry, dispatcher=self.on_action)
@@ -86,18 +124,8 @@ class EasyMailMainWindow(wx.Frame):
                 for acct in parsed:
                     self._add_account_to_tree(acct)
 
-                # Preload cached messages from local SQLite storage without 250 cap immediately
-                try:
-                    if hasattr(self.core, "list_messages"):
-                        raw_msgs = self.core.list_messages("INBOX", 50000)
-                    else:
-                        raw_msgs = self.core.query("message.list", json.dumps({"folder_id": "INBOX", "limit": 50000}))
-                    cached = json.loads(raw_msgs) if isinstance(raw_msgs, str) else raw_msgs
-                    if isinstance(cached, list) and cached:
-                        self._merge_incoming_messages(cached)
-                        self.SetStatusText(f"Počet zpráv: {len(self.messages)} (uloženo offline)", 0)
-                except Exception:
-                    pass
+                # Preload cached messages from local storage in background worker thread
+                self._trigger_background_list_messages()
 
                 # Automatically trigger background IMAP resumable sync
                 self.on_action("sync.all")
@@ -143,10 +171,8 @@ class EasyMailMainWindow(wx.Frame):
         search_sizer.Add(self.txt_search, 1, wx.EXPAND)
         messages_sizer.Add(search_sizer, 0, wx.EXPAND | wx.ALL, 6)
 
-        self.list_messages = wx.ListCtrl(
-            self.panel_messages,
-            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
-        )
+        # Virtual ListCtrl for instant 50,000+ item performance
+        self.list_messages = VirtualMessageListCtrl(self.panel_messages)
         self.list_messages.SetName("Seznam zpráv")
         self.list_messages.SetHelpText("Seznam zpráv ve složce. Pohyb šipkami nahoru a dolů. Enter otevře zprávu.")
         self.list_messages.InsertColumn(0, "Stav", width=90)
@@ -276,8 +302,60 @@ class EasyMailMainWindow(wx.Frame):
             self.event_timer = wx.Timer(self)
             self.Bind(wx.EVT_TIMER, self.on_poll_events, self.event_timer)
             self.event_timer.Start(50)
+
+            # Coalescing timer to batch UI list updates to at most once per 2.5 seconds during fast sync
+            self._coalescing_timer = wx.Timer(self)
+            self.Bind(wx.EVT_TIMER, self._on_coalescing_timeout, self._coalescing_timer)
         except Exception:
             pass
+
+    def _schedule_coalesced_refresh(self) -> None:
+        """Schedule coalesced refresh to avoid event flooding in wxPython."""
+        self._refresh_pending = True
+        if self._coalescing_timer and not self._coalescing_timer.IsRunning():
+            self._coalescing_timer.StartOnce(2500)
+
+    def _on_coalescing_timeout(self, _event: wx.TimerEvent) -> None:
+        """Trigger message list refresh when coalescing timer expires."""
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self._trigger_background_list_messages()
+
+    def _trigger_background_list_messages(self) -> None:
+        """Fetch messages from database in a background thread, never blocking UI thread."""
+        if not self.core or self._list_worker_running:
+            return
+
+        self._list_worker_running = True
+
+        def _worker() -> None:
+            cached_msgs: List[Dict[str, Any]] = []
+            try:
+                if hasattr(self.core, "list_messages"):
+                    raw_msgs = self.core.list_messages("INBOX", 50000)
+                else:
+                    raw_msgs = self.core.query("message.list", json.dumps({"folder_id": "INBOX", "limit": 50000}))
+                parsed = json.loads(raw_msgs) if isinstance(raw_msgs, str) else raw_msgs
+                if isinstance(parsed, list):
+                    cached_msgs = parsed
+            except Exception:
+                pass
+
+            wx.CallAfter(self._on_background_messages_loaded, cached_msgs)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_background_messages_loaded(self, incoming: List[Dict[str, Any]]) -> None:
+        """Handle background messages arrival on GUI thread."""
+        self._list_worker_running = False
+        if incoming:
+            self._merge_incoming_messages(incoming)
+            self.SetStatusText(f"Počet zpráv: {len(self.messages)}", 0)
+
+        # If another batch arrived while worker was busy, schedule one more refresh
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self._trigger_background_list_messages()
 
     def on_poll_events(self, _event: wx.TimerEvent) -> None:
         """Poll backend events and dispatch UI updates on GUI thread."""
@@ -325,10 +403,15 @@ class EasyMailMainWindow(wx.Frame):
 
         elif event_type == "folder.synced":
             synced_msgs = payload.get("messages", [])
-            if synced_msgs:
-                self._merge_incoming_messages(synced_msgs)
-            msg_count = len(self.messages)
             has_more = payload.get("has_more", False)
+            if synced_msgs:
+                if has_more:
+                    # Ingest without rebuilding list immediately; schedule coalesced refresh
+                    self._schedule_coalesced_refresh()
+                else:
+                    self._merge_incoming_messages(synced_msgs)
+
+            msg_count = len(self.messages)
             if has_more:
                 self.SetStatusText(f"Synchronizuji poštu... Počet zpráv: {msg_count}", 0)
             else:
@@ -375,7 +458,7 @@ class EasyMailMainWindow(wx.Frame):
                     # Automatically mark message as read upon body load (§4.1, §6.2)
                     if m.get("status") != "Přečteno":
                         m["status"] = "Přečteno"
-                        self.list_messages.SetItem(idx, 0, "Přečteno")
+                        self.list_messages.RefreshItem(idx)
 
             idx = self.list_messages.GetFirstSelected()
             if 0 <= idx < len(self.messages):
@@ -404,7 +487,7 @@ class EasyMailMainWindow(wx.Frame):
             for idx, m in enumerate(self.messages):
                 if m.get("id") == msg_id or str(m.get("uid")) == str(msg_id):
                     m["status"] = "Přečteno" if is_read else "Nová"
-                    self.list_messages.SetItem(idx, 0, m["status"])
+                    self.list_messages.RefreshItem(idx)
                     break
 
     def _add_account_to_tree(self, account_data: Dict[str, Any]) -> None:
@@ -458,16 +541,13 @@ class EasyMailMainWindow(wx.Frame):
         return len(new_items)
 
     def _populate_message_list(self, preferred_index: int = 0) -> None:
+        """Update virtual ListCtrl count and preserve screen reader focus and selection (§10.1)."""
         count = len(self.messages)
         if count == 0:
-            self.list_messages.Freeze()
-            try:
-                self.list_messages.DeleteAllItems()
-                self.txt_preview.Clear()
-                self._update_preview_attachments([])
-                self.txt_preview_headers.SetLabel("Žádné zprávy.")
-            finally:
-                self.list_messages.Thaw()
+            self.list_messages.set_items([])
+            self.txt_preview.Clear()
+            self._update_preview_attachments([])
+            self.txt_preview_headers.SetLabel("Žádné zprávy.")
             return
 
         # Determine target index preserving current selection/focus ID
@@ -483,23 +563,13 @@ class EasyMailMainWindow(wx.Frame):
 
         target_idx = max(0, min(target_idx, count - 1))
 
-        self.list_messages.Freeze()
-        try:
-            self.list_messages.DeleteAllItems()
-            for idx, m in enumerate(self.messages):
-                index = self.list_messages.InsertItem(idx, str(m.get("status", "Nová")))
-                clean_from = clean_header_text(m.get("sender", ""))
-                clean_subj = clean_header_text(m.get("subject", ""))
-                clean_dt = clean_header_text(m.get("date", ""))
-                self.list_messages.SetItem(index, 1, clean_from)
-                self.list_messages.SetItem(index, 2, clean_subj)
-                self.list_messages.SetItem(index, 3, clean_dt)
-                self.list_messages.SetItem(index, 4, str(m.get("size", "")))
+        # Instant O(1) virtual update without UI freeze
+        self.list_messages.set_items(self.messages)
+        self.list_messages.Refresh()
 
+        if count > 0:
             self.list_messages.Select(target_idx)
             self.list_messages.Focus(target_idx)
-        finally:
-            self.list_messages.Thaw()
 
     def _remove_message_from_list_and_refocus(self, msg_id: Optional[str]) -> None:
         if not msg_id:
@@ -535,7 +605,8 @@ class EasyMailMainWindow(wx.Frame):
             self._populate_message_list()
             self.SetStatusText(f"Doručená pošta. Počet zpráv: {len(self.messages)}", 0)
         else:
-            self.list_messages.DeleteAllItems()
+            self.messages = []
+            self.list_messages.set_items([])
             self.txt_preview.Clear()
             self._update_preview_attachments([])
             self.txt_preview_headers.SetLabel("Složka je prázdná.")
@@ -918,13 +989,14 @@ class EasyMailMainWindow(wx.Frame):
 
     def _on_body_fetched_direct(self, msg_id: str, body_text: Optional[str], attachments: Optional[List[Dict[str, Any]]]) -> None:
         """Update message list cache and preview if the selection still matches."""
-        for m in self.messages:
+        for idx, m in enumerate(self.messages):
             if str(m.get("uid", "")) == msg_id or str(m.get("id", "")) == msg_id:
                 if body_text is not None:
                     m["body"] = body_text
                     m["body_loaded"] = True
                 if attachments is not None:
                     m["attachments"] = attachments
+                self.list_messages.RefreshItem(idx)
 
         if self._current_selected_msg_id == msg_id:
             if body_text is not None:
@@ -1012,7 +1084,7 @@ class EasyMailMainWindow(wx.Frame):
             new_is_read = not is_currently_read
             new_status = "Přečteno" if new_is_read else "Nepřečteno"
             msg["status"] = new_status
-            self.list_messages.SetItem(idx, 0, new_status)
+            self.list_messages.RefreshItem(idx)
             self.SetStatusText(f"Zpráva označena jako {new_status.lower()}", 0)
 
             msg_id = str(msg.get("id") or msg.get("uid") or "")
@@ -1211,6 +1283,8 @@ class EasyMailMainWindow(wx.Frame):
         """Safe shutdown."""
         if hasattr(self, "event_timer") and self.event_timer.IsRunning():
             self.event_timer.Stop()
+        if hasattr(self, "_coalescing_timer") and self._coalescing_timer and self._coalescing_timer.IsRunning():
+            self._coalescing_timer.Stop()
         for reader in list(self.open_readers):
             try:
                 reader.Close()
