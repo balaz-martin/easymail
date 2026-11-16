@@ -83,7 +83,7 @@ fn parse_params(params_json: Option<&str>) -> PyResult<serde_json::Value> {
 /// Python-facing facade for EasyMailCore.
 #[pyclass]
 pub struct EasyMailCorePy {
-    inner: EasyMailCore,
+    inner: Arc<Mutex<EasyMailCore>>,
     database: Arc<Mutex<Option<Database>>>,
     db_path: String,
 }
@@ -99,13 +99,13 @@ impl EasyMailCorePy {
             database_path: effective_path.clone(),
         };
         Self {
-            inner: EasyMailCore::new(config),
+            inner: Arc::new(Mutex::new(EasyMailCore::new(config))),
             database: Arc::new(Mutex::new(None)),
             db_path: effective_path,
         }
     }
 
-    fn start(&mut self) -> PyResult<()> {
+    fn start(&self) -> PyResult<()> {
         let secret_store = create_default_secret_store();
         if self.db_path != ":memory:" {
             let db_path = Path::new(&self.db_path);
@@ -122,12 +122,21 @@ impl EasyMailCorePy {
                             let smtp_cfg: serde_json::Value =
                                 serde_json::from_str(&acc.smtp_config).unwrap_or(serde_json::json!({}));
 
-                            let cred_key = account_credential_key(&acc.id);
+                            let cred_key_id = account_credential_key(&acc.id);
+                            let cred_key_email = account_credential_key(&acc.email_address.to_ascii_lowercase());
+
                             let pwd_str = secret_store
-                                .retrieve(&cred_key)
+                                .retrieve(&cred_key_id)
                                 .unwrap_or(None)
+                                .or_else(|| secret_store.retrieve(&cred_key_email).unwrap_or(None))
                                 .map(|b| String::from_utf8_lossy(&b).to_string())
                                 .unwrap_or_default();
+
+                            // Ensure credential is kept in both keys
+                            if !pwd_str.is_empty() {
+                                let _ = secret_store.store(&cred_key_id, pwd_str.as_bytes());
+                                let _ = secret_store.store(&cred_key_email, pwd_str.as_bytes());
+                            }
 
                             let params = serde_json::json!({
                                 "id": acc.id,
@@ -140,7 +149,7 @@ impl EasyMailCorePy {
                                 "smtp_host": smtp_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("smtp.seznam.cz"),
                                 "smtp_port": smtp_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(465),
                             });
-                            let _ = self.inner.execute(CommandDto {
+                            let _ = self.inner.lock().unwrap().execute(CommandDto {
                                 command_type: "account.create".to_string(),
                                 params,
                             });
@@ -150,11 +159,49 @@ impl EasyMailCorePy {
                 }
             }
         }
-        self.inner.start().map_err(|e| core_error_to_pyerr(&e))
+        self.inner.lock().unwrap().start().map_err(|e| core_error_to_pyerr(&e))
+    }
+
+    /// Retrieve the stored password for an account by id or lowercase email.
+    pub fn get_account_password(&self, account_id_or_email: &str) -> Option<String> {
+        let trimmed = account_id_or_email.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        let secret_store = create_default_secret_store();
+
+        // 1. Check secret store by id
+        let key_id = account_credential_key(trimmed);
+        if let Ok(Some(bytes)) = secret_store.retrieve(&key_id) {
+            let pwd = String::from_utf8_lossy(&bytes).to_string();
+            if !pwd.is_empty() {
+                return Some(pwd);
+            }
+        }
+
+        // 2. Check secret store by lowercase email
+        let lower = trimmed.to_ascii_lowercase();
+        let key_email = account_credential_key(&lower);
+        if let Ok(Some(bytes)) = secret_store.retrieve(&key_email) {
+            let pwd = String::from_utf8_lossy(&bytes).to_string();
+            if !pwd.is_empty() {
+                return Some(pwd);
+            }
+        }
+
+        // 3. Check via inner core
+        if let Ok(core) = self.inner.lock() {
+            if let Some(pwd) = core.get_account_password(trimmed) {
+                return Some(pwd);
+            }
+        }
+
+        None
     }
 
     #[pyo3(signature = (command_type, params_json = None))]
-    fn execute(&mut self, command_type: String, params_json: Option<String>) -> PyResult<String> {
+    fn execute(&self, command_type: String, params_json: Option<String>) -> PyResult<String> {
         let mut params = parse_params(params_json.as_deref())?;
 
         if command_type == "sync.all" || command_type == "sync.account" {
@@ -182,15 +229,15 @@ impl EasyMailCorePy {
             command_type,
             params,
         };
-        self.inner.execute(cmd).map_err(|e| core_error_to_pyerr(&e))
+        self.inner.lock().unwrap().execute(cmd).map_err(|e| core_error_to_pyerr(&e))
     }
 
-    fn cancel(&mut self, request_id: String) -> PyResult<()> {
-        self.inner.cancel(&request_id).map_err(|e| core_error_to_pyerr(&e))
+    fn cancel(&self, request_id: String) -> PyResult<()> {
+        self.inner.lock().unwrap().cancel(&request_id).map_err(|e| core_error_to_pyerr(&e))
     }
 
     fn poll_events(&self, max_items: usize, timeout_ms: u64) -> Vec<EventEnvelopePy> {
-        let events = self.inner.poll_events(max_items, timeout_ms);
+        let events = self.inner.lock().unwrap().poll_events(max_items, timeout_ms);
         if let Ok(mut db_guard) = self.database.lock() {
             if let Some(ref mut db) = *db_guard {
                 for evt in &events {
@@ -350,7 +397,7 @@ impl EasyMailCorePy {
             query_type,
             params,
         };
-        let result = self.inner.query(q).map_err(|e| core_error_to_pyerr(&e))?;
+        let result = self.inner.lock().unwrap().query(q).map_err(|e| core_error_to_pyerr(&e))?;
         Ok(result.to_string())
     }
 
@@ -404,7 +451,8 @@ impl EasyMailCorePy {
         }
 
         let msg_id_c = message_id.clone();
-        let result = py.allow_threads(|| self.inner.get_or_fetch_message_body(&msg_id_c));
+        let inner_c = self.inner.clone();
+        let result = py.allow_threads(move || inner_c.lock().unwrap().get_or_fetch_message_body(&msg_id_c));
         match result {
             Ok(body) => {
                 if !body.trim().is_empty() {
@@ -444,8 +492,9 @@ impl EasyMailCorePy {
         attachment_paths: Option<Vec<String>>,
     ) -> PyResult<String> {
         let paths = attachment_paths.unwrap_or_default();
-        let result = py.allow_threads(|| {
-            self.inner.send_composed_message(
+        let inner_c = self.inner.clone();
+        let result = py.allow_threads(move || {
+            inner_c.lock().unwrap().send_composed_message(
                 &account_id,
                 &to,
                 &cc,
@@ -462,7 +511,8 @@ impl EasyMailCorePy {
     }
 
     fn list_message_attachments(&self, py: Python<'_>, message_id: String) -> PyResult<String> {
-        let result = py.allow_threads(|| self.inner.list_message_attachments(&message_id));
+        let inner_c = self.inner.clone();
+        let result = py.allow_threads(move || inner_c.lock().unwrap().list_message_attachments(&message_id));
         match result {
             Ok(list) => Ok(serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())),
             Err(e) => Err(core_error_to_pyerr(&e)),
@@ -477,8 +527,11 @@ impl EasyMailCorePy {
         target_path: String,
     ) -> PyResult<bool> {
         let path = std::path::PathBuf::from(target_path);
-        let result = py.allow_threads(|| {
-            self.inner
+        let inner_c = self.inner.clone();
+        let result = py.allow_threads(move || {
+            inner_c
+                .lock()
+                .unwrap()
                 .save_message_attachment(&message_id, attachment_index, &path)
         });
         match result {
@@ -487,20 +540,20 @@ impl EasyMailCorePy {
         }
     }
 
-    fn save_draft(&mut self, draft_json: String) -> PyResult<String> {
+    fn save_draft(&self, draft_json: String) -> PyResult<String> {
         self.execute("composer.save_draft".to_string(), Some(draft_json))
     }
 
-    fn delete_draft(&mut self, draft_id: String) -> PyResult<String> {
+    fn delete_draft(&self, draft_id: String) -> PyResult<String> {
         let params = serde_json::json!({ "draft_id": draft_id });
         self.execute("composer.delete_draft".to_string(), Some(params.to_string()))
     }
 
-    fn enqueue_outbox(&mut self, message_json: String) -> PyResult<String> {
+    fn enqueue_outbox(&self, message_json: String) -> PyResult<String> {
         self.execute("outbox.enqueue".to_string(), Some(message_json))
     }
 
-    fn cancel_outbox(&mut self, outbox_id: String) -> PyResult<String> {
+    fn cancel_outbox(&self, outbox_id: String) -> PyResult<String> {
         let params = serde_json::json!({ "outbox_id": outbox_id });
         self.execute("outbox.cancel_send".to_string(), Some(params.to_string()))
     }
@@ -512,7 +565,8 @@ impl EasyMailCorePy {
                 let _ = db.messages().delete_permanent(&msg_id_c);
             }
         }
-        let result = py.allow_threads(|| self.inner.delete_message(&message_id));
+        let inner_c = self.inner.clone();
+        let result = py.allow_threads(move || inner_c.lock().unwrap().delete_message(&message_id));
         result.map(|_| true).map_err(|e| core_error_to_pyerr(&e))
     }
 
@@ -523,20 +577,22 @@ impl EasyMailCorePy {
                 let _ = db.messages().update_flags(&message_id, flags_json);
             }
         }
-        let result = py.allow_threads(|| self.inner.mark_message_read(&message_id, is_read));
+        let inner_c = self.inner.clone();
+        let result = py.allow_threads(move || inner_c.lock().unwrap().mark_message_read(&message_id, is_read));
         result.map(|_| true).map_err(|e| core_error_to_pyerr(&e))
     }
 
     fn search_messages(&self, py: Python<'_>, account_id: String, query: String) -> PyResult<String> {
-        let result = py.allow_threads(|| self.inner.search_messages(&account_id, &query));
+        let inner_c = self.inner.clone();
+        let result = py.allow_threads(move || inner_c.lock().unwrap().search_messages(&account_id, &query));
         match result {
             Ok(messages) => Ok(serde_json::to_string(&messages).unwrap_or_else(|_| "[]".to_string())),
             Err(e) => Err(core_error_to_pyerr(&e)),
         }
     }
 
-    fn shutdown(&mut self, timeout_ms: u64) -> PyResult<()> {
-        self.inner.shutdown(timeout_ms).map_err(|e| core_error_to_pyerr(&e))
+    fn shutdown(&self, timeout_ms: u64) -> PyResult<()> {
+        self.inner.lock().unwrap().shutdown(timeout_ms).map_err(|e| core_error_to_pyerr(&e))
     }
 }
 

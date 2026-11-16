@@ -1209,6 +1209,51 @@ impl EasyMailCore {
         self
     }
 
+    /// Retrieve the password for an account either by account id or lowercase email address.
+    pub fn get_account_password(&self, account_id_or_email: &str) -> Option<String> {
+        let trimmed = account_id_or_email.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        // Try direct key
+        let key_by_id = account_credential_key(trimmed);
+        if let Ok(Some(bytes)) = self.secret_store.retrieve(&key_by_id) {
+            let s = String::from_utf8_lossy(&bytes).to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+
+        // Try lowercase email key
+        let lower = trimmed.to_ascii_lowercase();
+        let key_by_email = account_credential_key(&lower);
+        if let Ok(Some(bytes)) = self.secret_store.retrieve(&key_by_email) {
+            let s = String::from_utf8_lossy(&bytes).to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+
+        // Check if trimmed matches an account in memory
+        if let Ok(guard) = self.accounts.lock() {
+            for acct in guard.values() {
+                if acct.id == trimmed || acct.email_address.eq_ignore_ascii_case(trimmed) {
+                    let k1 = account_credential_key(&acct.id);
+                    if let Ok(Some(b)) = self.secret_store.retrieve(&k1) {
+                        return Some(String::from_utf8_lossy(&b).to_string());
+                    }
+                    let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
+                    if let Ok(Some(b)) = self.secret_store.retrieve(&k2) {
+                        return Some(String::from_utf8_lossy(&b).to_string());
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
     pub fn start(&mut self) -> CoreResult<()> {
         if self.started {
             return Ok(());
@@ -1260,14 +1305,15 @@ impl EasyMailCore {
         }
 
         let acct = &accounts[0];
-        let cred_key = account_credential_key(&acct.id);
-        let password_opt = self.secret_store.retrieve(&cred_key).unwrap_or(None);
-        let password = match password_opt {
-            Some(pwd_bytes) => String::from_utf8_lossy(&pwd_bytes).to_string(),
-            None => {
-                return Ok("Chyba při načítání textu zprávy: v úložišti hesel nebylo nalezeno heslo k účtu.".to_string());
-            }
-        };
+        let password = self
+            .get_account_password(&acct.id)
+            .or_else(|| self.get_account_password(&acct.email_address))
+            .ok_or_else(|| {
+                CoreError::new_code(
+                    ErrorCode::AuthRequired,
+                    "Chyba při načítání textu zprávy: v úložišti hesel nebylo nalezeno heslo k účtu.",
+                )
+            })?;
 
         let raw_body = fetch_imap_message_body_internal(
             &acct.imap_host,
@@ -1328,17 +1374,12 @@ impl EasyMailCore {
         }
 
         let acct = &accounts[0];
-        let cred_key = account_credential_key(&acct.id);
-        let password_opt = self.secret_store.retrieve(&cred_key).unwrap_or(None);
-        let password = match password_opt {
-            Some(pwd_bytes) => String::from_utf8_lossy(&pwd_bytes).to_string(),
-            None => {
-                return Err(CoreError::new_code(
-                    ErrorCode::AuthRequired,
-                    "attachment.no_password",
-                ));
-            }
-        };
+        let password = self
+            .get_account_password(&acct.id)
+            .or_else(|| self.get_account_password(&acct.email_address))
+            .ok_or_else(|| {
+                CoreError::new_code(ErrorCode::AuthRequired, "attachment.no_password")
+            })?;
 
         let raw_body = fetch_imap_message_body_internal(
             &acct.imap_host,
@@ -1426,19 +1467,12 @@ impl EasyMailCore {
         }
         .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"))?;
 
-        let cred_key = account_credential_key(&acct.id);
-        let password_opt = self.secret_store.retrieve(&cred_key).map_err(|_| {
-            CoreError::new_code(ErrorCode::AuthRequired, "account.credential_retrieval_failed")
-        })?;
-        let password = match password_opt {
-            Some(pwd_bytes) => String::from_utf8_lossy(&pwd_bytes).to_string(),
-            None => {
-                return Err(CoreError::new_code(
-                    ErrorCode::AuthRequired,
-                    "account.no_password",
-                ));
-            }
-        };
+        let password = self
+            .get_account_password(&acct.id)
+            .or_else(|| self.get_account_password(&acct.email_address))
+            .ok_or_else(|| {
+                CoreError::new_code(ErrorCode::AuthRequired, "account.no_password")
+            })?;
 
         let mut draft_attachments = Vec::new();
         for path_str in attachment_paths {
@@ -1515,7 +1549,7 @@ impl EasyMailCore {
         }
     }
 
-    pub fn execute(&mut self, command: CommandDto) -> CoreResult<String> {
+    pub fn execute(&self, command: CommandDto) -> CoreResult<String> {
         if self.shutdown_initiated.load(Ordering::SeqCst) {
             return Err(CoreError::new_code(
                 ErrorCode::InternalError,
@@ -2002,10 +2036,12 @@ impl EasyMailCore {
                         };
 
                         if let Some(acct) = acct_opt {
-                            let cred_key = account_credential_key(&acct.id);
+                            let k1 = account_credential_key(&acct.id);
+                            let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
                             let password = sec_c
-                                .retrieve(&cred_key)
+                                .retrieve(&k1)
                                 .unwrap_or(None)
+                                .or_else(|| sec_c.retrieve(&k2).unwrap_or(None))
                                 .map(|b| String::from_utf8_lossy(&b).to_string())
                                 .unwrap_or_default();
 
@@ -2164,8 +2200,14 @@ impl EasyMailCore {
                 };
 
                 if let Some(acct) = acct_opt {
-                    let cred_key = account_credential_key(&acct.id);
-                    if let Ok(Some(pwd_bytes)) = secret_store.retrieve(&cred_key) {
+                    let k1 = account_credential_key(&acct.id);
+                    let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
+                    let pwd_opt = secret_store
+                        .retrieve(&k1)
+                        .unwrap_or(None)
+                        .or_else(|| secret_store.retrieve(&k2).unwrap_or(None));
+
+                    if let Some(pwd_bytes) = pwd_opt {
                         let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
                         let folder_str = folder.to_string();
 
@@ -2267,8 +2309,13 @@ impl EasyMailCore {
                 });
 
                 for acct in accounts {
-                    let cred_key = account_credential_key(&acct.id);
-                    let password_opt = secret_store.retrieve(&cred_key).unwrap_or(None);
+                    let k1 = account_credential_key(&acct.id);
+                    let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
+                    let password_opt = secret_store
+                        .retrieve(&k1)
+                        .unwrap_or(None)
+                        .or_else(|| secret_store.retrieve(&k2).unwrap_or(None));
+
                     if let Some(pwd_bytes) = password_opt {
                         let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
                         let cancel_flag_c = cancel_flag.clone();
@@ -2380,15 +2427,19 @@ impl EasyMailCore {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(465) as u16;
 
-                let cred_key = account_credential_key(&id);
+                let cred_key_id = account_credential_key(&id);
+                let cred_key_email = account_credential_key(&email.to_ascii_lowercase());
+
                 let effective_password = if password.is_empty() {
                     secret_store
-                        .retrieve(&cred_key)
+                        .retrieve(&cred_key_id)
                         .unwrap_or(None)
+                        .or_else(|| secret_store.retrieve(&cred_key_email).unwrap_or(None))
                         .map(|b| String::from_utf8_lossy(&b).to_string())
                         .unwrap_or_default()
                 } else {
-                    let _ = secret_store.store(&cred_key, password.as_bytes());
+                    let _ = secret_store.store(&cred_key_id, password.as_bytes());
+                    let _ = secret_store.store(&cred_key_email, password.as_bytes());
                     password.clone()
                 };
 
@@ -2550,8 +2601,10 @@ impl EasyMailCore {
                     }
                     if let Some(pwd) = params.get("password").and_then(|v| v.as_str()) {
                         if !pwd.is_empty() {
-                            let cred_key = account_credential_key(id);
-                            let _ = secret_store.store(&cred_key, pwd.as_bytes());
+                            let cred_key_id = account_credential_key(id);
+                            let cred_key_email = account_credential_key(&item.email_address.to_ascii_lowercase());
+                            let _ = secret_store.store(&cred_key_id, pwd.as_bytes());
+                            let _ = secret_store.store(&cred_key_email, pwd.as_bytes());
                         }
                     }
                     let payload = serde_json::json!({ "id": id, "status": "updated" });
@@ -2568,9 +2621,18 @@ impl EasyMailCore {
 
             if command_type == "account.delete" {
                 let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                accounts_map.lock().unwrap().remove(id);
-                let cred_key = account_credential_key(id);
-                let _ = secret_store.delete(&cred_key);
+                let email_addr = {
+                    let mut map = accounts_map.lock().unwrap();
+                    map.remove(id).map(|a| a.email_address)
+                };
+
+                let cred_key_id = account_credential_key(id);
+                let _ = secret_store.delete(&cred_key_id);
+
+                if let Some(email) = email_addr {
+                    let cred_key_email = account_credential_key(&email.to_ascii_lowercase());
+                    let _ = secret_store.delete(&cred_key_email);
+                }
 
                 let payload = serde_json::json!({ "id": id, "status": "deleted" });
                 let evt = EventEnvelope::new("account.deleted", Some(request_id_task.clone()))
@@ -2625,7 +2687,7 @@ impl EasyMailCore {
         Ok(request_id)
     }
 
-    pub fn cancel(&mut self, request_id: &str) -> CoreResult<()> {
+    pub fn cancel(&self, request_id: &str) -> CoreResult<()> {
         let tokens = self.cancellation_tokens.lock().unwrap();
         if let Some(flag) = tokens.get(request_id) {
             flag.store(true, Ordering::SeqCst);
@@ -2728,9 +2790,11 @@ impl EasyMailCore {
         };
 
         if let Some(acct) = accounts.first() {
-            let cred_key = account_credential_key(&acct.id);
-            if let Ok(Some(pwd_bytes)) = self.secret_store.retrieve(&cred_key) {
-                let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+            let pwd_opt = self
+                .get_account_password(&acct.id)
+                .or_else(|| self.get_account_password(&acct.email_address));
+
+            if let Some(pwd) = pwd_opt {
                 if uid > 0 {
                     let _ = update_imap_message_flag(
                         &acct.imap_host,
@@ -2772,9 +2836,11 @@ impl EasyMailCore {
         };
 
         if let Some(acct) = accounts.first() {
-            let cred_key = account_credential_key(&acct.id);
-            if let Ok(Some(pwd_bytes)) = self.secret_store.retrieve(&cred_key) {
-                let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+            let pwd_opt = self
+                .get_account_password(&acct.id)
+                .or_else(|| self.get_account_password(&acct.email_address));
+
+            if let Some(pwd) = pwd_opt {
                 if uid > 0 {
                     let _ = update_imap_message_flag(
                         &acct.imap_host,
@@ -2884,6 +2950,7 @@ mod tests {
         core.execute(CommandDto::with_params("account.create", params)).unwrap();
 
         let cred_key = easymail_crypto::account_credential_key("acc-pers-1");
+        let cred_key_email = easymail_crypto::account_credential_key("test@seznam.cz");
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
         let mut found = false;
         while std::time::Instant::now() < deadline {
@@ -2895,6 +2962,13 @@ mod tests {
             }
         }
         assert!(found, "credential must exist in secret store within timeout");
+
+        // Verify lookup by id and email address
+        assert_eq!(core.get_account_password("acc-pers-1").as_deref(), Some("SuperSecretPassword123"));
+        assert_eq!(core.get_account_password("TEST@seznam.cz").as_deref(), Some("SuperSecretPassword123"));
+
+        let pwd_by_email = store.retrieve(&cred_key_email).unwrap();
+        assert_eq!(pwd_by_email.map(|b| String::from_utf8(b).unwrap()), Some("SuperSecretPassword123".to_string()));
 
         core.shutdown(1000).unwrap();
     }
