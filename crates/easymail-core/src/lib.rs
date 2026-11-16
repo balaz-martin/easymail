@@ -864,7 +864,7 @@ where
 
     let mut server_uids: Vec<u32> = Vec::new();
 
-    // Query all server UIDs using UID SEARCH ALL
+    // Query all server UIDs using UID SEARCH ALL handling multi-line replies
     if exists_count > 0 && !cancel_flag.load(Ordering::SeqCst) {
         let search_cmd = "A04 UID SEARCH ALL\r\n";
         let _ = stream.get_mut().write_all(search_cmd.as_bytes());
@@ -875,15 +875,51 @@ where
             if stream.read_line(&mut line).is_err() || line.is_empty() {
                 break;
             }
-            if line.starts_with("* SEARCH") {
-                for token in line[8..].split_whitespace() {
-                    if let Ok(uid) = token.parse::<u32>() {
-                        server_uids.push(uid);
-                    }
-                }
-            }
+
             if line.starts_with("A04 OK") || line.starts_with("A04 NO") || line.starts_with("A04 BAD") {
                 break;
+            }
+
+            let slice = if line.starts_with("* SEARCH") {
+                &line[8..]
+            } else if line.starts_with('*') {
+                &line[1..]
+            } else {
+                &line[..]
+            };
+
+            for token in slice.split_whitespace() {
+                if let Ok(uid) = token.parse::<u32>() {
+                    server_uids.push(uid);
+                }
+            }
+        }
+
+        // If UID SEARCH returned fewer UIDs than EXISTS count, fetch all UIDs via sequence range 1:*
+        if (server_uids.len() as u32) < exists_count {
+            server_uids.clear();
+            let seq_fetch_cmd = format!("A04B UID FETCH 1:{} (UID)\r\n", exists_count);
+            let _ = stream.get_mut().write_all(seq_fetch_cmd.as_bytes());
+            let _ = stream.get_mut().flush();
+
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).is_err() || line.is_empty() {
+                    break;
+                }
+                if line.starts_with("* ") && line.contains("FETCH") && line.contains("UID ") {
+                    if let Some(pos) = line.find("UID ") {
+                        let rest = &line[pos + 4..];
+                        if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
+                            if let Ok(uid) = rest[..end].parse::<u32>() {
+                                server_uids.push(uid);
+                            }
+                        }
+                    }
+                }
+                if line.starts_with("A04B OK") || line.starts_with("A04B NO") || line.starts_with("A04B BAD") {
+                    break;
+                }
             }
         }
     }

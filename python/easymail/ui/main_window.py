@@ -70,7 +70,24 @@ class EasyMailMainWindow(wx.Frame):
         self._setup_shortcuts()
         self._setup_event_timer()
 
+        # Load accounts from core upon startup and trigger initial sync
+        wx.CallAfter(self._load_initial_state)
+
         self.Bind(wx.EVT_CLOSE, self.on_close)
+
+    def _load_initial_state(self) -> None:
+        """Query existing accounts from core and start synchronization (§3.2, §6)."""
+        if not self.core:
+            return
+        try:
+            raw_accs = self.core.query("account.list", None)
+            parsed = json.loads(raw_accs) if isinstance(raw_accs, str) else raw_accs
+            if isinstance(parsed, list) and parsed:
+                for acct in parsed:
+                    self._add_account_to_tree(acct)
+                self.on_action("sync.all")
+        except Exception:
+            pass
 
     def _init_layout(self) -> None:
         """Create the three primary panes with accessibility attributes (§10.1)."""
