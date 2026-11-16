@@ -22,6 +22,17 @@ from easymail.actions.registry import get_default_registry
 from easymail.ui.main_window import EasyMailMainWindow
 
 
+def get_default_database_path() -> str:
+    """Return standard persistent database path (%LOCALAPPDATA%\\EasyMail\\easymail.db)."""
+    appdata = os.environ.get("LOCALAPPDATA")
+    if appdata:
+        db_dir = os.path.join(appdata, "EasyMail")
+    else:
+        db_dir = os.path.join(os.path.expanduser("~"), ".easymail")
+    os.makedirs(db_dir, exist_ok=True)
+    return os.path.join(db_dir, "easymail.db")
+
+
 class EasyMailApp(wx.App):
     """EasyMail wxPython application instance managing backend lifecycle."""
 
@@ -34,13 +45,10 @@ class EasyMailApp(wx.App):
         self.SetAppName("EasyMail")
         self.SetAppDisplayName("EasyMail 3.0")
 
-        # Start Rust Tokio core and encrypted database backend (§3.1, §3.2, §5)
+        # Start Rust Tokio core and encrypted SQLCipher database backend (§3.1, §3.2, §5)
         if EasyMailCorePy is not None:
             try:
-                db_dir = os.path.join(os.path.expanduser("~"), ".easymail")
-                os.makedirs(db_dir, exist_ok=True)
-                db_path = os.path.join(db_dir, "easymail_vault.db")
-
+                db_path = get_default_database_path()
                 self.core = EasyMailCorePy(database_path=db_path)
                 self.core.start()
             except Exception as e:

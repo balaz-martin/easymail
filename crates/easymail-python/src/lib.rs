@@ -11,7 +11,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use easymail_core::{CommandDto, CoreConfig, CoreError, EasyMailCore, QueryDto};
-use easymail_crypto::{account_credential_key, create_default_secret_store, get_or_create_master_key};
+use easymail_crypto::{
+    account_credential_key, create_default_secret_store, get_default_database_path,
+    get_or_create_master_key,
+};
 use easymail_storage::{AccountRecord, Database, MessageBodyRecord, MessageRecord};
 use pyo3::prelude::*;
 
@@ -49,8 +52,6 @@ impl From<easymail_core::EventEnvelope> for EventEnvelopePy {
     }
 }
 
-/// Convert a CoreError into a Python exception carrying the stable fields
-/// from specification section 3.5, so the UI never compares free-form text.
 fn core_error_to_pyerr(e: &CoreError) -> PyErr {
     Python::with_gil(|py| {
         let err = PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
@@ -67,7 +68,6 @@ fn core_error_to_pyerr(e: &CoreError) -> PyErr {
     })
 }
 
-/// Parse optional JSON params; `None` means empty params.
 fn parse_params(params_json: Option<&str>) -> PyResult<serde_json::Value> {
     match params_json {
         Some(s) => serde_json::from_str(s).map_err(|_| {
@@ -84,7 +84,7 @@ fn parse_params(params_json: Option<&str>) -> PyResult<serde_json::Value> {
 pub struct EasyMailCorePy {
     inner: EasyMailCore,
     database: Arc<Mutex<Option<Database>>>,
-    db_path: Option<String>,
+    db_path: String,
 }
 
 #[pymethods]
@@ -92,61 +92,60 @@ impl EasyMailCorePy {
     #[new]
     #[pyo3(signature = (database_path = None))]
     fn new(database_path: Option<String>) -> Self {
-        let config = match database_path.as_deref() {
-            Some(path) => CoreConfig { database_path: path.to_string() },
-            None => CoreConfig::default(),
+        let effective_path = database_path
+            .unwrap_or_else(|| get_default_database_path().to_string_lossy().to_string());
+        let config = CoreConfig {
+            database_path: effective_path.clone(),
         };
         Self {
             inner: EasyMailCore::new(config),
             database: Arc::new(Mutex::new(None)),
-            db_path: database_path,
+            db_path: effective_path,
         }
     }
 
     fn start(&mut self) -> PyResult<()> {
-        // Open persistent database with master key from secret store if path is provided
-        if let Some(ref path_str) = self.db_path {
-            if path_str != ":memory:" {
-                let db_path = Path::new(path_str);
-                if let Some(parent) = db_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let secret_store = create_default_secret_store();
-                if let Ok(key) = get_or_create_master_key(secret_store.as_ref()) {
-                    if let Ok(mut db) = Database::open(db_path, &key) {
-                        let _ = db.apply_migrations(easymail_storage::migrations::MIGRATIONS);
-                        if let Ok(accounts) = db.accounts().list() {
-                            for acc in accounts {
-                                let imap_cfg: serde_json::Value = serde_json::from_str(&acc.imap_config).unwrap_or(serde_json::json!({}));
-                                let smtp_cfg: serde_json::Value = serde_json::from_str(&acc.smtp_config).unwrap_or(serde_json::json!({}));
-                                
-                                // Retrieve password from secure store to populate EasyMailCore runtime state
-                                let cred_key = account_credential_key(&acc.id);
-                                let pwd_str = secret_store
-                                    .retrieve(&cred_key)
-                                    .unwrap_or(None)
-                                    .map(|b| String::from_utf8_lossy(&b).to_string())
-                                    .unwrap_or_default();
+        let secret_store = create_default_secret_store();
+        if self.db_path != ":memory:" {
+            let db_path = Path::new(&self.db_path);
+            if let Some(parent) = db_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(key) = get_or_create_master_key(secret_store.as_ref()) {
+                if let Ok(mut db) = Database::open(db_path, &key) {
+                    let _ = db.apply_migrations(easymail_storage::migrations::MIGRATIONS);
+                    if let Ok(accounts) = db.accounts().list() {
+                        for acc in accounts {
+                            let imap_cfg: serde_json::Value =
+                                serde_json::from_str(&acc.imap_config).unwrap_or(serde_json::json!({}));
+                            let smtp_cfg: serde_json::Value =
+                                serde_json::from_str(&acc.smtp_config).unwrap_or(serde_json::json!({}));
 
-                                let params = serde_json::json!({
-                                    "id": acc.id,
-                                    "email_address": acc.email_address,
-                                    "display_name": acc.display_name,
-                                    "password": pwd_str,
-                                    "provider": acc.provider,
-                                    "imap_host": imap_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("imap.seznam.cz"),
-                                    "imap_port": imap_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(993),
-                                    "smtp_host": smtp_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("smtp.seznam.cz"),
-                                    "smtp_port": smtp_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(465),
-                                });
-                                let _ = self.inner.execute(CommandDto {
-                                    command_type: "account.create".to_string(),
-                                    params,
-                                });
-                            }
+                            let cred_key = account_credential_key(&acc.id);
+                            let pwd_str = secret_store
+                                .retrieve(&cred_key)
+                                .unwrap_or(None)
+                                .map(|b| String::from_utf8_lossy(&b).to_string())
+                                .unwrap_or_default();
+
+                            let params = serde_json::json!({
+                                "id": acc.id,
+                                "email_address": acc.email_address,
+                                "display_name": acc.display_name,
+                                "password": pwd_str,
+                                "provider": acc.provider,
+                                "imap_host": imap_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("imap.seznam.cz"),
+                                "imap_port": imap_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(993),
+                                "smtp_host": smtp_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("smtp.seznam.cz"),
+                                "smtp_port": smtp_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(465),
+                            });
+                            let _ = self.inner.execute(CommandDto {
+                                command_type: "account.create".to_string(),
+                                params,
+                            });
                         }
-                        *self.database.lock().unwrap() = Some(db);
                     }
+                    *self.database.lock().unwrap() = Some(db);
                 }
             }
         }
@@ -157,7 +156,6 @@ impl EasyMailCorePy {
     fn execute(&mut self, command_type: String, params_json: Option<String>) -> PyResult<String> {
         let mut params = parse_params(params_json.as_deref())?;
 
-        // If command is sync.all or sync.account, inject exact list of already cached UIDs for INBOX
         if command_type == "sync.all" || command_type == "sync.account" {
             if let Ok(guard) = self.database.lock() {
                 if let Some(ref db) = *guard {
@@ -186,7 +184,6 @@ impl EasyMailCorePy {
 
     fn poll_events(&self, max_items: usize, timeout_ms: u64) -> Vec<EventEnvelopePy> {
         let events = self.inner.poll_events(max_items, timeout_ms);
-        // Persist accounts and synced message headers into local SQLite vault using fast batch operations
         if let Ok(mut db_guard) = self.database.lock() {
             if let Some(ref mut db) = *db_guard {
                 for evt in &events {
@@ -223,7 +220,6 @@ impl EasyMailCorePy {
                                 }
                             }
                             if !records.is_empty() {
-                                // Execute batch upsert inside a single quick transaction
                                 let _ = db.connection().execute("BEGIN IMMEDIATE;", []);
                                 for rec in &records {
                                     let _ = db.messages().upsert(rec);
@@ -252,6 +248,8 @@ impl EasyMailCorePy {
                         let email = evt.payload.get("email_address").and_then(|v| v.as_str()).unwrap_or("");
                         let name = evt.payload.get("display_name").and_then(|v| v.as_str()).unwrap_or(email);
                         let provider = evt.payload.get("provider").and_then(|v| v.as_str()).unwrap_or("custom");
+                        let imap_cfg_str = evt.payload.get("imap_config").map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string());
+                        let smtp_cfg_str = evt.payload.get("smtp_config").map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string());
                         let now = chrono::Utc::now().to_rfc3339();
                         let rec = AccountRecord {
                             id: id.to_string(),
@@ -260,8 +258,8 @@ impl EasyMailCorePy {
                             email_address: email.to_string(),
                             status: "active".to_string(),
                             auth_method: "password".to_string(),
-                            imap_config: "{}".to_string(),
-                            smtp_config: "{}".to_string(),
+                            imap_config: imap_cfg_str,
+                            smtp_config: smtp_cfg_str,
                             sync_preferences: "{}".to_string(),
                             created_at: now.clone(),
                             updated_at: now,
@@ -285,7 +283,6 @@ impl EasyMailCorePy {
         Ok(result.to_string())
     }
 
-    /// List messages from local database storage for a folder without artificial limits.
     #[pyo3(signature = (folder_id = "INBOX", limit = 100000))]
     fn list_messages(&self, py: Python<'_>, folder_id: &str, limit: usize) -> PyResult<String> {
         let db_opt = self.database.clone();
@@ -322,9 +319,7 @@ impl EasyMailCorePy {
         result
     }
 
-    /// Retrieve message body from local SQLite cache first; if not present, fetch via IMAP and cache permanently.
     fn get_or_fetch_message_body(&self, py: Python<'_>, message_id: String) -> PyResult<String> {
-        // Step a: Check local SQLite storage first
         if let Ok(guard) = self.database.lock() {
             if let Some(ref db) = *guard {
                 if let Ok(Some(cached_body)) = db.messages().get_body(&message_id) {
@@ -337,12 +332,10 @@ impl EasyMailCorePy {
             }
         }
 
-        // Step b: Fall back to IMAP fetch via core
         let msg_id_c = message_id.clone();
         let result = py.allow_threads(|| self.inner.get_or_fetch_message_body(&msg_id_c));
         match result {
             Ok(body) => {
-                // Permanently cache the downloaded body into SQLite
                 if !body.trim().is_empty() {
                     if let Ok(guard) = self.database.lock() {
                         if let Some(ref db) = *guard {
@@ -367,7 +360,6 @@ impl EasyMailCorePy {
         }
     }
 
-    /// Build RFC 5322 MIME message and send immediately via SMTP enforcing TLS without blocking Python GIL.
     #[pyo3(signature = (account_id, to, cc, bcc, subject, body_plain, attachment_paths = None))]
     fn send_composed_message(
         &self,
@@ -398,7 +390,6 @@ impl EasyMailCorePy {
         }
     }
 
-    /// List incoming message attachments as JSON string.
     fn list_message_attachments(&self, py: Python<'_>, message_id: String) -> PyResult<String> {
         let result = py.allow_threads(|| self.inner.list_message_attachments(&message_id));
         match result {
@@ -407,7 +398,6 @@ impl EasyMailCorePy {
         }
     }
 
-    /// Save incoming message attachment to disk safely.
     fn save_message_attachment(
         &self,
         py: Python<'_>,
@@ -426,29 +416,24 @@ impl EasyMailCorePy {
         }
     }
 
-    /// Convenience shortcut for saving drafts per Stage 3 (§12).
     fn save_draft(&mut self, draft_json: String) -> PyResult<String> {
         self.execute("composer.save_draft".to_string(), Some(draft_json))
     }
 
-    /// Convenience shortcut for deleting drafts (§12).
     fn delete_draft(&mut self, draft_id: String) -> PyResult<String> {
         let params = serde_json::json!({ "draft_id": draft_id });
         self.execute("composer.delete_draft".to_string(), Some(params.to_string()))
     }
 
-    /// Convenience shortcut for queuing outgoing message to outbox (§7.1, §7.2).
     fn enqueue_outbox(&mut self, message_json: String) -> PyResult<String> {
         self.execute("outbox.enqueue".to_string(), Some(message_json))
     }
 
-    /// Convenience shortcut for cancelling sending within undo-send delay (§7.2).
     fn cancel_outbox(&mut self, outbox_id: String) -> PyResult<String> {
         let params = serde_json::json!({ "outbox_id": outbox_id });
         self.execute("outbox.cancel_send".to_string(), Some(params.to_string()))
     }
 
-    /// Delete message on server and in storage without blocking Python GIL.
     fn delete_message(&self, py: Python<'_>, message_id: String) -> PyResult<bool> {
         let msg_id_c = message_id.clone();
         if let Ok(guard) = self.database.lock() {
@@ -460,7 +445,6 @@ impl EasyMailCorePy {
         result.map(|_| true).map_err(|e| core_error_to_pyerr(&e))
     }
 
-    /// Mark message as read/unread on server and in storage without blocking Python GIL.
     fn mark_message_read(&self, py: Python<'_>, message_id: String, is_read: bool) -> PyResult<bool> {
         let flags_json = if is_read { "[\"\\\\Seen\"]" } else { "[]" };
         if let Ok(guard) = self.database.lock() {
@@ -472,7 +456,6 @@ impl EasyMailCorePy {
         result.map(|_| true).map_err(|e| core_error_to_pyerr(&e))
     }
 
-    /// Search messages by query matching subject, sender, and body without blocking Python GIL.
     fn search_messages(&self, py: Python<'_>, account_id: String, query: String) -> PyResult<String> {
         let result = py.allow_threads(|| self.inner.search_messages(&account_id, &query));
         match result {
@@ -486,7 +469,6 @@ impl EasyMailCorePy {
     }
 }
 
-/// Python module.
 #[pymodule]
 fn easymail_python(m: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
     m.add_class::<EasyMailCorePy>()?;

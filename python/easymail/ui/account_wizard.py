@@ -15,6 +15,7 @@ Accessibility:
 
 import re
 from typing import Any, Dict, Optional
+import uuid
 import wx
 
 
@@ -191,8 +192,14 @@ class AddAccountDialog(wx.Dialog):
             "auth_method": "password",
         }
 
+        account_id = (
+            self.account_to_edit.get("id")
+            if (self.account_to_edit and self.account_to_edit.get("id"))
+            else str(uuid.uuid4())
+        )
+
         self.account_data = {
-            "id": self.account_to_edit.get("id") if self.account_to_edit else None,
+            "id": account_id,
             "display_name": name if name else email,
             "email_address": email,
             "password": pwd,

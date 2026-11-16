@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use easymail_crypto::{
-    account_credential_key, create_default_secret_store, SecretStore,
+    account_credential_key, create_default_secret_store, get_default_database_path, SecretStore,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -194,7 +194,7 @@ pub struct CoreConfig {
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
-            database_path: ":memory:".to_string(),
+            database_path: get_default_database_path().to_string_lossy().to_string(),
         }
     }
 }
@@ -372,7 +372,6 @@ pub struct LinkSecurityResult {
     pub reasons: Vec<String>,
 }
 
-/// Analyze a link for security risks: destination mismatch, IP address, unsafe scheme, IDN/punycode (§9.3).
 pub fn analyze_link_security(display_text: &str, destination_url: &str) -> LinkSecurityResult {
     let mut reasons = Vec::new();
     let dest_trim = destination_url.trim();
@@ -440,7 +439,6 @@ pub fn analyze_link_security(display_text: &str, destination_url: &str) -> LinkS
     }
 }
 
-/// Parse contacts from VCF (vCard 3.0/4.0) data (§15).
 pub fn parse_vcf_contacts(vcf_content: &str) -> Vec<ContactItem> {
     let mut contacts = Vec::new();
     let mut current_name = String::new();
@@ -488,7 +486,6 @@ pub fn parse_vcf_contacts(vcf_content: &str) -> Vec<ContactItem> {
     contacts
 }
 
-/// Export contacts to standard VCF vCard 3.0 format (§15).
 pub fn export_contacts_to_vcf(contacts: &[ContactItem]) -> String {
     let mut out = String::new();
     for c in contacts {
@@ -503,7 +500,6 @@ pub fn export_contacts_to_vcf(contacts: &[ContactItem]) -> String {
     out
 }
 
-/// Parse MBOX format into individual RFC 822 email message strings (§15).
 pub fn parse_mbox_messages(mbox_content: &str) -> Vec<String> {
     let mut messages = Vec::new();
     let mut current_msg = String::new();
@@ -527,7 +523,6 @@ pub fn parse_mbox_messages(mbox_content: &str) -> Vec<String> {
     messages
 }
 
-/// Export messages to standard MBOXRD format (§15).
 pub fn export_messages_to_mbox(messages: &[String]) -> String {
     let mut out = String::new();
     for msg in messages {
@@ -544,7 +539,6 @@ pub fn export_messages_to_mbox(messages: &[String]) -> String {
     out
 }
 
-/// Helper to connect, perform TLS handshake and authenticate to IMAP server (§6.1, §6.2).
 fn connect_and_login_imap(
     host: &str,
     port: u16,
@@ -579,7 +573,6 @@ fn connect_and_login_imap(
 
     let mut stream = BufReader::new(tls_stream);
 
-    // Read greeting
     let mut greeting = String::new();
     stream
         .read_line(&mut greeting)
@@ -589,7 +582,6 @@ fn connect_and_login_imap(
         return Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.server_not_ready"));
     }
 
-    // LOGIN
     let clean_email = email.replace('\\', "\\\\").replace('"', "\\\"");
     let clean_pwd = password.replace('\\', "\\\\").replace('"', "\\\"");
     let login_cmd = format!("A01 LOGIN \"{}\" \"{}\"\r\n", clean_email, clean_pwd);
@@ -624,7 +616,6 @@ fn connect_and_login_imap(
     Ok(stream)
 }
 
-/// Sync batch result containing discovered folders, fetched headers, and remaining count.
 #[derive(Debug, Clone)]
 pub struct ImapSyncResult {
     pub folders: Vec<DiscoveredFolder>,
@@ -633,7 +624,6 @@ pub struct ImapSyncResult {
     pub has_more: bool,
 }
 
-/// Fetch message headers for a list of discrete UIDs using `UID FETCH <uid1,uid2,...>`.
 fn fetch_headers_by_uids(
     stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
     uids: &[u32],
@@ -763,7 +753,6 @@ fn fetch_headers_by_uids(
     Ok(headers)
 }
 
-/// Query all UIDs from the selected IMAP folder using `UID SEARCH ALL`.
 fn query_all_server_uids(
     stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
 ) -> Result<Vec<u32>, CoreError> {
@@ -798,8 +787,6 @@ fn query_all_server_uids(
     Ok(uids)
 }
 
-/// Perform synchronous IMAP folder discovery and progressive header synchronization using exact UID set diffing.
-/// Loops over ALL chunks of missing UIDs (chunks of 200) without ever stopping at 200 items.
 fn sync_imap_account_progressive<F>(
     host: &str,
     port: u16,
@@ -818,7 +805,6 @@ where
 
     let mut stream = connect_and_login_imap(host, port, email, password)?;
 
-    // LIST folders (§6.1)
     let list_cmd = "A02 LIST \"\" \"*\"\r\n";
     let _ = stream.get_mut().write_all(list_cmd.as_bytes());
     let _ = stream.get_mut().flush();
@@ -861,7 +847,6 @@ where
         });
     }
 
-    // SELECT INBOX
     let select_cmd = "A03 SELECT INBOX\r\n";
     let _ = stream.get_mut().write_all(select_cmd.as_bytes());
     let _ = stream.get_mut().flush();
@@ -909,9 +894,7 @@ where
         });
     }
 
-    // Exact UID set diffing: query all server UIDs
     let mut server_uids = query_all_server_uids(&mut stream)?;
-    // Fallback if SEARCH returned nothing but exists_count > 0: fetch 1:* (UID)
     if server_uids.is_empty() && exists_count > 0 {
         let uid_cmd = format!("S02 FETCH 1:{} (UID)\r\n", exists_count);
         let _ = stream.get_mut().write_all(uid_cmd.as_bytes());
@@ -936,7 +919,6 @@ where
         }
     }
 
-    // Compute missing UIDs
     let empty_set = HashSet::new();
     let local_set = existing_uids.unwrap_or(&empty_set);
 
@@ -945,7 +927,6 @@ where
         .filter(|uid| !local_set.contains(uid))
         .collect();
 
-    // Sort descending: newest messages first
     missing_uids.sort_unstable_by(|a, b| b.cmp(a));
 
     const CHUNK_SIZE: usize = 200;
@@ -972,7 +953,6 @@ where
             all_fetched_headers.extend(batch_headers);
         }
 
-        // Brief delay between chunks to keep network/DB cooperative
         std::thread::sleep(Duration::from_millis(20));
     }
 
@@ -988,7 +968,6 @@ where
     })
 }
 
-/// Backward compatibility wrapper for single-pass sync without custom batch callback.
 fn sync_imap_account_internal(
     host: &str,
     port: u16,
@@ -1007,7 +986,6 @@ fn sync_imap_account_internal(
     )
 }
 
-/// Update IMAP message flag (`\Seen` or `\Deleted`) via UID STORE.
 fn update_imap_message_flag(
     host: &str,
     port: u16,
@@ -1077,15 +1055,12 @@ fn update_imap_message_flag(
     Ok(())
 }
 
-/// Helper to read an exact byte-counted IMAP literal `{<length>}\r\n`.
 fn read_imap_literal_data(stream: &mut BufReader<native_tls::TlsStream<TcpStream>>, literal_len: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; literal_len];
     stream.read_exact(&mut buf)?;
     Ok(buf)
 }
 
-/// Fetch specific message RFC 822 body on-demand over IMAP (§6.1 step 5).
-/// Uses UID FETCH with robust literal `{size}` reading.
 fn fetch_imap_message_body_internal(
     host: &str,
     port: u16,
@@ -1117,7 +1092,6 @@ fn fetch_imap_message_body_internal(
         }
     }
 
-    // Try primary command: UID FETCH <uid> (BODY.PEEK[])
     let fetch_cmd = format!("B03 UID FETCH {} (BODY.PEEK[])\r\n", uid);
     stream.get_mut().write_all(fetch_cmd.as_bytes())
         .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
@@ -1133,7 +1107,6 @@ fn fetch_imap_message_body_internal(
             break;
         }
 
-        // Check for IMAP literal {<size>}
         if line.starts_with("* ") && (line.contains("FETCH") || line.contains("BODY")) && line.trim_end().ends_with('}') {
             if let Some(brace_start) = line.rfind('{') {
                 let size_str = &line[brace_start + 1..line.trim_end().len() - 1];
@@ -1155,7 +1128,6 @@ fn fetch_imap_message_body_internal(
         }
     }
 
-    // Fallback if primary didn't populate literal: try RFC822 directly
     if !got_body || body_bytes.is_empty() {
         let fetch_fallback = format!("B04 UID FETCH {} (RFC822)\r\n", uid);
         let _ = stream.get_mut().write_all(fetch_fallback.as_bytes());
@@ -1250,11 +1222,9 @@ impl EasyMailCore {
         Ok(())
     }
 
-    /// Retrieve message body from memory cache or fetch synchronously via IMAP if not cached (§6.1 step 5).
     pub fn get_or_fetch_message_body(&self, message_id_or_uid: &str) -> Result<String, CoreError> {
         let msg_id = message_id_or_uid.trim();
 
-        // Check in-memory parsed bodies cache
         {
             let cache = self.cached_bodies.lock().unwrap();
             if let Some(parsed) = cache.get(msg_id) {
@@ -1269,7 +1239,6 @@ impl EasyMailCore {
             }
         }
 
-        // Parse numeric UID if present
         let parsed_uid = if let Some((_, u_str)) = msg_id.split_once(':') {
             u_str.parse::<u32>().unwrap_or(0)
         } else {
@@ -1280,7 +1249,6 @@ impl EasyMailCore {
             return Ok("Obsah zprávy není k dispozici (neplatný identifikátor UID).".to_string());
         }
 
-        // Retrieve active account credentials
         let accounts: Vec<AccountItem> = {
             let map = self.accounts.lock().unwrap();
             map.values().cloned().collect()
@@ -1324,7 +1292,6 @@ impl EasyMailCore {
         Ok(text)
     }
 
-    /// Ensure parsed message is in cache; if missing, fetch via IMAP and parse.
     pub fn ensure_message_parsed(&self, message_id_or_uid: &str) -> Result<ParsedMessage, CoreError> {
         let msg_id = message_id_or_uid.trim();
         {
@@ -1390,7 +1357,6 @@ impl EasyMailCore {
         Ok(parsed)
     }
 
-    /// List attachments for a message with index, sanitized filename, content_type, and size.
     pub fn list_message_attachments(&self, message_id_or_uid: &str) -> Result<Vec<serde_json::Value>, CoreError> {
         let parsed = self.ensure_message_parsed(message_id_or_uid)?;
         let mut list = Vec::new();
@@ -1407,7 +1373,6 @@ impl EasyMailCore {
         Ok(list)
     }
 
-    /// Save specified message attachment to the destination path safely.
     pub fn save_message_attachment(
         &self,
         message_id_or_uid: &str,
@@ -1438,7 +1403,6 @@ impl EasyMailCore {
         Ok(true)
     }
 
-    /// Build MIME message and immediately send via SMTP enforcing TLS and credentials lookup (§7.1, §8.1).
     pub fn send_composed_message(
         &self,
         account_id: &str,
@@ -1614,7 +1578,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: vcf.import (§15)
             if command_type == "vcf.import" {
                 let vcf_content = params.get("content").and_then(|v| v.as_str()).unwrap_or("");
                 let imported = parse_vcf_contacts(vcf_content);
@@ -1634,7 +1597,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: mbox.import (§15)
             if command_type == "mbox.import" {
                 let content = params.get("content").and_then(|v| v.as_str()).unwrap_or("");
                 let msgs = parse_mbox_messages(content);
@@ -1647,7 +1609,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: contact.create (§4.1, §15, §26.5)
             if command_type == "contact.create" {
                 let id = params
                     .get("id")
@@ -1675,7 +1636,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: contact.delete (§26.5)
             if command_type == "contact.delete" {
                 let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 contacts_map.lock().unwrap().remove(id);
@@ -1685,7 +1645,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: rule.create (§4.1, §14, §26.5)
             if command_type == "rule.create" {
                 let id = params
                     .get("id")
@@ -1711,7 +1670,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: rule.delete (§26.5)
             if command_type == "rule.delete" {
                 let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 rules_map.lock().unwrap().remove(id);
@@ -1721,7 +1679,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: message.move (§4.3, §13, §26.4)
             if command_type == "message.move" {
                 let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
                 let target_folder = params.get("target_folder").and_then(|v| v.as_str()).unwrap_or("");
@@ -1740,7 +1697,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: message.delete (§4.3, §13)
             if command_type == "message.delete" {
                 let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
                 let is_permanent = params.get("is_permanent").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1757,7 +1713,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: composer.save_draft (§12)
             if command_type == "composer.save_draft" {
                 let draft_id = params
                     .get("draft_id")
@@ -1833,7 +1788,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: composer.delete_draft (§12)
             if command_type == "composer.delete_draft" {
                 let draft_id = params.get("draft_id").and_then(|v| v.as_str()).unwrap_or("");
                 drafts_map.lock().unwrap().remove(draft_id);
@@ -1843,7 +1797,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: composer.prepare_reply (§12, §14)
             if command_type == "composer.prepare_reply" {
                 let account_id = params.get("account_id").and_then(|v| v.as_str()).unwrap_or("");
                 let my_address = params.get("my_address").and_then(|v| v.as_str()).unwrap_or("");
@@ -1882,7 +1835,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: attachment.save_to_disk (§9.4)
             if command_type == "attachment.save_to_disk" {
                 let target_dir = params.get("target_directory").and_then(|v| v.as_str()).unwrap_or("");
                 let filename = params.get("filename").and_then(|v| v.as_str()).unwrap_or("priloha.dat");
@@ -1926,7 +1878,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: outbox.enqueue (§7.1, §7.2, §9.1)
             if command_type == "outbox.enqueue" {
                 let account_id = params
                     .get("account_id")
@@ -2149,7 +2100,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: outbox.cancel_send (§7.2)
             if command_type == "outbox.cancel_send" {
                 let outbox_id = params.get("outbox_id").and_then(|v| v.as_str()).unwrap_or("");
                 let mut map = outbox_map.lock().unwrap();
@@ -2167,7 +2117,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: message.get_body (§6.1 step 5, §9.1, §9.2)
             if command_type == "message.get_body" {
                 let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
                 let account_id = params.get("account_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -2182,7 +2131,6 @@ impl EasyMailCore {
                     }
                 }
 
-                // Check in-memory cache first
                 {
                     let cache = cached_bodies.lock().unwrap();
                     if let Some(parsed) = cache.get(msg_id) {
@@ -2291,7 +2239,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: message.mark_read (§4.1, §6.2)
             if command_type == "message.mark_read" {
                 let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
                 let is_read = params.get("is_read").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -2305,7 +2252,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: sync.account / sync.all
             if command_type == "sync.account" || command_type == "sync.all" {
                 let evt_prog = EventEnvelope::new("folder.sync_progress", Some(request_id_task.clone()))
                     .with_payload(serde_json::json!({ "phase": "connecting" }));
@@ -2385,11 +2331,11 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: account.create (§27.1, §27.6)
             if command_type == "account.create" {
                 let id = params
                     .get("id")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
                 let email = params
@@ -2431,16 +2377,14 @@ impl EasyMailCore {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(465) as u16;
 
-                // Check if password exists in secret store if not provided directly
+                let cred_key = account_credential_key(&id);
                 let effective_password = if password.is_empty() {
-                    let cred_key = account_credential_key(&id);
                     secret_store
                         .retrieve(&cred_key)
                         .unwrap_or(None)
                         .map(|b| String::from_utf8_lossy(&b).to_string())
                         .unwrap_or_default()
                 } else {
-                    let cred_key = account_credential_key(&id);
                     let _ = secret_store.store(&cred_key, password.as_bytes());
                     password.clone()
                 };
@@ -2461,6 +2405,17 @@ impl EasyMailCore {
                 };
                 accounts_map.lock().unwrap().insert(id.clone(), item);
 
+                let imap_cfg_json = serde_json::json!({
+                    "host": imap_host,
+                    "port": imap_port,
+                    "tls": "ssl_tls",
+                });
+                let smtp_cfg_json = serde_json::json!({
+                    "host": smtp_host,
+                    "port": smtp_port,
+                    "tls": "ssl_tls",
+                });
+
                 if !effective_password.is_empty() {
                     let host_clone = imap_host.clone();
                     let email_clone = email.clone();
@@ -2469,6 +2424,11 @@ impl EasyMailCore {
                     let eq_c = event_queue.clone();
                     let req_id_c = request_id_task.clone();
                     let acct_id_c = id.clone();
+                    let name_clone = name.clone();
+                    let provider_clone = provider.clone();
+                    let imap_cfg_clone = imap_cfg_json.clone();
+                    let smtp_cfg_clone = smtp_cfg_json.clone();
+
                     let test_res = tokio::task::spawn_blocking(move || {
                         let mut first_pass = true;
                         sync_imap_account_progressive(
@@ -2484,8 +2444,10 @@ impl EasyMailCore {
                                     let payload = serde_json::json!({
                                         "id": acct_id_c,
                                         "email_address": email_clone,
-                                        "display_name": email_clone,
-                                        "provider": "custom",
+                                        "display_name": name_clone,
+                                        "provider": provider_clone,
+                                        "imap_config": imap_cfg_clone,
+                                        "smtp_config": smtp_cfg_clone,
                                         "folders": folders,
                                         "messages": batch_headers,
                                         "remaining_count": remaining,
@@ -2523,6 +2485,8 @@ impl EasyMailCore {
                                     "email_address": email,
                                     "display_name": name,
                                     "provider": provider,
+                                    "imap_config": imap_cfg_json,
+                                    "smtp_config": smtp_cfg_json,
                                     "folders": sync_res.folders,
                                     "messages": [],
                                     "remaining_count": 0,
@@ -2530,6 +2494,7 @@ impl EasyMailCore {
                                     "status": "active"
                                 });
                                 let evt = EventEnvelope::new("account.created", Some(request_id_task.clone()))
+                                    .with_account_id(id.clone())
                                     .with_payload(payload);
                                 event_queue.push(evt);
                             }
@@ -2561,16 +2526,18 @@ impl EasyMailCore {
                         "email_address": email,
                         "display_name": name,
                         "provider": provider,
+                        "imap_config": imap_cfg_json,
+                        "smtp_config": smtp_cfg_json,
                         "status": "active"
                     });
                     let evt = EventEnvelope::new("account.created", Some(request_id_task.clone()))
+                        .with_account_id(id.clone())
                         .with_payload(payload);
                     event_queue.push(evt);
                 }
                 return;
             }
 
-            // Command: account.update
             if command_type == "account.update" {
                 let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let mut map = accounts_map.lock().unwrap();
@@ -2596,7 +2563,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: account.delete
             if command_type == "account.delete" {
                 let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 accounts_map.lock().unwrap().remove(id);
@@ -2610,7 +2576,6 @@ impl EasyMailCore {
                 return;
             }
 
-            // Command: account.test
             if command_type == "account.test" {
                 let host = params.get("imap_host").and_then(|v| v.as_str()).unwrap_or("imap.seznam.cz");
                 let port = params.get("imap_port").and_then(|v| v.as_u64()).unwrap_or(993) as u16;
@@ -2746,7 +2711,6 @@ impl EasyMailCore {
         Ok(serde_json::json!({}))
     }
 
-    /// Delete message on IMAP (mark \Deleted / expunge) and remove from local caches.
     pub fn delete_message(&self, message_id: &str) -> CoreResult<()> {
         let msg_id = message_id.trim();
         let uid = if let Some((_, u_str)) = msg_id.split_once(':') {
@@ -2791,7 +2755,6 @@ impl EasyMailCore {
         Ok(())
     }
 
-    /// Mark message as read/unread on IMAP (`\Seen`) and emit flag update event.
     pub fn mark_message_read(&self, message_id: &str, is_read: bool) -> CoreResult<()> {
         let msg_id = message_id.trim();
         let uid = if let Some((_, u_str)) = msg_id.split_once(':') {
@@ -2834,7 +2797,6 @@ impl EasyMailCore {
         Ok(())
     }
 
-    /// Search messages matching query across subject, sender, recipients, and plain body text.
     pub fn search_messages(&self, _account_id: &str, query: &str) -> CoreResult<Vec<serde_json::Value>> {
         let q = query.trim().to_lowercase();
         let cache = self.cached_bodies.lock().unwrap();
@@ -2902,11 +2864,9 @@ mod tests {
 
         core.start().unwrap();
 
-        // Initially no accounts
         let q_acc = core.query(QueryDto::new("account.list")).unwrap();
         assert_eq!(q_acc.as_array().unwrap().len(), 0);
 
-        // Add account with password
         let params = serde_json::json!({
             "id": "acc-pers-1",
             "email_address": "test@seznam.cz",
@@ -2920,7 +2880,6 @@ mod tests {
         });
         core.execute(CommandDto::with_params("account.create", params)).unwrap();
 
-        // Wait for async task to process account creation and store credential
         let cred_key = easymail_crypto::account_credential_key("acc-pers-1");
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
         let mut found = false;

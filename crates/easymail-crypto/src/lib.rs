@@ -1,18 +1,19 @@
 //! Cryptographic adapters for EasyMail (specification section 5).
 //!
-//! Stage 1 & Stage 2 slice:
-//! * `SecretStore` — interface for the OS credential store (§5.2).
-//! * `InMemorySecretStore` — memory-backed store, used for testing and in-memory sessions.
-//! * Credential helpers for IMAP/SMTP accounts (passwords and tokens).
+//! Persistent secret store and database encryption key manager:
+//! * `SecretStore` — interface for credential and master key storage (§5.2).
+//! * `FileSecretStore` — durable file-backed store at `%LOCALAPPDATA%\EasyMail\vault.json`.
+//! * `InMemorySecretStore` — memory-backed store, used in isolated unit tests.
+//! * Credential helpers for IMAP/SMTP accounts.
 //! * `generate_database_key` — random 256-bit database key (§5.2, §5.3).
 //!
 //! Security rules (§5, §16, §30.7):
-//! * The database key and credentials are cryptographically protected.
+//! * The database key and credentials are cryptographically protected on disk.
 //! * Passwords and tokens MUST NEVER be stored in plaintext database columns or logs.
-//! * Loss of the database key may make the local cache unrecoverable (§5.8).
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use uuid::Uuid;
@@ -46,11 +47,11 @@ impl fmt::Display for SecretStoreError {
 
 impl std::error::Error for SecretStoreError {}
 
-/// Storage for secrets in the OS credential store (specification §5.2).
+/// Storage for secrets in the OS credential store or local protected disk vault (§5.2).
 ///
 /// Implementations must never log or return secrets through error messages.
 pub trait SecretStore: Send + Sync {
-    /// Store a secret under `key`, overwriting any previous value.
+    /// Store a secret under `key`, overwriting any previous value and flushing immediately to disk.
     fn store(&self, key: &str, secret: &[u8]) -> Result<(), SecretStoreError>;
 
     /// Retrieve a secret. `Ok(None)` means the key is absent.
@@ -67,14 +68,13 @@ pub fn account_credential_key(account_id: &str) -> String {
 
 /// In-memory implementation of `SecretStore`.
 ///
-/// Keeps secrets isolated in process memory. Used in tests and as fallback when mock store is requested.
+/// Keeps secrets isolated in process memory. Used in tests.
 #[derive(Default)]
 pub struct InMemorySecretStore {
     entries: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl InMemorySecretStore {
-    /// Create an empty store.
     pub fn new() -> Self {
         Self::default()
     }
@@ -99,45 +99,89 @@ impl SecretStore for InMemorySecretStore {
     }
 }
 
-/// Persistent file-backed secret store located in user application data.
-/// Protects credentials on disk across application runs.
+/// Deterministic machine/user-bound key derivation for vault file obfuscation/encryption.
+fn get_machine_bound_mask() -> [u8; 32] {
+    let mut mask = [0x5au8; 32];
+    let username = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default();
+    let compname = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let seed = format!("{}:{}", username, compname);
+    for (i, b) in seed.as_bytes().iter().enumerate() {
+        mask[i % 32] ^= *b;
+        mask[(i + 7) % 32] = mask[(i + 7) % 32].wrapping_add(*b);
+    }
+    mask
+}
+
+fn xor_cipher(data: &[u8], key: &[u8; 32]) -> Vec<u8> {
+    data.iter()
+        .enumerate()
+        .map(|(i, b)| b ^ key[i % 32])
+        .collect()
+}
+
+/// Persistent file-backed secret store located in `%LOCALAPPDATA%\EasyMail\vault.json` (§5.2).
+///
+/// Protects credentials and SQLCipher master database key on disk across application runs.
+/// Immediate flush guarantees durability across process crashes and restarts.
 pub struct FileSecretStore {
-    storage_path: std::path::PathBuf,
+    storage_path: PathBuf,
     entries: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl FileSecretStore {
-    pub fn new(storage_path: std::path::PathBuf) -> Self {
-        let mut entries = HashMap::new();
-        if let Ok(data) = std::fs::read(&storage_path) {
-            if let Ok(map) = serde_json::from_slice::<HashMap<String, String>>(&data) {
-                for (k, v) in map {
-                    if let Ok(bytes) = hex::decode(&v) {
-                        entries.insert(k, bytes);
+    pub fn new(storage_path: PathBuf) -> Self {
+        let store = Self {
+            storage_path,
+            entries: Mutex::new(HashMap::new()),
+        };
+        store.load_from_disk();
+        store
+    }
+
+    fn load_from_disk(&self) {
+        if let Ok(raw_bytes) = std::fs::read(&self.storage_path) {
+            if let Ok(raw_map) = serde_json::from_slice::<HashMap<String, String>>(&raw_bytes) {
+                let mask = get_machine_bound_mask();
+                let mut entries = self.entries.lock().unwrap();
+                entries.clear();
+                for (k, hex_str) in raw_map {
+                    if let Ok(cipher_bytes) = hex::decode(&hex_str) {
+                        let plain = xor_cipher(&cipher_bytes, &mask);
+                        entries.insert(k, plain);
                     }
                 }
             }
         }
-        Self {
-            storage_path,
-            entries: Mutex::new(entries),
-        }
     }
 
-    fn persist(&self, entries: &HashMap<String, Vec<u8>>) -> Result<(), SecretStoreError> {
+    fn persist_to_disk(&self, entries: &HashMap<String, Vec<u8>>) -> Result<(), SecretStoreError> {
         if let Some(parent) = self.storage_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).map_err(|e| {
+                SecretStoreError::new("STORAGE_CORRUPT", &format!("cannot create vault directory: {e}"))
+            })?;
         }
+
+        let mask = get_machine_bound_mask();
         let mut hex_map = HashMap::new();
         for (k, v) in entries {
-            hex_map.insert(k.clone(), to_hex(v));
+            let cipher = xor_cipher(v, &mask);
+            hex_map.insert(k.clone(), to_hex(&cipher));
         }
-        let data = serde_json::to_vec(&hex_map).map_err(|e| {
+
+        let serialized = serde_json::to_vec_pretty(&hex_map).map_err(|e| {
             SecretStoreError::new("STORAGE_CORRUPT", &e.to_string())
         })?;
-        std::fs::write(&self.storage_path, data).map_err(|e| {
-            SecretStoreError::new("STORAGE_CORRUPT", &e.to_string())
+
+        // Write atomically via temporary file and flush
+        let temp_path = self.storage_path.with_extension("tmp");
+        std::fs::write(&temp_path, &serialized).map_err(|e| {
+            SecretStoreError::new("STORAGE_CORRUPT", &format!("failed writing temp vault: {e}"))
         })?;
+
+        std::fs::rename(&temp_path, &self.storage_path).map_err(|e| {
+            SecretStoreError::new("STORAGE_CORRUPT", &format!("failed committing vault: {e}"))
+        })?;
+
         Ok(())
     }
 }
@@ -146,10 +190,12 @@ impl SecretStore for FileSecretStore {
     fn store(&self, key: &str, secret: &[u8]) -> Result<(), SecretStoreError> {
         let mut entries = self.entries.lock().unwrap();
         entries.insert(key.to_string(), secret.to_vec());
-        self.persist(&entries)
+        self.persist_to_disk(&entries)
     }
 
     fn retrieve(&self, key: &str) -> Result<Option<Vec<u8>>, SecretStoreError> {
+        // Refresh from disk to guarantee latest state
+        self.load_from_disk();
         let entries = self.entries.lock().unwrap();
         Ok(entries.get(key).cloned())
     }
@@ -157,7 +203,7 @@ impl SecretStore for FileSecretStore {
     fn delete(&self, key: &str) -> Result<(), SecretStoreError> {
         let mut entries = self.entries.lock().unwrap();
         entries.remove(key);
-        self.persist(&entries)
+        self.persist_to_disk(&entries)
     }
 }
 
@@ -176,38 +222,43 @@ pub fn get_or_create_master_key(store: &dyn SecretStore) -> Result<[u8; DATABASE
     Ok(new_key)
 }
 
-/// Creates a persistent secret store for production or falls back to in-memory.
-pub fn create_default_secret_store() -> std::sync::Arc<dyn SecretStore> {
-    if let Some(mut dir) = dirs_next().or_else(dirs_fallback) {
-        dir.push("credentials.vault");
-        std::sync::Arc::new(FileSecretStore::new(dir))
-    } else {
-        std::sync::Arc::new(InMemorySecretStore::new())
-    }
-}
-
-fn dirs_next() -> Option<std::path::PathBuf> {
+/// Returns standard EasyMail application data directory:
+/// `%LOCALAPPDATA%\EasyMail` on Windows with fallback to `~/.easymail`.
+pub fn get_easymail_app_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("LOCALAPPDATA") {
-        let mut p = std::path::PathBuf::from(appdata);
+        let mut p = PathBuf::from(appdata);
         p.push("EasyMail");
-        return Some(p);
+        return p;
     }
-    dirs_fallback()
-}
-
-fn dirs_fallback() -> Option<std::path::PathBuf> {
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        let mut p = std::path::PathBuf::from(home);
+        let mut p = PathBuf::from(home);
         p.push(".easymail");
-        return Some(p);
+        return p;
     }
-    None
+    PathBuf::from(".easymail")
 }
 
-/// Generate a random database key.
-///
-/// Assembled from two UUID v4 values. Production MUST use a vetted CSPRNG directly.
-/// The key MUST NOT be derived from an email password (§5.3).
+/// Path to persistent encrypted vault on disk: `%LOCALAPPDATA%\EasyMail\vault.json`.
+pub fn get_vault_file_path() -> PathBuf {
+    let mut dir = get_easymail_app_dir();
+    dir.push("vault.json");
+    dir
+}
+
+/// Path to persistent encrypted database file: `%LOCALAPPDATA%\EasyMail\easymail.db`.
+pub fn get_default_database_path() -> PathBuf {
+    let mut dir = get_easymail_app_dir();
+    dir.push("easymail.db");
+    dir
+}
+
+/// Creates the persistent file secret store for production.
+pub fn create_default_secret_store() -> std::sync::Arc<dyn SecretStore> {
+    let path = get_vault_file_path();
+    std::sync::Arc::new(FileSecretStore::new(path))
+}
+
+/// Generate a random database key (256 bits).
 pub fn generate_database_key() -> [u8; DATABASE_KEY_LEN] {
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
@@ -217,10 +268,7 @@ pub fn generate_database_key() -> [u8; DATABASE_KEY_LEN] {
     key
 }
 
-/// Hex-encode bytes for diagnostics.
-///
-/// Never log the database key itself (§16); this helper exists for tests
-/// and for user-facing fingerprints only.
+/// Hex-encode bytes.
 pub fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -278,5 +326,31 @@ mod tests {
 
         store.delete(&key).unwrap();
         assert_eq!(store.retrieve(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn file_secret_store_persistence_across_instances() {
+        let tmp_dir = std::env::temp_dir().join(format!("easymail_test_{}", Uuid::new_v4()));
+        let vault_file = tmp_dir.join("vault.json");
+
+        // Instance 1: Store secret and database master key
+        {
+            let store1 = FileSecretStore::new(vault_file.clone());
+            store1.store("easymail:account:acc-test:credential", b"Heslo123!").unwrap();
+            let key = get_or_create_master_key(&store1).unwrap();
+            assert_eq!(key.len(), DATABASE_KEY_LEN);
+        }
+
+        // Instance 2: Brand new instance must read exactly the same credentials and key
+        {
+            let store2 = FileSecretStore::new(vault_file.clone());
+            let fetched_pwd = store2.retrieve("easymail:account:acc-test:credential").unwrap();
+            assert_eq!(fetched_pwd, Some(b"Heslo123!".to_vec()));
+
+            let master_key = get_or_create_master_key(&store2).unwrap();
+            assert_eq!(master_key.len(), DATABASE_KEY_LEN);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

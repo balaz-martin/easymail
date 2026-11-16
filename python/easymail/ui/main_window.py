@@ -121,16 +121,18 @@ class EasyMailMainWindow(wx.Frame):
             raw_accs = self.core.query("account.list", None)
             parsed = json.loads(raw_accs) if isinstance(raw_accs, str) else raw_accs
             if isinstance(parsed, list) and len(parsed) > 0:
+                self.accounts = []
+                self.tree_folders.DeleteChildren(self.tree_root)
                 for acct in parsed:
                     self._add_account_to_tree(acct)
 
                 # Preload cached messages from local storage in background worker thread
                 self._trigger_background_list_messages()
 
-                # Automatically trigger background IMAP resumable sync
+                # Automatically trigger background IMAP resumable sync without asking user
                 self.on_action("sync.all")
             else:
-                # No accounts saved: automatically display Add Account dialog
+                # No accounts saved in persistent storage: show Add Account wizard
                 wx.CallAfter(self.show_account_wizard)
         except Exception:
             pass
@@ -353,7 +355,6 @@ class EasyMailMainWindow(wx.Frame):
                 self.SetStatusText(f"Počet zpráv: {len(self.messages)}", 0)
         finally:
             self._list_worker_running = False
-            # If another batch arrived while worker was busy, trigger one more refresh
             if self._refresh_pending:
                 self._refresh_pending = False
                 self._trigger_background_list_messages()
@@ -452,7 +453,6 @@ class EasyMailMainWindow(wx.Frame):
                     m["body"] = text_body
                     m["attachments"] = attachments
                     m["body_loaded"] = True
-                    # Automatically mark message as read upon body load (§4.1, §6.2)
                     if m.get("status") != "Přečteno":
                         m["status"] = "Přečteno"
                         self.list_messages.RefreshItem(idx)
@@ -488,6 +488,11 @@ class EasyMailMainWindow(wx.Frame):
                     break
 
     def _add_account_to_tree(self, account_data: Dict[str, Any]) -> None:
+        # Avoid duplicate tree additions
+        acct_id = account_data.get("id")
+        if acct_id and any(a.get("id") == acct_id for a in self.accounts):
+            return
+
         self.accounts.append(account_data)
         display = account_data.get("display_name") or account_data.get("email_address", "Účet")
         acct_node = self.tree_folders.AppendItem(self.tree_root, display)
@@ -525,7 +530,6 @@ class EasyMailMainWindow(wx.Frame):
         if not new_items:
             return 0
 
-        # Sort combined messages descending by UID (newest to oldest)
         combined = list(self.all_messages) + new_items
         combined.sort(
             key=lambda x: int(x.get("uid") or 0),
@@ -547,7 +551,6 @@ class EasyMailMainWindow(wx.Frame):
             self.txt_preview_headers.SetLabel("Žádné zprávy.")
             return
 
-        # Determine target index preserving current selection/focus ID
         cur_sel = self.list_messages.GetFirstSelected()
         target_idx = preferred_index
         if self._current_selected_msg_id:
@@ -560,7 +563,6 @@ class EasyMailMainWindow(wx.Frame):
 
         target_idx = max(0, min(target_idx, count - 1))
 
-        # Instant O(1) virtual update without UI freeze
         self.list_messages.set_items(self.messages)
         self.list_messages.Refresh()
 
@@ -736,7 +738,6 @@ class EasyMailMainWindow(wx.Frame):
 
         msg_id = str(msg.get("id") or msg.get("uid") or "")
 
-        # Optimistically update list and maintain clear focus for screen readers
         self.messages.pop(idx)
         self.all_messages = [
             m for m in self.all_messages
@@ -802,7 +803,6 @@ class EasyMailMainWindow(wx.Frame):
 
         self.SetStatusText(f"Vyhledávám '{term}'...", 0)
 
-        # Background search via Core if available, else local search
         def _search_worker() -> None:
             found_msgs = None
             if self.core and hasattr(self.core, "search_messages"):
@@ -948,7 +948,6 @@ class EasyMailMainWindow(wx.Frame):
         msg_id = str(msg.get("id") or msg.get("uid") or "")
         target_uid = msg.get("uid", 0)
 
-        # 1. Asynchronous event emission via command
         params = {
             "message_id": msg_id,
             "account_id": msg.get("account_id", ""),
@@ -960,7 +959,6 @@ class EasyMailMainWindow(wx.Frame):
         except Exception:
             pass
 
-        # 2. Direct background fetch if supported on Core for instantaneous UI update
         def _fetch_worker() -> None:
             body_text = None
             atts = None
