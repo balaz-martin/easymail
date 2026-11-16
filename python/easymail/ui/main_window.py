@@ -86,7 +86,7 @@ class EasyMailMainWindow(wx.Frame):
                 for acct in parsed:
                     self._add_account_to_tree(acct)
 
-                # Preload cached messages from local SQLite storage without 250 cap
+                # Preload cached messages from local SQLite storage without 250 cap immediately
                 try:
                     if hasattr(self.core, "list_messages"):
                         raw_msgs = self.core.list_messages("INBOX", 50000)
@@ -99,7 +99,7 @@ class EasyMailMainWindow(wx.Frame):
                 except Exception:
                     pass
 
-                # Automatically trigger background IMAP sync using persisted credentials
+                # Automatically trigger background IMAP resumable sync
                 self.on_action("sync.all")
             else:
                 # No accounts saved: automatically display Add Account dialog

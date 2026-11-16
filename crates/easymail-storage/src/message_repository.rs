@@ -121,6 +121,10 @@ impl<'a> MessageRepository<'a> {
 
     /// Permanently delete message from local database cache (§4.3).
     pub fn delete_permanent(&self, message_id: &str) -> CoreResult<()> {
+        let _ = self
+            .conn
+            .execute("DELETE FROM message_bodies WHERE message_id = ?1;", params![message_id]);
+
         let deleted = self
             .conn
             .execute("DELETE FROM messages WHERE id = ?1;", params![message_id])
@@ -134,6 +138,13 @@ impl<'a> MessageRepository<'a> {
 
     /// Delete all messages in a folder (Empty Trash §26.5).
     pub fn delete_all_in_folder(&self, folder_id: &str) -> CoreResult<usize> {
+        let _ = self
+            .conn
+            .execute(
+                "DELETE FROM message_bodies WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1);",
+                params![folder_id],
+            );
+
         let deleted = self
             .conn
             .execute("DELETE FROM messages WHERE folder_id = ?1;", params![folder_id])
@@ -249,6 +260,34 @@ impl<'a> MessageRepository<'a> {
             }))
         } else {
             Ok(None)
+        }
+    }
+
+    /// Retrieve the min UID, max UID, and total count for a given folder to enable resumable incremental sync.
+    pub fn get_uid_bounds(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+    ) -> CoreResult<(Option<u32>, Option<u32>, usize)> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT MIN(uid), MAX(uid), COUNT(*)
+                 FROM messages
+                 WHERE (account_id = ?1 OR ?1 = '') AND folder_id = ?2;",
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.bounds_query_failed"))?;
+
+        let res = stmt.query_row(params![account_id, folder_id], |row| {
+            let min_u: Option<u32> = row.get(0)?;
+            let max_u: Option<u32> = row.get(1)?;
+            let cnt: usize = row.get(2)?;
+            Ok((min_u, max_u, cnt))
+        });
+
+        match res {
+            Ok(tuple) => Ok(tuple),
+            Err(_) => Ok((None, None, 0)),
         }
     }
 

@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use easymail_core::{CommandDto, CoreConfig, CoreError, EasyMailCore, QueryDto};
-use easymail_crypto::{create_default_secret_store, get_or_create_master_key};
-use easymail_storage::{AccountRecord, Database, MessageRecord};
+use easymail_crypto::{account_credential_key, create_default_secret_store, get_or_create_master_key};
+use easymail_storage::{AccountRecord, Database, MessageBodyRecord, MessageRecord};
 use pyo3::prelude::*;
 
 /// Python-facing event envelope.
@@ -80,15 +80,6 @@ fn parse_params(params_json: Option<&str>) -> PyResult<serde_json::Value> {
 }
 
 /// Python-facing facade for EasyMailCore.
-///
-/// Interface contract per specification section 3.3:
-///   core = EasyMailCore(config)
-///   core.start()
-///   request_id = core.execute(command_dto)
-///   core.cancel(request_id)
-///   events = core.poll_events(max_items=100, timeout_ms=0)
-///   result = core.query(query_dto)
-///   core.shutdown(timeout_ms=10_000)
 #[pyclass]
 pub struct EasyMailCorePy {
     inner: EasyMailCore,
@@ -128,10 +119,20 @@ impl EasyMailCorePy {
                             for acc in accounts {
                                 let imap_cfg: serde_json::Value = serde_json::from_str(&acc.imap_config).unwrap_or(serde_json::json!({}));
                                 let smtp_cfg: serde_json::Value = serde_json::from_str(&acc.smtp_config).unwrap_or(serde_json::json!({}));
+                                
+                                // Retrieve password from secure store to populate EasyMailCore runtime state
+                                let cred_key = account_credential_key(&acc.id);
+                                let pwd_str = secret_store
+                                    .retrieve(&cred_key)
+                                    .unwrap_or(None)
+                                    .map(|b| String::from_utf8_lossy(&b).to_string())
+                                    .unwrap_or_default();
+
                                 let params = serde_json::json!({
                                     "id": acc.id,
                                     "email_address": acc.email_address,
                                     "display_name": acc.display_name,
+                                    "password": pwd_str,
                                     "provider": acc.provider,
                                     "imap_host": imap_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("imap.seznam.cz"),
                                     "imap_port": imap_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(993),
@@ -154,7 +155,28 @@ impl EasyMailCorePy {
 
     #[pyo3(signature = (command_type, params_json = None))]
     fn execute(&mut self, command_type: String, params_json: Option<String>) -> PyResult<String> {
-        let params = parse_params(params_json.as_deref())?;
+        let mut params = parse_params(params_json.as_deref())?;
+
+        // If command is sync.all or sync.account, inject current local bounds for INBOX
+        if command_type == "sync.all" || command_type == "sync.account" {
+            if let Ok(guard) = self.database.lock() {
+                if let Some(ref db) = *guard {
+                    if let Ok((min_u, max_u, cnt)) = db.messages().get_uid_bounds("", "INBOX") {
+                        if let Some(obj) = params.as_object_mut() {
+                            obj.insert(
+                                "bounds".to_string(),
+                                serde_json::json!({
+                                    "min_uid": min_u,
+                                    "max_uid": max_u,
+                                    "count": cnt,
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let cmd = CommandDto {
             command_type,
             params,
@@ -206,6 +228,21 @@ impl EasyMailCorePy {
                             }
                         }
                     }
+                    if evt.event_type == "message.body_loaded" {
+                        let msg_id = evt.payload.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let body_text = evt.payload.get("text_body").and_then(|v| v.as_str()).unwrap_or("");
+                        if !msg_id.is_empty() && !body_text.trim().is_empty() {
+                            let rec = MessageBodyRecord {
+                                message_id: msg_id.to_string(),
+                                text_content: Some(body_text.to_string()),
+                                parsing_state: "parsed".to_string(),
+                                content_hash: "".to_string(),
+                                source_metadata: "{}".to_string(),
+                                created_at: chrono::Utc::now().to_rfc3339(),
+                            };
+                            let _ = db.messages().save_body(&rec);
+                        }
+                    }
                     if evt.event_type == "account.created" {
                         let id = evt.payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
                         let email = evt.payload.get("email_address").and_then(|v| v.as_str()).unwrap_or("");
@@ -244,7 +281,7 @@ impl EasyMailCorePy {
         Ok(result.to_string())
     }
 
-    /// List messages from local database storage for a folder without artificial 250 caps.
+    /// List messages from local database storage for a folder without artificial caps.
     #[pyo3(signature = (folder_id = "INBOX", limit = 50000))]
     fn list_messages(&self, py: Python<'_>, folder_id: &str, limit: usize) -> PyResult<String> {
         let db_opt = self.database.clone();
@@ -281,11 +318,44 @@ impl EasyMailCorePy {
         result
     }
 
-    /// Retrieve message body from cache or fetch directly from IMAP without blocking Python GIL.
+    /// Retrieve message body from local SQLite cache first; if not present, fetch via IMAP and cache permanently.
     fn get_or_fetch_message_body(&self, py: Python<'_>, message_id: String) -> PyResult<String> {
-        let result = py.allow_threads(|| self.inner.get_or_fetch_message_body(&message_id));
+        // Step a: Check local SQLite storage first
+        if let Ok(guard) = self.database.lock() {
+            if let Some(ref db) = *guard {
+                if let Ok(Some(cached_body)) = db.messages().get_body(&message_id) {
+                    if let Some(text) = cached_body.text_content {
+                        if !text.trim().is_empty() {
+                            return Ok(text);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step b: Fall back to IMAP fetch via core
+        let msg_id_c = message_id.clone();
+        let result = py.allow_threads(|| self.inner.get_or_fetch_message_body(&msg_id_c));
         match result {
-            Ok(body) => Ok(body),
+            Ok(body) => {
+                // Permanently cache the downloaded body into SQLite
+                if !body.trim().is_empty() {
+                    if let Ok(guard) = self.database.lock() {
+                        if let Some(ref db) = *guard {
+                            let rec = MessageBodyRecord {
+                                message_id: message_id.clone(),
+                                text_content: Some(body.clone()),
+                                parsing_state: "parsed".to_string(),
+                                content_hash: "".to_string(),
+                                source_metadata: "{}".to_string(),
+                                created_at: chrono::Utc::now().to_rfc3339(),
+                            };
+                            let _ = db.messages().save_body(&rec);
+                        }
+                    }
+                }
+                Ok(body)
+            }
             Err(e) => Ok(format!(
                 "Chyba při načítání textu zprávy: {}",
                 e.message_key
@@ -376,12 +446,24 @@ impl EasyMailCorePy {
 
     /// Delete message on server and in storage without blocking Python GIL.
     fn delete_message(&self, py: Python<'_>, message_id: String) -> PyResult<bool> {
+        let msg_id_c = message_id.clone();
+        if let Ok(guard) = self.database.lock() {
+            if let Some(ref db) = *guard {
+                let _ = db.messages().delete_permanent(&msg_id_c);
+            }
+        }
         let result = py.allow_threads(|| self.inner.delete_message(&message_id));
         result.map(|_| true).map_err(|e| core_error_to_pyerr(&e))
     }
 
     /// Mark message as read/unread on server and in storage without blocking Python GIL.
     fn mark_message_read(&self, py: Python<'_>, message_id: String, is_read: bool) -> PyResult<bool> {
+        let flags_json = if is_read { "[\"\\\\Seen\"]" } else { "[]" };
+        if let Ok(guard) = self.database.lock() {
+            if let Some(ref db) = *guard {
+                let _ = db.messages().update_flags(&message_id, flags_json);
+            }
+        }
         let result = py.allow_threads(|| self.inner.mark_message_read(&message_id, is_read));
         result.map(|_| true).map_err(|e| core_error_to_pyerr(&e))
     }

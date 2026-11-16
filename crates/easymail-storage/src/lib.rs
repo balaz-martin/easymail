@@ -15,7 +15,7 @@ pub mod outbox_repository;
 pub use account_repository::{AccountRecord, AccountRepository};
 pub use draft_repository::{DraftRecord, DraftRepository};
 pub use folder_repository::{FolderRecord, FolderRepository};
-pub use message_repository::{MessageRecord, MessageRepository};
+pub use message_repository::{MessageBodyRecord, MessageRecord, MessageRepository};
 pub use outbox_repository::{OutboxRecord, OutboxRepository};
 
 use easymail_core::{CoreError, CoreResult, ErrorCode};
