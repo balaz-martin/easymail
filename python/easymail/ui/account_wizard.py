@@ -152,7 +152,8 @@ class AddAccountDialog(wx.Dialog):
         self.txt_name.SetValue(data.get("display_name", ""))
         email = data.get("email_address", "")
         self.txt_email.SetValue(email)
-        if data.get("provider") == "seznam":
+        provider = data.get("provider", "seznam")
+        if provider == "seznam" or "@seznam.cz" in email or "@email.cz" in email or "@post.cz" in email:
             self.choice_provider.SetSelection(0)
         else:
             self.choice_provider.SetSelection(1)

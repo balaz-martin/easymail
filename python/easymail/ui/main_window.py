@@ -218,34 +218,78 @@ class EasyMailMainWindow(wx.Frame):
                     parsed = None
 
             if not parsed:
-                raw_accs = self.core.query("account.list", None)
-                parsed = json.loads(raw_accs) if isinstance(raw_accs, str) else raw_accs
+                try:
+                    raw_accs = self.core.query("account.list", None)
+                    parsed = json.loads(raw_accs) if isinstance(raw_accs, str) else raw_accs
+                except Exception:
+                    parsed = None
 
-            has_valid_account = False
             if isinstance(parsed, list) and len(parsed) > 0:
                 self.accounts = []
                 self.tree_folders.DeleteChildren(self.tree_root)
+
+                has_valid_account = False
+                first_missing_pwd_acct = None
+
                 for acct in parsed:
                     self._add_account_to_tree(acct)
                     pwd = self._get_account_password(acct)
                     if pwd:
                         acct["password"] = pwd
                         has_valid_account = True
+                    elif first_missing_pwd_acct is None:
+                        first_missing_pwd_acct = acct
 
                 # Preload cached messages from local SQLite storage immediately
                 self._trigger_background_list_messages()
 
                 if has_valid_account:
-                    # Automatically trigger background IMAP resumable sync using saved password
+                    # Do NOT open login dialog; immediately start background sync
                     self.on_action("sync.all")
-                else:
-                    # Account exists but password is truly missing: prompt to enter credentials
-                    wx.CallAfter(self.show_account_wizard)
+                elif first_missing_pwd_acct:
+                    # Account exists but password is missing: pre-fill existing account to avoid duplicates
+                    wx.CallAfter(self.show_account_wizard, first_missing_pwd_acct)
             else:
                 # No accounts saved in persistent storage: show Add Account wizard
                 wx.CallAfter(self.show_account_wizard)
         except Exception:
             wx.CallAfter(self.show_account_wizard)
+
+    def refresh_accounts_and_state(self) -> None:
+        """Reload accounts and message lists after changes in Account Manager."""
+        if not self.core:
+            return
+
+        try:
+            parsed = None
+            if hasattr(self.core, "list_accounts"):
+                try:
+                    raw = self.core.list_accounts()
+                    parsed = json.loads(raw) if isinstance(raw, str) else raw
+                except Exception:
+                    parsed = None
+
+            if not parsed:
+                try:
+                    raw = self.core.query("account.list", None)
+                    parsed = json.loads(raw) if isinstance(raw, str) else raw
+                except Exception:
+                    parsed = None
+
+            self.accounts = []
+            self.tree_folders.DeleteChildren(self.tree_root)
+
+            if isinstance(parsed, list):
+                for acct in parsed:
+                    self._add_account_to_tree(acct)
+                    pwd = self._get_account_password(acct)
+                    if pwd:
+                        acct["password"] = pwd
+
+            # Refresh messages for remaining accounts
+            self._trigger_background_list_messages()
+        except Exception:
+            pass
 
     def _init_layout(self) -> None:
         """Create the three primary panes with accessibility attributes (§10.1)."""
@@ -463,6 +507,11 @@ class EasyMailMainWindow(wx.Frame):
             if incoming:
                 self._merge_incoming_messages(incoming)
                 self.SetStatusText(f"Počet zpráv: {len(self.messages)}", 0)
+            elif not self.accounts:
+                self.messages = []
+                self.all_messages = []
+                self._populate_message_list()
+                self.SetStatusText("Žádné účty", 0)
         finally:
             self._list_worker_running = False
             if self._refresh_pending:
@@ -600,8 +649,14 @@ class EasyMailMainWindow(wx.Frame):
     def _add_account_to_tree(self, account_data: Dict[str, Any]) -> None:
         # Avoid duplicate tree additions
         acct_id = account_data.get("id")
-        if acct_id and any(a.get("id") == acct_id for a in self.accounts):
-            return
+        email_addr = account_data.get("email_address", "").strip().lower()
+
+        for existing in self.accounts:
+            if (acct_id and existing.get("id") == acct_id) or (
+                email_addr and existing.get("email_address", "").strip().lower() == email_addr
+            ):
+                existing.update(account_data)
+                return
 
         self.accounts.append(account_data)
         display = account_data.get("display_name") or account_data.get("email_address", "Účet")
@@ -1285,8 +1340,8 @@ class EasyMailMainWindow(wx.Frame):
         finally:
             dlg.Destroy()
 
-    def show_account_wizard(self) -> None:
-        dlg = AddAccountDialog(self, core=self.core)
+    def show_account_wizard(self, account_to_edit: Optional[Dict[str, Any]] = None) -> None:
+        dlg = AddAccountDialog(self, core=self.core, account_to_edit=account_to_edit)
         try:
             if dlg.ShowModal() == wx.ID_OK and dlg.account_data:
                 data = dlg.account_data
@@ -1300,9 +1355,10 @@ class EasyMailMainWindow(wx.Frame):
                 if password:
                     self._persist_account_password(account_id, email_addr, password)
 
+                cmd = "account.update" if account_to_edit else "account.create"
                 if self.core:
                     try:
-                        self.core.execute("account.create", json.dumps(data))
+                        self.core.execute(cmd, json.dumps(data))
                     except Exception as e:
                         wx.MessageBox(
                             f"Nepodařilo se odeslat požadavek na připojení účtu:\n{e}",
@@ -1312,6 +1368,8 @@ class EasyMailMainWindow(wx.Frame):
                 else:
                     self._add_account_to_tree(data)
                     self.SetStatusText(f"Účet {email_addr} byl přidán (offline režim)", 0)
+
+                self.refresh_accounts_and_state()
         finally:
             dlg.Destroy()
 

@@ -36,6 +36,7 @@ class AccountManagerDialog(wx.Dialog):
             size=(760, 480),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
+        self.parent_window = parent
         self.core = core
         self.accounts: List[Dict[str, Any]] = []
 
@@ -69,6 +70,7 @@ class AccountManagerDialog(wx.Dialog):
         self.list_accounts.InsertColumn(1, "E-mailová adresa", width=220)
         self.list_accounts.InsertColumn(2, "Poskytovatel", width=120)
         self.list_accounts.InsertColumn(3, "Stav", width=100)
+        self.list_accounts.Bind(wx.EVT_KEY_DOWN, self._on_list_key_down)
 
         body_sizer.Add(self.list_accounts, 1, wx.EXPAND | wx.RIGHT, 10)
 
@@ -115,10 +117,17 @@ class AccountManagerDialog(wx.Dialog):
         self.list_accounts.DeleteAllItems()
         if self.core:
             try:
-                res_str = self.core.query("account.list", None)
-                self.accounts = json.loads(res_str)
+                if hasattr(self.core, "list_accounts"):
+                    raw = self.core.list_accounts()
+                    self.accounts = json.loads(raw) if isinstance(raw, str) else raw
+                else:
+                    res_str = self.core.query("account.list", None)
+                    self.accounts = json.loads(res_str) if isinstance(res_str, str) else res_str
             except Exception:
                 self.accounts = []
+
+        if not isinstance(self.accounts, list):
+            self.accounts = []
 
         for idx, acct in enumerate(self.accounts):
             name = acct.get("display_name", "")
@@ -147,22 +156,43 @@ class AccountManagerDialog(wx.Dialog):
         else:
             event.Skip()
 
+    def _on_list_key_down(self, event: wx.KeyEvent) -> None:
+        if event.GetKeyCode() == wx.WXK_DELETE:
+            self._delete_selected_account()
+            return
+        event.Skip()
+
+    def _notify_parent_refresh(self) -> None:
+        if self.parent_window and hasattr(self.parent_window, "refresh_accounts_and_state"):
+            try:
+                self.parent_window.refresh_accounts_and_state()
+            except Exception:
+                pass
+
     def _on_add(self, _event: wx.CommandEvent) -> None:
         dlg = AddAccountDialog(self, core=self.core)
         try:
             if dlg.ShowModal() == wx.ID_OK and dlg.account_data:
+                data = dlg.account_data
+                acct_id = data.get("id") or f"acc:{data.get('email_address', '').strip().lower()}"
+                email_addr = data.get("email_address", "").strip()
+                pwd = data.get("password", "")
+
+                if self.parent_window and hasattr(self.parent_window, "_persist_account_password") and pwd:
+                    self.parent_window._persist_account_password(acct_id, email_addr, pwd)
+
                 if self.core:
                     try:
-                        self.core.execute("account.create", json.dumps(dlg.account_data))
+                        self.core.execute("account.create", json.dumps(data))
                         self.lbl_status.SetLabel("Účet byl odeslán k vytvoření.")
                     except Exception as e:
                         wx.MessageBox(f"Chyba při vytváření účtu: {e}", "Chyba", wx.OK | wx.ICON_ERROR, self)
                 else:
-                    self.accounts.append(dlg.account_data)
-                    self._load_accounts()
+                    self.accounts.append(data)
+                self._load_accounts()
+                self._notify_parent_refresh()
         finally:
             dlg.Destroy()
-        self._load_accounts()
 
     def _on_edit(self, _event: wx.CommandEvent) -> None:
         acct = self._get_selected_account()
@@ -174,7 +204,13 @@ class AccountManagerDialog(wx.Dialog):
         try:
             if dlg.ShowModal() == wx.ID_OK and dlg.account_data:
                 data = dlg.account_data
-                data["id"] = acct.get("id")
+                acct_id = acct.get("id") or data.get("id")
+                data["id"] = acct_id
+                pwd = data.get("password", "")
+
+                if pwd and self.parent_window and hasattr(self.parent_window, "_persist_account_password"):
+                    self.parent_window._persist_account_password(acct_id, data.get("email_address", ""), pwd)
+
                 if self.core:
                     try:
                         self.core.execute("account.update", json.dumps(data))
@@ -182,6 +218,7 @@ class AccountManagerDialog(wx.Dialog):
                     except Exception as e:
                         wx.MessageBox(f"Chyba při úpravě: {e}", "Chyba", wx.OK | wx.ICON_ERROR, self)
                 self._load_accounts()
+                self._notify_parent_refresh()
         finally:
             dlg.Destroy()
 
@@ -198,24 +235,62 @@ class AccountManagerDialog(wx.Dialog):
             except Exception as e:
                 wx.MessageBox(f"Chyba při zahájení testu: {e}", "Chyba", wx.OK | wx.ICON_ERROR, self)
 
-    def _on_delete(self, _event: wx.CommandEvent) -> None:
+    def _delete_selected_account(self) -> None:
         acct = self._get_selected_account()
         if not acct:
             wx.MessageBox("Vyberte prosím účet k odstranění.", "Informace", wx.OK | wx.ICON_INFORMATION, self)
             return
 
+        email = acct.get("email_address", "")
+        acct_id = acct.get("id") or ""
         msg = (
-            f"Opravdu si přejete odstranit účet {acct.get('email_address')}?\n\n"
-            "Přihlašovací údaje budou odstraněny z úložiště klíčů."
+            f"Opravdu si přejete odstranit účet {email}?\n\n"
+            "Přihlašovací údaje a místní data budou odstraněny."
         )
         confirm = wx.MessageBox(msg, "Potvrzení odstranění účtu", wx.YES_NO | wx.ICON_WARNING, self)
-        if confirm == wx.YES:
-            if self.core and acct.get("id"):
+        if confirm != wx.YES:
+            return
+
+        # Perform deletion in core
+        if self.core and acct_id:
+            deleted = False
+            if hasattr(self.core, "delete_account"):
                 try:
-                    self.core.execute("account.delete", json.dumps({"id": acct.get("id")}))
-                    self.lbl_status.SetLabel("Účet byl úspěšně odstraněn.")
+                    self.core.delete_account(acct_id)
+                    deleted = True
+                except Exception:
+                    pass
+            elif hasattr(self.core, "remove_account"):
+                try:
+                    self.core.remove_account(acct_id)
+                    deleted = True
+                except Exception:
+                    pass
+
+            if not deleted:
+                try:
+                    self.core.execute("account.delete", json.dumps({"id": acct_id}))
                 except Exception as e:
-                    wx.MessageBox(f"Chyba při mazání: {e}", "Chyba", wx.OK | wx.ICON_ERROR, self)
-            else:
-                self.accounts.remove(acct)
-            self._load_accounts()
+                    wx.MessageBox(f"Chyba při mazání účtu: {e}", "Chyba", wx.OK | wx.ICON_ERROR, self)
+
+        # Remove from local list and UI immediately
+        idx = self.list_accounts.GetFirstSelected()
+        self.accounts = [a for a in self.accounts if (a.get("id") != acct_id and a.get("email_address") != email)]
+
+        if 0 <= idx < self.list_accounts.GetItemCount():
+            self.list_accounts.DeleteItem(idx)
+
+        new_count = self.list_accounts.GetItemCount()
+        if new_count > 0:
+            new_sel = min(idx, new_count - 1)
+            self.list_accounts.Select(new_sel)
+            self.list_accounts.Focus(new_sel)
+
+        # Announce to screen readers
+        self.lbl_status.SetLabel("Účet byl odstraněn.")
+
+        # Notify main window to reload folders/messages
+        self._notify_parent_refresh()
+
+    def _on_delete(self, _event: wx.CommandEvent) -> None:
+        self._delete_selected_account()
