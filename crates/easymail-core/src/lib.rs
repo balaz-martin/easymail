@@ -2251,8 +2251,7 @@ impl EasyMailCore {
                     if let Some((_, u_str)) = msg_id.split_once(':') {
                         uid = u_str.parse::<u32>().unwrap_or(0);
                     } else {
-                        uid = msg_id.parse::<u32>().unwrap_or(0) {
-                        }
+                        uid = msg_id.parse::<u32>().unwrap_or(0);
                     }
                 }
 
@@ -2683,7 +2682,7 @@ impl EasyMailCore {
                 let payload = serde_json::json!({ "id": id, "status": "deleted" });
                 let evt = EventEnvelope::new("account.deleted", Some(request_id_task.clone()))
                     .with_payload(payload);
-                    event_queue.push(evt);
+                event_queue.push(evt);
                 return;
             }
 
