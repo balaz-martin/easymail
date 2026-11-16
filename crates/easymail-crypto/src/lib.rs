@@ -144,12 +144,12 @@ impl FileSecretStore {
             storage_path,
             entries: Mutex::new(HashMap::new()),
         };
-        store.load_from_disk();
+        store.load_from_disk_internal();
         store
     }
 
-    fn load_from_disk(&self) {
-        // Read either credentials.json or legacy vault.json
+    fn load_from_disk_internal(&self) -> HashMap<String, Vec<u8>> {
+        let mut loaded = HashMap::new();
         let paths_to_try = [
             self.storage_path.clone(),
             self.storage_path.with_file_name("vault.json"),
@@ -159,19 +159,22 @@ impl FileSecretStore {
             if let Ok(raw_bytes) = std::fs::read(path) {
                 if let Ok(raw_map) = serde_json::from_slice::<HashMap<String, String>>(&raw_bytes) {
                     let mask = get_machine_bound_mask();
-                    let mut entries = self.entries.lock().unwrap();
                     for (k, hex_str) in raw_map {
                         if let Ok(cipher_bytes) = hex::decode(&hex_str) {
                             let plain = xor_cipher(&cipher_bytes, &mask);
-                            entries.insert(k, plain);
+                            loaded.insert(k, plain);
                         }
                     }
-                    if !entries.is_empty() {
+                    if !loaded.is_empty() {
                         break;
                     }
                 }
             }
         }
+
+        let mut entries = self.entries.lock().unwrap();
+        *entries = loaded.clone();
+        loaded
     }
 
     fn persist_to_disk(&self, entries: &HashMap<String, Vec<u8>>) -> Result<(), SecretStoreError> {
@@ -208,21 +211,26 @@ impl FileSecretStore {
 
 impl SecretStore for FileSecretStore {
     fn store(&self, key: &str, secret: &[u8]) -> Result<(), SecretStoreError> {
+        let mut map = self.load_from_disk_internal();
+        map.insert(key.to_string(), secret.to_vec());
+        self.persist_to_disk(&map)?;
         let mut entries = self.entries.lock().unwrap();
-        entries.insert(key.to_string(), secret.to_vec());
-        self.persist_to_disk(&entries)
+        *entries = map;
+        Ok(())
     }
 
     fn retrieve(&self, key: &str) -> Result<Option<Vec<u8>>, SecretStoreError> {
-        self.load_from_disk();
-        let entries = self.entries.lock().unwrap();
-        Ok(entries.get(key).cloned())
+        let map = self.load_from_disk_internal();
+        Ok(map.get(key).cloned())
     }
 
     fn delete(&self, key: &str) -> Result<(), SecretStoreError> {
+        let mut map = self.load_from_disk_internal();
+        map.remove(key);
+        self.persist_to_disk(&map)?;
         let mut entries = self.entries.lock().unwrap();
-        entries.remove(key);
-        self.persist_to_disk(&entries)
+        *entries = map;
+        Ok(())
     }
 }
 
