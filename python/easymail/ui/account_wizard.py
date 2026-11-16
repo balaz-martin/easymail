@@ -60,6 +60,7 @@ class AddAccountDialog(wx.Dialog):
         self.core = core
         self.account_to_edit = account_to_edit
         self.account_data: Optional[Dict[str, Any]] = None
+        self._existing_password: str = ""
 
         self.SetName(title)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
@@ -115,7 +116,7 @@ class AddAccountDialog(wx.Dialog):
         form_sizer.Add(self.choice_provider, 1, wx.EXPAND)
 
         # 4. Password / App password
-        pwd_label = "Nové heslo aplikace:" if self.account_to_edit else "Heslo aplikace (*):"
+        pwd_label = "Heslo aplikace:" if self.account_to_edit else "Heslo aplikace (*):"
         lbl_pwd = wx.StaticText(self, label=pwd_label)
         self.txt_pwd = wx.TextCtrl(self, style=wx.TE_PASSWORD)
         self.txt_pwd.SetName("Heslo nebo heslo aplikace")
@@ -158,17 +159,31 @@ class AddAccountDialog(wx.Dialog):
         else:
             self.choice_provider.SetSelection(1)
 
-        # If existing password exists in secret store, prefill for seamless editing
-        acct_id = data.get("id") or ""
+        # Pre-fill password from data or core secret store / database
+        acct_id = str(data.get("id") or "")
         pwd = data.get("password") or ""
         if not pwd and self.core and hasattr(self.core, "get_account_password"):
             try:
-                pwd = (self.core.get_account_password(acct_id) if acct_id else None) or (
-                    self.core.get_account_password(email) if email else None
-                ) or ""
+                if acct_id:
+                    pwd = self.core.get_account_password(acct_id) or ""
+                if not pwd and email:
+                    pwd = self.core.get_account_password(email.strip().lower()) or ""
             except Exception:
                 pwd = ""
+
+        # Keyring fallback if needed
+        if not pwd:
+            try:
+                import keyring
+                if email:
+                    pwd = keyring.get_password("EasyMail", email.strip().lower()) or ""
+                if not pwd and acct_id:
+                    pwd = keyring.get_password("EasyMail", acct_id) or ""
+            except Exception:
+                pass
+
         if pwd:
+            self._existing_password = pwd
             self.txt_pwd.SetValue(pwd)
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
@@ -193,7 +208,11 @@ class AddAccountDialog(wx.Dialog):
             wx.Bell()
             return
 
-        if not self.account_to_edit and not pwd:
+        # If editing and user left password field empty, keep the existing saved password
+        if not pwd and self.account_to_edit and self._existing_password:
+            pwd = self._existing_password
+
+        if not pwd:
             self.lbl_status.SetLabel("Chyba: Zadejte heslo k účtu.")
             self.txt_pwd.SetFocus()
             wx.Bell()

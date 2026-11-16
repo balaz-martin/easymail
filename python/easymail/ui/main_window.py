@@ -115,72 +115,90 @@ class EasyMailMainWindow(wx.Frame):
 
     def _get_account_password(self, account: Dict[str, Any]) -> Optional[str]:
         """Try retrieving stored password from core or keyring for an account."""
+        # 1. Directly present in account record dict
+        existing_pwd = account.get("password") or account.get("credential")
+        if existing_pwd and str(existing_pwd).strip():
+            return str(existing_pwd).strip()
+
         if not self.core:
             return None
 
-        acct_id = account.get("id") or ""
-        email = account.get("email_address") or ""
+        acct_id = str(account.get("id") or "").strip()
+        email = str(account.get("email_address") or "").strip().lower()
 
-        # 1. Direct core.get_account_password method
+        # 2. Direct core.get_account_password method (checks SQLite & SecretStore)
         if hasattr(self.core, "get_account_password"):
-            if acct_id:
-                try:
-                    pwd = self.core.get_account_password(acct_id)
-                    if pwd:
-                        return pwd
-                except Exception:
-                    pass
-            if email:
-                try:
-                    pwd = self.core.get_account_password(email)
-                    if pwd:
-                        return pwd
-                except Exception:
-                    pass
+            for candidate in (acct_id, email):
+                if candidate:
+                    try:
+                        pwd = self.core.get_account_password(candidate)
+                        if pwd and str(pwd).strip():
+                            return str(pwd).strip()
+                    except Exception:
+                        pass
 
-        # 2. Keyring fallback
+        # 3. Secret store retrieve check
+        if hasattr(self.core, "retrieve_secret"):
+            for candidate in (acct_id, email):
+                if candidate:
+                    try:
+                        key = f"easymail:account:{candidate}:credential"
+                        raw_bytes = self.core.retrieve_secret(key)
+                        if raw_bytes:
+                            if isinstance(raw_bytes, (bytes, bytearray)):
+                                pwd = raw_bytes.decode("utf-8", errors="replace").strip()
+                            else:
+                                pwd = str(raw_bytes).strip()
+                            if pwd:
+                                return pwd
+                    except Exception:
+                        pass
+
+        # 4. Keyring fallback
         try:
             import keyring
-            if email:
-                pwd = keyring.get_password("EasyMail", email)
-                if pwd:
-                    return pwd
-            if acct_id:
-                pwd = keyring.get_password("EasyMail", acct_id)
-                if pwd:
-                    return pwd
+            for candidate in (email, acct_id):
+                if candidate:
+                    pwd = keyring.get_password("EasyMail", candidate)
+                    if pwd and str(pwd).strip():
+                        return str(pwd).strip()
         except Exception:
             pass
 
         return None
 
     def _persist_account_password(self, account_id: str, email: str, password: str) -> None:
-        """Persistently save password into EasyMailCore secret store and keyring."""
+        """Persistently save password into EasyMailCore secret store, database and keyring."""
         if not password or not self.core:
             return
 
+        trimmed_id = account_id.strip()
+        trimmed_email = email.strip().lower()
+
         # 1. Direct core helper if present
         if hasattr(self.core, "save_account_password"):
-            try:
-                self.core.save_account_password(account_id, password)
-            except Exception:
-                pass
-            if email and email != account_id:
+            if trimmed_id:
                 try:
-                    self.core.save_account_password(email, password)
+                    self.core.save_account_password(trimmed_id, password)
+                except Exception:
+                    pass
+            if trimmed_email and trimmed_email != trimmed_id:
+                try:
+                    self.core.save_account_password(trimmed_email, password)
                 except Exception:
                     pass
 
         # 2. Secret store helper if present
         if hasattr(self.core, "store_secret"):
-            try:
-                key = f"easymail:account:{account_id}:credential"
-                self.core.store_secret(key, password.encode("utf-8"))
-            except Exception:
-                pass
-            if email and email != account_id:
+            if trimmed_id:
                 try:
-                    key_email = f"easymail:account:{email.strip().lower()}:credential"
+                    key = f"easymail:account:{trimmed_id}:credential"
+                    self.core.store_secret(key, password.encode("utf-8"))
+                except Exception:
+                    pass
+            if trimmed_email and trimmed_email != trimmed_id:
+                try:
+                    key_email = f"easymail:account:{trimmed_email}:credential"
                     self.core.store_secret(key_email, password.encode("utf-8"))
                 except Exception:
                     pass
@@ -189,7 +207,7 @@ class EasyMailMainWindow(wx.Frame):
         try:
             self.core.execute(
                 "account.save_password",
-                json.dumps({"account_id": account_id, "email": email, "password": password}),
+                json.dumps({"account_id": trimmed_id, "email": trimmed_email, "password": password}),
             )
         except Exception:
             pass
@@ -197,10 +215,10 @@ class EasyMailMainWindow(wx.Frame):
         # 4. Keyring persistence fallback
         try:
             import keyring
-            if email:
-                keyring.set_password("EasyMail", email, password)
-            if account_id:
-                keyring.set_password("EasyMail", account_id, password)
+            if trimmed_email:
+                keyring.set_password("EasyMail", trimmed_email, password)
+            if trimmed_id:
+                keyring.set_password("EasyMail", trimmed_id, password)
         except Exception:
             pass
 
@@ -229,26 +247,23 @@ class EasyMailMainWindow(wx.Frame):
                 self.tree_folders.DeleteChildren(self.tree_root)
 
                 has_valid_account = False
-                first_missing_pwd_acct = None
-
                 for acct in parsed:
                     self._add_account_to_tree(acct)
                     pwd = self._get_account_password(acct)
                     if pwd:
                         acct["password"] = pwd
                         has_valid_account = True
-                    elif first_missing_pwd_acct is None:
-                        first_missing_pwd_acct = acct
 
                 # Preload cached messages from local SQLite storage immediately
                 self._trigger_background_list_messages()
 
                 if has_valid_account:
-                    # Do NOT open login dialog; immediately start background sync
+                    # Password found in core/keyring: immediately sync, never ask user
                     self.on_action("sync.all")
-                elif first_missing_pwd_acct:
-                    # Account exists but password is missing: pre-fill existing account to avoid duplicates
-                    wx.CallAfter(self.show_account_wizard, first_missing_pwd_acct)
+                else:
+                    # Account exists but no password anywhere: open wizard for that account
+                    first_acct = parsed[0]
+                    wx.CallAfter(self.show_account_wizard, first_acct)
             else:
                 # No accounts saved in persistent storage: show Add Account wizard
                 wx.CallAfter(self.show_account_wizard)
