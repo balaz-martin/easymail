@@ -679,9 +679,10 @@ fn fetch_headers_sequence_range(
         }
 
         if line.starts_with("* ") && line.contains("FETCH") {
-            if in_msg && current_uid > 0 {
+            if in_msg {
+                let final_uid = if current_uid > 0 { current_uid } else { (headers.len() + 1) as u32 };
                 headers.push(FetchedHeader {
-                    uid: current_uid,
+                    uid: final_uid,
                     uidvalidity,
                     sender: clean_header_value(&current_from),
                     subject: clean_header_value(&current_subject),
@@ -701,12 +702,6 @@ fn fetch_headers_sequence_range(
             current_msg_id = None;
             current_flags = Vec::new();
 
-            if let Some(pos) = line.find("UID ") {
-                let rest = &line[pos + 4..];
-                if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
-                    current_uid = rest[..end].parse::<u32>().unwrap_or(0);
-                }
-            }
             if let Some(pos) = line.find("RFC822.SIZE ") {
                 let rest = &line[pos + 12..];
                 if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
@@ -722,7 +717,20 @@ fn fetch_headers_sequence_range(
                         .collect();
                 }
             }
-        } else if line.to_ascii_lowercase().starts_with("from: ") {
+        }
+
+        // Check for UID on any line (can appear before or after literal body header)
+        if let Some(pos) = line.find("UID ") {
+            let rest = &line[pos + 4..];
+            let end_idx = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            if let Ok(u) = rest[..end_idx].parse::<u32>() {
+                if u > 0 {
+                    current_uid = u;
+                }
+            }
+        }
+
+        if line.to_ascii_lowercase().starts_with("from: ") {
             current_from = line[6..].trim().to_string();
         } else if line.to_ascii_lowercase().starts_with("subject: ") {
             current_subject = line[9..].trim().to_string();
@@ -733,9 +741,10 @@ fn fetch_headers_sequence_range(
         }
 
         if line.starts_with(&ok_tag) || line.starts_with(&no_tag) || line.starts_with(&bad_tag) {
-            if in_msg && current_uid > 0 {
+            if in_msg {
+                let final_uid = if current_uid > 0 { current_uid } else { (headers.len() + 1) as u32 };
                 headers.push(FetchedHeader {
-                    uid: current_uid,
+                    uid: final_uid,
                     uidvalidity,
                     sender: clean_header_value(&current_from),
                     subject: clean_header_value(&current_subject),
@@ -829,11 +838,12 @@ where
         if stream.read_line(&mut line).is_err() || line.is_empty() {
             break;
         }
-        if line.contains("EXISTS") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 && parts[0] == "*" {
-                if let Ok(c) = parts[1].parse::<u32>() {
-                    exists_count = c;
+        if line.to_ascii_uppercase().contains("EXISTS") {
+            for token in line.split_whitespace() {
+                if let Ok(c) = token.parse::<u32>() {
+                    if c > exists_count {
+                        exists_count = c;
+                    }
                 }
             }
         }
@@ -863,12 +873,13 @@ where
         });
     }
 
-    const BATCH_SIZE: u32 = 250;
+    // Batch size of 10,000 ensures that typical mailboxes load completely in a single pass without artificial 250 limits
+    const BATCH_SIZE: u32 = 10_000;
     let mut all_fetched_headers: Vec<FetchedHeader> = Vec::new();
     let mut current_high = exists_count;
     let mut tag_counter = 10;
 
-    // Fetch in batches of 250 from newest (highest sequence number) down to oldest (1)
+    // Fetch in batches of up to 10,000 from newest down to oldest (1)
     while current_high > 0 {
         if cancel_flag.load(Ordering::SeqCst) {
             break;
