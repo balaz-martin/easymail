@@ -2251,7 +2251,8 @@ impl EasyMailCore {
                     if let Some((_, u_str)) = msg_id.split_once(':') {
                         uid = u_str.parse::<u32>().unwrap_or(0);
                     } else {
-                        uid = msg_id.parse::<u32>().unwrap_or(0);
+                        uid = msg_id.parse::<u32>().unwrap_or(0) {
+                        }
                     }
                 }
 
@@ -2996,10 +2997,19 @@ mod tests {
         });
         core.execute(CommandDto::with_params("account.create", params)).unwrap();
 
-        // Verify password was securely saved in secret store
+        // Wait for async task to process account creation and store credential
         let cred_key = easymail_crypto::account_credential_key("acc-pers-1");
-        let stored_pwd = store.retrieve(&cred_key).unwrap().expect("credential must exist");
-        assert_eq!(String::from_utf8(stored_pwd).unwrap(), "SuperSecretPassword123");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
+        let mut found = false;
+        while std::time::Instant::now() < deadline {
+            let _ = core.poll_events(10, 50);
+            if let Ok(Some(stored_pwd)) = store.retrieve(&cred_key) {
+                assert_eq!(String::from_utf8(stored_pwd).unwrap(), "SuperSecretPassword123");
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "credential must exist in secret store within timeout");
 
         core.shutdown(1000).unwrap();
     }
