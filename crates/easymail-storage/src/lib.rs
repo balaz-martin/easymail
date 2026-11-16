@@ -24,11 +24,21 @@ use migrations::{
     SCHEMA_MIGRATIONS_DDL, SELECT_APPLIED_VERSIONS_SQL,
 };
 use rusqlite::{params, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
 /// Key length expected for database encryption (256 bits).
 pub const DATABASE_KEY_LEN: usize = 32;
+
+/// Contact item stored in SQLite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredContact {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub notes: String,
+}
 
 /// A wrapper around an encrypted SQLCipher SQLite connection.
 pub struct Database {
@@ -55,6 +65,7 @@ impl Database {
         db.init_schema_migrations_table()?;
         db.init_account_passwords_table()?;
         db.ensure_account_password_column()?;
+        db.init_contacts_table()?;
 
         Ok(db)
     }
@@ -71,6 +82,7 @@ impl Database {
         db.init_schema_migrations_table()?;
         db.init_account_passwords_table()?;
         db.ensure_account_password_column()?;
+        db.init_contacts_table()?;
 
         Ok(db)
     }
@@ -147,6 +159,89 @@ impl Database {
                 CREATE INDEX IF NOT EXISTS idx_account_passwords_email ON account_passwords(email);",
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.passwords_init_failed"))
+    }
+
+    /// Ensure the `contacts` table exists for storing address book records.
+    pub fn init_contacts_table(&self) -> CoreResult<()> {
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS contacts (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    email TEXT NOT NULL UNIQUE,
+                    notes TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_contacts_email ON contacts(email);",
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.contacts_init_failed"))
+    }
+
+    /// Save or update a contact in the database.
+    pub fn save_contact(&self, id: &str, name: &str, email: &str, notes: &str) -> CoreResult<()> {
+        let clean_id = id.trim();
+        let clean_name = name.trim();
+        let clean_email = email.trim();
+        let clean_notes = notes.trim();
+
+        if clean_email.is_empty() {
+            return Err(CoreError::new_code(ErrorCode::InternalError, "contact.email_required"));
+        }
+
+        self.conn
+            .execute(
+                "INSERT INTO contacts (id, name, email, notes)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(email) DO UPDATE SET
+                     name = excluded.name,
+                     notes = excluded.notes;",
+                params![clean_id, clean_name, clean_email, clean_notes],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.save_failed"))?;
+
+        Ok(())
+    }
+
+    /// Delete contact by ID or email.
+    pub fn delete_contact(&self, id_or_email: &str) -> CoreResult<bool> {
+        let trimmed = id_or_email.trim();
+        let lower = trimmed.to_ascii_lowercase();
+
+        let count = self
+            .conn
+            .execute(
+                "DELETE FROM contacts WHERE id = ?1 OR email = ?1 OR email = ?2;",
+                params![trimmed, lower],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.delete_failed"))?;
+
+        Ok(count > 0)
+    }
+
+    /// List all contacts stored in the database.
+    pub fn list_contacts(&self) -> CoreResult<Vec<StoredContact>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, email, notes FROM contacts ORDER BY name ASC, email ASC;")
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.list_failed"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(StoredContact {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    email: row.get(2)?,
+                    notes: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                })
+            })
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.list_failed"))?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            if let Ok(c) = r {
+                list.push(c);
+            }
+        }
+        Ok(list)
     }
 
     /// Ensure the `password` column is present in `accounts` table.
@@ -283,6 +378,115 @@ impl Database {
             params![trimmed, lower],
         );
         Ok(())
+    }
+
+    /// Set message flag in database (e.g. `\\Seen` or `\\Flagged`).
+    pub fn set_message_flag(&self, message_id: &str, flag: &str, value: bool) -> CoreResult<bool> {
+        let trimmed_id = message_id.trim();
+        let msg = self.messages().get_by_id(trimmed_id)?;
+        if let Some(mut m) = msg {
+            let mut flags: Vec<String> = serde_json::from_str(&m.flags).unwrap_or_default();
+            let flag_lower = flag.to_ascii_lowercase();
+            let had_flag = flags.iter().any(|f| f.to_ascii_lowercase() == flag_lower);
+
+            if value && !had_flag {
+                flags.push(flag.to_string());
+            } else if !value && had_flag {
+                flags.retain(|f| f.to_ascii_lowercase() != flag_lower);
+            }
+
+            m.flags = serde_json::to_string(&flags).unwrap_or_else(|_| "[]".to_string());
+            self.messages().update_flags(trimmed_id, &m.flags)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Move message to Trash folder or mark permanent deleted.
+    pub fn delete_message_record(&self, message_id: &str, permanent: bool) -> CoreResult<bool> {
+        let trimmed_id = message_id.trim();
+        if permanent {
+            let _ = self.messages().delete_permanent(trimmed_id);
+            return Ok(true);
+        }
+
+        // Try moving to Trash folder
+        let msg = self.messages().get_by_id(trimmed_id)?;
+        if let Some(m) = msg {
+            if m.folder_id.eq_ignore_ascii_case("TRASH") || m.folder_id.contains("Koš") {
+                let _ = self.messages().delete_permanent(trimmed_id);
+            } else {
+                let _ = self.messages().move_to_folder(trimmed_id, "TRASH");
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Search messages by fulltext or LIKE queries across subject, sender and body content.
+    pub fn search_messages(
+        &self,
+        query: &str,
+        folder_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Vec<MessageRecord>> {
+        let q_trimmed = query.trim();
+        if q_trimmed.is_empty() {
+            let fid = folder_id.unwrap_or("INBOX");
+            return self.messages().list_by_folder(fid, limit);
+        }
+
+        let like_pattern = format!("%{}%", q_trimmed);
+        let folder_filter = folder_id.unwrap_or("");
+
+        let sql = if folder_filter.is_empty() {
+            "SELECT m.id, m.account_id, m.folder_id, m.uidvalidity, m.uid, m.message_id,
+                    m.envelope, m.date, m.size, m.flags, m.body_cache_state, m.created_at, m.updated_at
+             FROM messages m
+             LEFT JOIN message_bodies b ON m.id = b.message_id
+             WHERE m.envelope LIKE ?1 OR b.text_content LIKE ?1
+             ORDER BY m.uid DESC LIMIT ?2;"
+        } else {
+            "SELECT m.id, m.account_id, m.folder_id, m.uidvalidity, m.uid, m.message_id,
+                    m.envelope, m.date, m.size, m.flags, m.body_cache_state, m.created_at, m.updated_at
+             FROM messages m
+             LEFT JOIN message_bodies b ON m.id = b.message_id
+             WHERE m.folder_id = ?3 AND (m.envelope LIKE ?1 OR b.text_content LIKE ?1)
+             ORDER BY m.uid DESC LIMIT ?2;"
+        };
+
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "search.prepare_failed"))?;
+
+        let map_row = |row: &rusqlite::Row| {
+            Ok(MessageRecord {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                folder_id: row.get(2)?,
+                uidvalidity: row.get(3)?,
+                uid: row.get(4)?,
+                message_id: row.get(5)?,
+                envelope: row.get(6)?,
+                date: row.get(7)?,
+                size: row.get(8)?,
+                flags: row.get(9)?,
+                body_cache_state: row.get(10)?,
+                created_at: row.get(11)?,
+                updated_at: row.get(12)?,
+            })
+        };
+
+        let rows: Result<Vec<MessageRecord>, _> = if folder_filter.is_empty() {
+            stmt.query_map(params![like_pattern, limit as i64], map_row)
+                .and_then(|mapped| mapped.collect())
+        } else {
+            stmt.query_map(params![like_pattern, limit as i64, folder_filter], map_row)
+                .and_then(|mapped| mapped.collect())
+        };
+
+        rows.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "search.exec_failed"))
     }
 
     /// Retrieve the list of applied migration versions from `schema_migrations`.
@@ -478,6 +682,29 @@ mod tests {
 
         let reapplied = db.apply_migrations(migrations::MIGRATIONS).unwrap();
         assert_eq!(reapplied, 0);
+    }
+
+    #[test]
+    fn test_contacts_crud_operations() {
+        let key = generate_database_key();
+        let db = Database::open_in_memory(&key).unwrap();
+
+        db.save_contact("c-1", "Jan Novak", "jan@example.cz", "Poznamka").unwrap();
+        let list = db.list_contacts().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Jan Novak");
+        assert_eq!(list[0].email, "jan@example.cz");
+
+        // Update
+        db.save_contact("c-1", "Jan Novak Starsi", "jan@example.cz", "Nova poznamka").unwrap();
+        let list_updated = db.list_contacts().unwrap();
+        assert_eq!(list_updated.len(), 1);
+        assert_eq!(list_updated[0].name, "Jan Novak Starsi");
+
+        // Delete
+        let deleted = db.delete_contact("jan@example.cz").unwrap();
+        assert!(deleted);
+        assert!(db.list_contacts().unwrap().is_empty());
     }
 
     #[test]

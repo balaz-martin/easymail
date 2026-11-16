@@ -987,7 +987,7 @@ fn sync_imap_account_internal(
     )
 }
 
-fn update_imap_message_flag(
+pub fn update_imap_message_flag(
     host: &str,
     port: u16,
     email: &str,
@@ -1676,17 +1676,17 @@ impl EasyMailCore {
                 return;
             }
 
-            if command_type == "contact.create" {
+            if command_type == "contact.create" || command_type == "contact.update" {
                 let id = params
                     .get("id")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                let email = params.get("email_address").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let name = params.get("display_name").and_then(|v| v.as_str()).unwrap_or(&email).to_string();
+                let email = params.get("email_address").or_else(|| params.get("email")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let name = params.get("display_name").or_else(|| params.get("name")).and_then(|v| v.as_str()).unwrap_or(&email).to_string();
                 let source = params.get("source").and_then(|v| v.as_str()).unwrap_or("manual").to_string();
                 let is_fav = params.get("is_favorite").and_then(|v| v.as_bool()).unwrap_or(false);
-                let notes = params.get("user_notes").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let notes = params.get("user_notes").or_else(|| params.get("notes")).and_then(|v| v.as_str()).unwrap_or("").to_string();
 
                 let contact = ContactItem {
                     id: id.clone(),
@@ -1697,14 +1697,14 @@ impl EasyMailCore {
                     user_notes: notes,
                 };
                 contacts_map.lock().unwrap().insert(id.clone(), contact.clone());
-                let evt = EventEnvelope::new("contact.created", Some(request_id_task.clone()))
+                let evt = EventEnvelope::new(if command_type == "contact.create" { "contact.created" } else { "contact.updated" }, Some(request_id_task.clone()))
                     .with_payload(serde_json::to_value(&contact).unwrap_or(serde_json::json!({})));
                 event_queue.push(evt);
                 return;
             }
 
             if command_type == "contact.delete" {
-                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let id = params.get("id").or_else(|| params.get("email")).and_then(|v| v.as_str()).unwrap_or("");
                 contacts_map.lock().unwrap().remove(id);
                 let evt = EventEnvelope::new("contact.deleted", Some(request_id_task.clone()))
                     .with_payload(serde_json::json!({ "id": id }));
@@ -1766,10 +1766,50 @@ impl EasyMailCore {
 
             if command_type == "message.delete" {
                 let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
-                let is_permanent = params.get("is_permanent").and_then(|v| v.as_bool()).unwrap_or(false);
+                let is_permanent = params.get("is_permanent").or_else(|| params.get("permanent")).and_then(|v| v.as_bool()).unwrap_or(false);
+
+                let parsed_uid = if let Some(last_colon) = msg_id.rfind(':') {
+                    msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0)
+                } else {
+                    msg_id.parse::<u32>().unwrap_or(0)
+                };
+
+                let acct_opt = {
+                    let map = accounts_map.lock().unwrap();
+                    map.values().next().cloned()
+                };
+
+                if let Some(acct) = acct_opt {
+                    let k1 = account_credential_key(&acct.id);
+                    let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
+                    let pwd_opt = secret_store
+                        .retrieve(&k1)
+                        .unwrap_or(None)
+                        .or_else(|| secret_store.retrieve(&k2).unwrap_or(None));
+
+                    if let Some(pwd_bytes) = pwd_opt {
+                        let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+                        if parsed_uid > 0 {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                update_imap_message_flag(
+                                    &acct.imap_host,
+                                    acct.imap_port,
+                                    &acct.email_address,
+                                    &pwd,
+                                    "INBOX",
+                                    parsed_uid,
+                                    "\\Deleted",
+                                    true,
+                                )
+                            }).await;
+                        }
+                    }
+                }
+
+                cached_bodies.lock().unwrap().remove(msg_id);
 
                 let evt = EventEnvelope::new(
-                    if is_permanent { "message.deleted_permanent" } else { "message.moved_to_trash" },
+                    "message.deleted",
                     Some(request_id_task.clone()),
                 )
                 .with_payload(serde_json::json!({
@@ -2314,12 +2354,105 @@ impl EasyMailCore {
                 return;
             }
 
-            if command_type == "message.mark_read" {
+            if command_type == "message.mark_read" || command_type == "message.set_read" {
                 let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
                 let is_read = params.get("is_read").and_then(|v| v.as_bool()).unwrap_or(true);
+
+                let parsed_uid = if let Some(last_colon) = msg_id.rfind(':') {
+                    msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0)
+                } else {
+                    msg_id.parse::<u32>().unwrap_or(0)
+                };
+
+                let acct_opt = {
+                    let map = accounts_map.lock().unwrap();
+                    map.values().next().cloned()
+                };
+
+                if let Some(acct) = acct_opt {
+                    let k1 = account_credential_key(&acct.id);
+                    let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
+                    let pwd_opt = secret_store
+                        .retrieve(&k1)
+                        .unwrap_or(None)
+                        .or_else(|| secret_store.retrieve(&k2).unwrap_or(None));
+
+                    if let Some(pwd_bytes) = pwd_opt {
+                        let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+                        if parsed_uid > 0 {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                update_imap_message_flag(
+                                    &acct.imap_host,
+                                    acct.imap_port,
+                                    &acct.email_address,
+                                    &pwd,
+                                    "INBOX",
+                                    parsed_uid,
+                                    "\\Seen",
+                                    is_read,
+                                )
+                            }).await;
+                        }
+                    }
+                }
+
                 let payload = serde_json::json!({
                     "message_id": msg_id,
                     "is_read": is_read,
+                    "flag": "\\Seen",
+                });
+                let evt = EventEnvelope::new("message.flags_changed", Some(request_id_task.clone()))
+                    .with_payload(payload);
+                event_queue.push(evt);
+                return;
+            }
+
+            if command_type == "message.set_flagged" {
+                let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+                let is_flagged = params.get("is_flagged").and_then(|v| v.as_bool()).unwrap_or(true);
+
+                let parsed_uid = if let Some(last_colon) = msg_id.rfind(':') {
+                    msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0)
+                } else {
+                    msg_id.parse::<u32>().unwrap_or(0)
+                };
+
+                let acct_opt = {
+                    let map = accounts_map.lock().unwrap();
+                    map.values().next().cloned()
+                };
+
+                if let Some(acct) = acct_opt {
+                    let k1 = account_credential_key(&acct.id);
+                    let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
+                    let pwd_opt = secret_store
+                        .retrieve(&k1)
+                        .unwrap_or(None)
+                        .or_else(|| secret_store.retrieve(&k2).unwrap_or(None));
+
+                    if let Some(pwd_bytes) = pwd_opt {
+                        let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+                        if parsed_uid > 0 {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                update_imap_message_flag(
+                                    &acct.imap_host,
+                                    acct.imap_port,
+                                    &acct.email_address,
+                                    &pwd,
+                                    "INBOX",
+                                    parsed_uid,
+                                    "\\Flagged",
+                                    is_flagged,
+                                )
+                            }).await;
+                        }
+                    }
+                }
+
+                let payload = serde_json::json!({
+                    "message_id": msg_id,
+                    "is_flagged": is_flagged,
+                    "flag": "\\Flagged",
                 });
                 let evt = EventEnvelope::new("message.flags_changed", Some(request_id_task.clone()))
                     .with_payload(payload);
@@ -2790,6 +2923,13 @@ impl EasyMailCore {
             let vcf = export_contacts_to_vcf(&items);
             return Ok(serde_json::json!({ "vcf": vcf, "count": items.len() }));
         }
+        if query.query_type == "message.search" {
+            let q = query.params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let folder = query.params.get("folder_id").and_then(|v| v.as_str());
+            let limit = query.params.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+            let results = self.search_messages(folder.unwrap_or(""), q)?;
+            return Ok(serde_json::to_value(results.into_iter().take(limit).collect::<Vec<_>>()).unwrap_or(serde_json::json!([])));
+        }
         if query.query_type == "draft.get" {
             let id = query.params.get("draft_id").and_then(|v| v.as_str()).unwrap_or("");
             let drafts = self.drafts.lock().unwrap();
@@ -2855,7 +2995,7 @@ impl EasyMailCore {
 
         self.cached_bodies.lock().unwrap().remove(msg_id);
 
-        let evt = EventEnvelope::new("message.deleted_permanent", None)
+        let evt = EventEnvelope::new("message.deleted", None)
             .with_payload(serde_json::json!({
                 "message_id": msg_id,
                 "is_permanent": true
@@ -2902,7 +3042,8 @@ impl EasyMailCore {
         let evt = EventEnvelope::new("message.flags_changed", None)
             .with_payload(serde_json::json!({
                 "message_id": msg_id,
-                "is_read": is_read
+                "is_read": is_read,
+                "flag": "\\Seen",
             }));
         self.event_queue.push(evt);
 

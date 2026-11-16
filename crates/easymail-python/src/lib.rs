@@ -118,6 +118,7 @@ impl EasyMailCorePy {
                     let _ = db.deduplicate_accounts();
                     let _ = db.init_account_passwords_table();
                     let _ = db.ensure_account_password_column();
+                    let _ = db.init_contacts_table();
 
                     if let Ok(accounts) = db.accounts().list() {
                         for acc in accounts {
@@ -288,6 +289,70 @@ impl EasyMailCorePy {
             }
         }
 
+        // Intercept contact saving to persist directly into SQLite
+        if command_type == "contact.create" || command_type == "contact.update" {
+            let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let email = params.get("email_address").or_else(|| params.get("email")).and_then(|v| v.as_str()).unwrap_or("");
+            let name = params.get("display_name").or_else(|| params.get("name")).and_then(|v| v.as_str()).unwrap_or(email);
+            let notes = params.get("user_notes").or_else(|| params.get("notes")).and_then(|v| v.as_str()).unwrap_or("");
+
+            if !email.is_empty() {
+                if let Ok(guard) = self.database.lock() {
+                    if let Some(ref db) = *guard {
+                        let _ = db.save_contact(id, name, email, notes);
+                    }
+                }
+            }
+        }
+
+        if command_type == "contact.delete" {
+            let id = params.get("id").or_else(|| params.get("email")).and_then(|v| v.as_str()).unwrap_or("");
+            if !id.is_empty() {
+                if let Ok(guard) = self.database.lock() {
+                    if let Some(ref db) = *guard {
+                        let _ = db.delete_contact(id);
+                    }
+                }
+            }
+        }
+
+        // Intercept message flag & delete commands to update SQLite immediately
+        if command_type == "message.mark_read" || command_type == "message.set_read" {
+            let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+            let is_read = params.get("is_read").and_then(|v| v.as_bool()).unwrap_or(true);
+            if !msg_id.is_empty() {
+                if let Ok(guard) = self.database.lock() {
+                    if let Some(ref db) = *guard {
+                        let _ = db.set_message_flag(msg_id, "\\Seen", is_read);
+                    }
+                }
+            }
+        }
+
+        if command_type == "message.set_flagged" {
+            let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+            let is_flagged = params.get("is_flagged").and_then(|v| v.as_bool()).unwrap_or(true);
+            if !msg_id.is_empty() {
+                if let Ok(guard) = self.database.lock() {
+                    if let Some(ref db) = *guard {
+                        let _ = db.set_message_flag(msg_id, "\\Flagged", is_flagged);
+                    }
+                }
+            }
+        }
+
+        if command_type == "message.delete" {
+            let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+            let permanent = params.get("is_permanent").or_else(|| params.get("permanent")).and_then(|v| v.as_bool()).unwrap_or(false);
+            if !msg_id.is_empty() {
+                if let Ok(guard) = self.database.lock() {
+                    if let Some(ref db) = *guard {
+                        let _ = db.delete_message_record(msg_id, permanent);
+                    }
+                }
+            }
+        }
+
         if command_type == "sync.all" || command_type == "sync.account" {
             if let Ok(guard) = self.database.lock() {
                 if let Some(ref db) = *guard {
@@ -360,12 +425,21 @@ impl EasyMailCorePy {
                                 if uid > 0 {
                                     let now = chrono::Utc::now().to_rfc3339();
                                     let flags_json = m.get("flags").map(|v| v.to_string()).unwrap_or_else(|| "[]".to_string());
+                                    let sender = m.get("sender").and_then(|v| v.as_str()).unwrap_or("");
+                                    let subject = m.get("subject").and_then(|v| v.as_str()).unwrap_or("");
                                     let env = serde_json::json!({
-                                        "from": m.get("sender").and_then(|v| v.as_str()).unwrap_or(""),
-                                        "subject": m.get("subject").and_then(|v| v.as_str()).unwrap_or(""),
+                                        "from": sender,
+                                        "subject": subject,
                                     }).to_string();
                                     let date = m.get("date").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                     let size = m.get("size").and_then(|v| v.as_u64()).unwrap_or(1024) as u32;
+
+                                    // Harvest sender as contact if valid
+                                    let clean_email = easymail_core::extract_pure_email_address(sender);
+                                    if !clean_email.is_empty() && clean_email.contains('@') {
+                                        let _ = db.save_contact(&Uuid::new_v4().to_string(), sender, &clean_email, "");
+                                    }
+
                                     records.push(MessageRecord {
                                         id: format!("{}:INBOX:{}", acct_id, uid),
                                         account_id: acct_id.to_string(),
@@ -509,6 +583,28 @@ impl EasyMailCorePy {
             }
         }
 
+        if query_type == "contact.list" {
+            if let Ok(guard) = self.database.lock() {
+                if let Some(ref db) = *guard {
+                    if let Ok(contacts) = db.list_contacts() {
+                        if !contacts.is_empty() {
+                            let res: Vec<serde_json::Value> = contacts.into_iter().map(|c| {
+                                serde_json::json!({
+                                    "id": c.id,
+                                    "email_address": c.email,
+                                    "display_name": c.name,
+                                    "user_notes": c.notes,
+                                    "source": "database",
+                                    "is_favorite": false
+                                })
+                            }).collect();
+                            return Ok(serde_json::to_string(&res).unwrap_or_else(|_| "[]".to_string()));
+                        }
+                    }
+                }
+            }
+        }
+
         let q = QueryDto {
             query_type,
             params,
@@ -530,6 +626,7 @@ impl EasyMailCorePy {
                             let env: serde_json::Value = serde_json::from_str(&r.envelope).unwrap_or(serde_json::json!({}));
                             let flags: Vec<String> = serde_json::from_str(&r.flags).unwrap_or_default();
                             let is_read = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
+                            let is_flagged = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged"));
                             msgs.push(serde_json::json!({
                                 "id": r.id,
                                 "uid": r.uid,
@@ -541,6 +638,7 @@ impl EasyMailCorePy {
                                 "date": r.date,
                                 "size": r.size,
                                 "flags": flags,
+                                "is_flagged": is_flagged,
                                 "status": if is_read { "Přečteno" } else { "Nová" },
                             }));
                         }
@@ -551,6 +649,64 @@ impl EasyMailCorePy {
             Ok("[]".to_string())
         });
         result
+    }
+
+    #[pyo3(signature = (query, folder_id = None, limit = 10000))]
+    fn search_messages(
+        &self,
+        py: Python<'_>,
+        query: String,
+        folder_id: Option<String>,
+        limit: usize,
+    ) -> PyResult<String> {
+        let db_opt = self.database.clone();
+        let q_str = query.trim().to_string();
+        let fid_str = folder_id.clone();
+
+        let result = py.allow_threads(move || {
+            if let Ok(ref guard) = db_opt.lock() {
+                if let Some(ref db) = **guard {
+                    if let Ok(records) = db.search_messages(&q_str, fid_str.as_deref(), limit) {
+                        let mut msgs = Vec::new();
+                        for r in records {
+                            let env: serde_json::Value = serde_json::from_str(&r.envelope).unwrap_or(serde_json::json!({}));
+                            let flags: Vec<String> = serde_json::from_str(&r.flags).unwrap_or_default();
+                            let is_read = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
+                            let is_flagged = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged"));
+                            msgs.push(serde_json::json!({
+                                "id": r.id,
+                                "uid": r.uid,
+                                "uidvalidity": r.uidvalidity,
+                                "account_id": r.account_id,
+                                "folder_id": r.folder_id,
+                                "sender": env.get("from").and_then(|v| v.as_str()).unwrap_or(""),
+                                "subject": env.get("subject").and_then(|v| v.as_str()).unwrap_or(""),
+                                "date": r.date,
+                                "size": r.size,
+                                "flags": flags,
+                                "is_flagged": is_flagged,
+                                "status": if is_read { "Přečteno" } else { "Nová" },
+                            }));
+                        }
+                        return Ok(serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".to_string()));
+                    }
+                }
+            }
+            Ok("[]".to_string())
+        });
+
+        // Fallback to core search if SQLite search returned empty string
+        match result {
+            Ok(ref s) if s != "[]" && !s.is_empty() => result,
+            _ => {
+                let inner_c = self.inner.clone();
+                let core_res = py.allow_threads(move || inner_c.lock().unwrap().search_messages("", &query));
+                match core_res {
+                    Ok(list) => Ok(serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())),
+                    Err(e) => Err(core_error_to_pyerr(&e)),
+                }
+            }
+        }
     }
 
     fn get_or_fetch_message_body(&self, py: Python<'_>, message_id: String) -> PyResult<String> {
@@ -608,6 +764,19 @@ impl EasyMailCorePy {
         attachment_paths: Option<Vec<String>>,
     ) -> PyResult<String> {
         let paths = attachment_paths.unwrap_or_default();
+
+        // Auto-harvest recipients into contacts
+        if let Ok(guard) = self.database.lock() {
+            if let Some(ref db) = *guard {
+                for recipient in to.iter().chain(cc.iter()).chain(bcc.iter()) {
+                    let pure = easymail_core::extract_pure_email_address(recipient);
+                    if !pure.is_empty() && pure.contains('@') {
+                        let _ = db.save_contact(&Uuid::new_v4().to_string(), recipient, &pure, "");
+                    }
+                }
+            }
+        }
+
         let inner_c = self.inner.clone();
         let result = py.allow_threads(move || {
             inner_c.lock().unwrap().send_composed_message(
@@ -674,37 +843,43 @@ impl EasyMailCorePy {
         self.execute("outbox.cancel_send".to_string(), Some(params.to_string()))
     }
 
-    fn delete_message(&self, py: Python<'_>, message_id: String) -> PyResult<bool> {
+    #[pyo3(signature = (message_id, permanent = false))]
+    fn delete_message(&self, py: Python<'_>, message_id: String, permanent: bool) -> PyResult<bool> {
         let msg_id_c = message_id.clone();
         if let Ok(guard) = self.database.lock() {
             if let Some(ref db) = *guard {
-                let _ = db.messages().delete_permanent(&msg_id_c);
+                let _ = db.delete_message_record(&msg_id_c, permanent);
             }
         }
-        let inner_c = self.inner.clone();
-        let result = py.allow_threads(move || inner_c.lock().unwrap().delete_message(&message_id));
-        result.map(|_| true).map_err(|e| core_error_to_pyerr(&e))
+        let params = serde_json::json!({ "message_id": message_id, "is_permanent": permanent });
+        let _ = self.execute("message.delete".to_string(), Some(params.to_string()))?;
+        Ok(true)
     }
 
     fn mark_message_read(&self, py: Python<'_>, message_id: String, is_read: bool) -> PyResult<bool> {
-        let flags_json = if is_read { "[\"\\\\Seen\"]" } else { "[]" };
-        if let Ok(guard) = self.database.lock() {
-            if let Some(ref db) = *guard {
-                let _ = db.messages().update_flags(&message_id, flags_json);
-            }
-        }
-        let inner_c = self.inner.clone();
-        let result = py.allow_threads(move || inner_c.lock().unwrap().mark_message_read(&message_id, is_read));
-        result.map(|_| true).map_err(|e| core_error_to_pyerr(&e))
+        self.set_message_read(py, message_id, is_read)
     }
 
-    fn search_messages(&self, py: Python<'_>, account_id: String, query: String) -> PyResult<String> {
-        let inner_c = self.inner.clone();
-        let result = py.allow_threads(move || inner_c.lock().unwrap().search_messages(&account_id, &query));
-        match result {
-            Ok(messages) => Ok(serde_json::to_string(&messages).unwrap_or_else(|_| "[]".to_string())),
-            Err(e) => Err(core_error_to_pyerr(&e)),
+    fn set_message_read(&self, _py: Python<'_>, message_id: String, is_read: bool) -> PyResult<bool> {
+        if let Ok(guard) = self.database.lock() {
+            if let Some(ref db) = *guard {
+                let _ = db.set_message_flag(&message_id, "\\Seen", is_read);
+            }
         }
+        let params = serde_json::json!({ "message_id": message_id, "is_read": is_read });
+        let _ = self.execute("message.mark_read".to_string(), Some(params.to_string()))?;
+        Ok(true)
+    }
+
+    fn set_message_flagged(&self, _py: Python<'_>, message_id: String, is_flagged: bool) -> PyResult<bool> {
+        if let Ok(guard) = self.database.lock() {
+            if let Some(ref db) = *guard {
+                let _ = db.set_message_flag(&message_id, "\\Flagged", is_flagged);
+            }
+        }
+        let params = serde_json::json!({ "message_id": message_id, "is_flagged": is_flagged });
+        let _ = self.execute("message.set_flagged".to_string(), Some(params.to_string()))?;
+        Ok(true)
     }
 
     fn shutdown(&self, timeout_ms: u64) -> PyResult<()> {
