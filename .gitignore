@@ -24,3 +24,5 @@ dist/
 Thumbs.db
 .aider*
 *.pdb 
+.aider.conf.yml
+ag.bat
