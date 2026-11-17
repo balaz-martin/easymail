@@ -17,14 +17,20 @@ import time
 
 import pytest
 
-em = pytest.importorskip(
-    "easymail_python",
-    reason=(
-        "Rust extension 'easymail_python' not built. "
-        "Run: cd crates/easymail-python && "
-        "../../.venv/Scripts/python.exe -m maturin develop"
-    ),
-)
+try:
+    # pyproject.toml builds the extension as `easymail.easymail_python`.
+    import easymail.easymail_python as em
+except ImportError:
+    em = None
+
+if em is None:
+    em = pytest.importorskip(
+        "easymail_python",
+        reason=(
+            "Rust extension 'easymail_python' not built. "
+            "Run: .venv/Scripts/maturin.exe develop (from the repository root)"
+        ),
+    )
 
 
 def wait_for_event(core, request_id, timeout_s=5.0):
@@ -208,3 +214,61 @@ def test_query_returns_json_string():
         json.loads(result)  # must be valid JSON
     finally:
         core.shutdown(1000)
+
+
+def test_facade_never_exposes_passwords():
+    assert not hasattr(em.EasyMailCorePy, "get_account_password")
+    core = em.EasyMailCorePy()
+    try:
+        core.start()
+        assert core.has_account_credential("acc:nobody@example.cz") is False
+        accounts = json.loads(core.query("account.list"))
+        for acct in accounts:
+            assert "password" not in acct
+    finally:
+        core.shutdown(1000)
+
+
+def test_oauth_providers_report_build_configuration_and_fail_safely():
+    core = em.EasyMailCorePy(":memory:")
+    try:
+        core.start()
+        providers = json.loads(core.query("oauth.providers"))
+        assert {p["provider"] for p in providers} == {"google", "microsoft"}
+        assert all(p["configured"] is False for p in providers), "no client registration in tests"
+        rid = core.execute("oauth.start", json.dumps({"provider": "google"}))
+        evt = wait_for_event(core, rid)
+        assert evt is not None and evt.event_type == "oauth.failed"
+        assert json.loads(evt.payload)["state"] == "not_configured"
+    finally:
+        core.shutdown(1000)
+
+
+def test_restart_loads_persisted_accounts_into_core(tmp_path):
+    db = str(tmp_path / "easymail.db")
+    core = em.EasyMailCorePy(db)
+    core.start()
+    try:
+        # No credential: the core registers the account without contacting a server.
+        core.execute("account.create", json.dumps({
+            "id": "acc:restart@example.cz", "email_address": "restart@example.cz",
+            "imap_host": "127.0.0.1", "imap_port": 1, "smtp_host": "127.0.0.1", "smtp_port": 1,
+        }))
+        deadline = time.time() + 5
+        created = False
+        while time.time() < deadline and not created:
+            created = any(e.event_type == "account.created" for e in core.poll_events(50, 50))
+        assert created
+    finally:
+        core.shutdown(1000)
+
+    core2 = em.EasyMailCorePy(db)
+    core2.start()
+    try:
+        deadline = time.time() + 5
+        seen = []
+        while time.time() < deadline and "account.created" not in seen:
+            seen += [e.event_type for e in core2.poll_events(50, 50)]
+        assert "account.created" in seen, "persisted accounts must be loaded into the started core"
+    finally:
+        core2.shutdown(1000)

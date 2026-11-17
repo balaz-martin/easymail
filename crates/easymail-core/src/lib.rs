@@ -27,6 +27,7 @@ use uuid::Uuid;
 pub mod dto;
 pub mod logging;
 pub mod mime;
+pub mod oauth;
 pub mod outbox;
 pub mod smtp;
 
@@ -40,7 +41,7 @@ pub use outbox::{
     sanitize_attachment_filename, split_and_extract_email_addresses,
     validate_safe_save_path, DraftAttachment, DraftItem, OutboxItem, OutboxState,
 };
-pub use smtp::{send_smtp_message, SmtpDeliveryResult};
+pub use smtp::{send_smtp_message, test_smtp_login, MailSecurity, SmtpDeliveryResult};
 
 /// Event envelope — specification section 3.4.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +325,41 @@ pub struct AccountItem {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_tls: String,
+    /// Login name for IMAP/SMTP when it differs from the e-mail address
+    /// (manual setup only). Empty means "use the e-mail address".
+    #[serde(default)]
+    pub username: String,
+}
+
+/// Normalised optional login name: trimmed, at most 320 characters, no control characters.
+pub fn clean_username(value: &str) -> String {
+    let v = value.trim();
+    if v.len() > 320 || v.chars().any(|c| c.is_control()) {
+        return String::new();
+    }
+    v.to_string()
+}
+
+impl AccountItem {
+    /// Name used to log in to IMAP/SMTP: the configured user name, otherwise the
+    /// e-mail address. OAuth accounts always use the identity from their grant.
+    pub fn login_name(&self) -> &str {
+        if self.auth_method != "oauth2" && !self.username.trim().is_empty() {
+            self.username.trim()
+        } else {
+            &self.email_address
+        }
+    }
+
+    /// Incoming server security (implicit TLS on 993 unless STARTTLS was chosen).
+    pub fn imap_security(&self) -> MailSecurity {
+        MailSecurity::from_config(&self.imap_tls, self.imap_port, 993)
+    }
+
+    /// Outgoing server security (implicit TLS on 465 unless STARTTLS was chosen).
+    pub fn smtp_security(&self) -> MailSecurity {
+        MailSecurity::from_config(&self.smtp_tls, self.smtp_port, 465)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -540,11 +576,110 @@ pub fn export_messages_to_mbox(messages: &[String]) -> String {
     out
 }
 
+/// Credential for IMAP/SMTP authentication. `Debug` is redacted.
+///
+/// `XOAuth2` accounts can only authenticate with a bearer token: there is no
+/// code path from an OAuth account to password authentication (§8, §27.6).
+#[derive(Clone)]
+pub enum MailAuth {
+    Password(String),
+    XOAuth2 { user: String, access_token: String },
+}
+
+impl std::fmt::Debug for MailAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Password(_) => f.write_str("MailAuth::Password(<redacted>)"),
+            Self::XOAuth2 { .. } => f.write_str("MailAuth::XOAuth2(<redacted>)"),
+        }
+    }
+}
+
+/// Resolve the credential for an account: an OAuth access token (refreshed
+/// when needed) for `oauth2` accounts, otherwise the stored password.
+pub(crate) fn mail_auth_for(
+    store: &dyn SecretStore,
+    oauth_rt: &oauth::OAuthRuntime,
+    acct: &AccountItem,
+) -> Result<MailAuth, CoreError> {
+    if acct.auth_method == "oauth2" {
+        let fetch = || oauth_rt.access_token(store, &acct.id);
+        let result = match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(fetch)
+            }
+            _ => fetch(),
+        };
+        return result
+            .map(|(user, access_token)| MailAuth::XOAuth2 { user, access_token })
+            .map_err(|f| f.to_core_error());
+    }
+    let lookup = |k: &str| {
+        store
+            .retrieve(&account_credential_key(k))
+            .ok()
+            .flatten()
+            .filter(|b| !b.is_empty())
+    };
+    lookup(&acct.id)
+        .or_else(|| lookup(&acct.email_address.to_ascii_lowercase()))
+        .map(|b| MailAuth::Password(String::from_utf8_lossy(&b).to_string()))
+        .ok_or_else(|| CoreError::new_code(ErrorCode::AuthRequired, "account.no_password"))
+}
+
+/// Event telling the UI that an OAuth account must be signed in again.
+fn reauth_required_event(acct: &AccountItem, err: &CoreError, request_id: &str) -> EventEnvelope {
+    EventEnvelope::new("account.reauth_required", Some(request_id.to_string()))
+        .with_account_id(acct.id.clone())
+        .with_payload(serde_json::json!({
+            "id": acct.id,
+            "email_address": acct.email_address,
+            "provider": acct.provider,
+            "code": err.code,
+            "message_key": err.message_key,
+        }))
+}
+
+/// Read one CRLF-terminated line byte by byte from a plain socket, so nothing
+/// after the line is consumed before the TLS upgrade (STARTTLS, RFC 2595).
+fn read_plain_line(tcp: &mut TcpStream) -> Result<String, CoreError> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.len() < 8192 {
+        match tcp.read(&mut byte) {
+            Ok(1) => {
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            _ => return Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.greeting_failed")),
+        }
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
+/// Lightweight incoming-server test: connect, secure, authenticate, LOGOUT.
+/// Downloads nothing (§8 "incoming/outgoing connection tests").
+pub fn test_imap_login(
+    host: &str,
+    port: u16,
+    security: MailSecurity,
+    email: &str,
+    auth: &MailAuth,
+) -> Result<(), CoreError> {
+    let mut stream = connect_and_login_imap(host, port, security, email, auth)?;
+    let _ = stream.get_mut().write_all(b"Z99 LOGOUT\r\n");
+    let _ = stream.get_mut().flush();
+    Ok(())
+}
+
 fn connect_and_login_imap(
     host: &str,
     port: u16,
+    security: MailSecurity,
     email: &str,
-    password: &str,
+    auth: &MailAuth,
 ) -> Result<BufReader<native_tls::TlsStream<TcpStream>>, CoreError> {
     let tcp = TcpStream::connect_timeout(
         &format!("{}:{}", host, port)
@@ -568,24 +703,63 @@ fn connect_and_login_imap(
         .build()
         .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_init_failed"))?;
 
-    let tls_stream = connector
-        .connect(host, tcp)
-        .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_handshake_failed"))?;
+    let mut stream = match security {
+        MailSecurity::ImplicitTls => {
+            let tls_stream = connector
+                .connect(host, tcp)
+                .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_handshake_failed"))?;
+            let mut stream = BufReader::new(tls_stream);
+            let mut greeting = String::new();
+            stream
+                .read_line(&mut greeting)
+                .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.greeting_failed"))?;
+            if !greeting.starts_with("* OK") {
+                return Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.server_not_ready"));
+            }
+            stream
+        }
+        MailSecurity::StartTls => {
+            // Mandatory upgrade before any credential is sent; no plaintext fallback.
+            let mut tcp = tcp;
+            let greeting = read_plain_line(&mut tcp)?;
+            if !greeting.starts_with("* OK") {
+                return Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.server_not_ready"));
+            }
+            tcp.write_all(b"A00 STARTTLS\r\n")
+                .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
+            loop {
+                let line = read_plain_line(&mut tcp)?;
+                if line.starts_with("A00 OK") {
+                    break;
+                }
+                if line.starts_with("A00 ") {
+                    return Err(CoreError::new_code(
+                        ErrorCode::TlsValidationFailed,
+                        "imap.starttls_unsupported",
+                    ));
+                }
+            }
+            let tls_stream = connector
+                .connect(host, tcp)
+                .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_handshake_failed"))?;
+            BufReader::new(tls_stream)
+        }
+    };
 
-    let mut stream = BufReader::new(tls_stream);
-
-    let mut greeting = String::new();
-    stream
-        .read_line(&mut greeting)
-        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.greeting_failed"))?;
-
-    if !greeting.starts_with("* OK") {
-        return Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.server_not_ready"));
-    }
-
-    let clean_email = email.replace('\\', "\\\\").replace('"', "\\\"");
-    let clean_pwd = password.replace('\\', "\\\\").replace('"', "\\\"");
-    let login_cmd = format!("A01 LOGIN \"{}\" \"{}\"\r\n", clean_email, clean_pwd);
+    let (login_cmd, is_xoauth2) = match auth {
+        MailAuth::Password(password) => {
+            let clean_email = email.replace('\\', "\\\\").replace('"', "\\\"");
+            let clean_pwd = password.replace('\\', "\\\\").replace('"', "\\\"");
+            (format!("A01 LOGIN \"{}\" \"{}\"\r\n", clean_email, clean_pwd), false)
+        }
+        MailAuth::XOAuth2 { user, access_token } => (
+            format!(
+                "A01 AUTHENTICATE XOAUTH2 {}\r\n",
+                oauth::xoauth2_initial_response(user, access_token)
+            ),
+            true,
+        ),
+    };
 
     stream
         .get_mut()
@@ -607,11 +781,19 @@ fn connect_and_login_imap(
             break;
         } else if line.starts_with("A01 NO") || line.starts_with("A01 BAD") {
             break;
+        } else if is_xoauth2 && line.starts_with('+') {
+            // XOAUTH2 failure: the server sends an error challenge; reply with an
+            // empty line to receive the tagged NO (RFC 7628 / Google, Microsoft).
+            let _ = stream.get_mut().write_all(b"\r\n");
+            let _ = stream.get_mut().flush();
         }
     }
 
     if !login_ok {
-        return Err(CoreError::new_code(ErrorCode::AuthRejected, "imap.auth_rejected"));
+        // For OAuth accounts a rejected token means: sign in again (never a password).
+        let key = if is_xoauth2 { "oauth.reauth_required" } else { "imap.auth_rejected" };
+        let code = if is_xoauth2 { ErrorCode::TokenExpired } else { ErrorCode::AuthRejected };
+        return Err(CoreError::new_code(code, key));
     }
 
     Ok(stream)
@@ -791,8 +973,9 @@ fn query_all_server_uids(
 fn sync_imap_account_progressive<F>(
     host: &str,
     port: u16,
+    security: MailSecurity,
     email: &str,
-    password: &str,
+    auth: &MailAuth,
     existing_uids: Option<&HashSet<u32>>,
     cancel_flag: &AtomicBool,
     mut on_batch: F,
@@ -804,7 +987,7 @@ where
         return Err(CoreError::new_code(ErrorCode::Cancelled, "sync.cancelled"));
     }
 
-    let mut stream = connect_and_login_imap(host, port, email, password)?;
+    let mut stream = connect_and_login_imap(host, port, security, email, auth)?;
 
     let list_cmd = "A02 LIST \"\" \"*\"\r\n";
     let _ = stream.get_mut().write_all(list_cmd.as_bytes());
@@ -969,35 +1152,18 @@ where
     })
 }
 
-fn sync_imap_account_internal(
-    host: &str,
-    port: u16,
-    email: &str,
-    password: &str,
-    cancel_flag: &AtomicBool,
-) -> Result<ImapSyncResult, CoreError> {
-    sync_imap_account_progressive(
-        host,
-        port,
-        email,
-        password,
-        None,
-        cancel_flag,
-        |_folders, _headers, _remaining, _has_more| Ok(()),
-    )
-}
-
 pub fn update_imap_message_flag(
     host: &str,
     port: u16,
+    security: MailSecurity,
     email: &str,
-    password: &str,
+    auth: &MailAuth,
     mailbox: &str,
     uid: u32,
     flag: &str,
     add: bool,
 ) -> Result<(), CoreError> {
-    let mut stream = connect_and_login_imap(host, port, email, password)?;
+    let mut stream = connect_and_login_imap(host, port, security, email, auth)?;
 
     let clean_mailbox = mailbox.replace('"', "");
     let select_box = if clean_mailbox.trim().is_empty() { "INBOX" } else { &clean_mailbox };
@@ -1065,12 +1231,13 @@ fn read_imap_literal_data(stream: &mut BufReader<native_tls::TlsStream<TcpStream
 fn fetch_imap_message_body_internal(
     host: &str,
     port: u16,
+    security: MailSecurity,
     email: &str,
-    password: &str,
+    auth: &MailAuth,
     mailbox: &str,
     uid: u32,
 ) -> Result<String, CoreError> {
-    let mut stream = connect_and_login_imap(host, port, email, password)?;
+    let mut stream = connect_and_login_imap(host, port, security, email, auth)?;
 
     let clean_mailbox = mailbox.replace('"', "");
     let select_box = if clean_mailbox.trim().is_empty() { "INBOX" } else { &clean_mailbox };
@@ -1179,6 +1346,7 @@ pub struct EasyMailCore {
     outbox: Arc<Mutex<HashMap<String, OutboxItem>>>,
     contacts: Arc<Mutex<HashMap<String, ContactItem>>>,
     rules: Arc<Mutex<HashMap<String, RuleItem>>>,
+    oauth: Arc<oauth::OAuthRuntime>,
     #[allow(dead_code)]
     config: CoreConfig,
 }
@@ -1200,6 +1368,7 @@ impl EasyMailCore {
             outbox: Arc::new(Mutex::new(HashMap::new())),
             contacts: Arc::new(Mutex::new(HashMap::new())),
             rules: Arc::new(Mutex::new(HashMap::new())),
+            oauth: Arc::new(oauth::OAuthRuntime::default()),
             config,
         }
     }
@@ -1209,8 +1378,30 @@ impl EasyMailCore {
         self
     }
 
+    /// Replace the OAuth runtime (tests inject a fake token endpoint / profiles).
+    pub fn with_oauth_runtime(mut self, runtime: oauth::OAuthRuntime) -> Self {
+        self.oauth = Arc::new(runtime);
+        self
+    }
+
+    /// IMAP/SMTP credential for an account (OAuth access token or password).
+    fn mail_auth(&self, acct: &AccountItem) -> Option<MailAuth> {
+        mail_auth_for(self.secret_store.as_ref(), &self.oauth, acct).ok()
+    }
+
+    /// Whether a credential for the account exists in the secret store.
+    /// The secret itself never leaves the Rust core (§3.1, §5.2).
+    pub fn has_account_credential(&self, account_id_or_email: &str) -> bool {
+        self.get_account_password(account_id_or_email).is_some()
+            || oauth::load_grant(self.secret_store.as_ref(), account_id_or_email.trim())
+                .ok()
+                .flatten()
+                .is_some()
+    }
+
     /// Retrieve the password for an account either by account id or lowercase email address.
-    pub fn get_account_password(&self, account_id_or_email: &str) -> Option<String> {
+    /// Crate-internal: secrets are never handed across the FFI boundary.
+    pub(crate) fn get_account_password(&self, account_id_or_email: &str) -> Option<String> {
         let trimmed = account_id_or_email.trim();
         if trimmed.is_empty() {
             return None;
@@ -1282,6 +1473,8 @@ impl EasyMailCore {
 
         let cred_key_id = account_credential_key(trimmed);
         let _ = self.secret_store.delete(&cred_key_id);
+        // Delete locally stored OAuth tokens; remote consent is not revoked (§27.6).
+        self.oauth.forget_account(self.secret_store.as_ref(), trimmed);
 
         if let Some(email) = email_addr {
             let cred_key_email = account_credential_key(&email.to_ascii_lowercase());
@@ -1337,9 +1530,7 @@ impl EasyMailCore {
         }
 
         let acct = &accounts[0];
-        let password = self
-            .get_account_password(&acct.id)
-            .or_else(|| self.get_account_password(&acct.email_address))
+        let password = self.mail_auth(&acct)
             .ok_or_else(|| {
                 CoreError::new_code(
                     ErrorCode::AuthRequired,
@@ -1350,7 +1541,8 @@ impl EasyMailCore {
         let raw_body = fetch_imap_message_body_internal(
             &acct.imap_host,
             acct.imap_port,
-            &acct.email_address,
+            acct.imap_security(),
+            acct.login_name(),
             &password,
             "INBOX",
             parsed_uid,
@@ -1406,9 +1598,7 @@ impl EasyMailCore {
         }
 
         let acct = &accounts[0];
-        let password = self
-            .get_account_password(&acct.id)
-            .or_else(|| self.get_account_password(&acct.email_address))
+        let password = self.mail_auth(&acct)
             .ok_or_else(|| {
                 CoreError::new_code(ErrorCode::AuthRequired, "attachment.no_password")
             })?;
@@ -1416,7 +1606,8 @@ impl EasyMailCore {
         let raw_body = fetch_imap_message_body_internal(
             &acct.imap_host,
             acct.imap_port,
-            &acct.email_address,
+            acct.imap_security(),
+            acct.login_name(),
             &password,
             "INBOX",
             parsed_uid,
@@ -1499,9 +1690,7 @@ impl EasyMailCore {
         }
         .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"))?;
 
-        let password = self
-            .get_account_password(&acct.id)
-            .or_else(|| self.get_account_password(&acct.email_address))
+        let password = self.mail_auth(&acct)
             .ok_or_else(|| {
                 CoreError::new_code(ErrorCode::AuthRequired, "account.no_password")
             })?;
@@ -1559,7 +1748,8 @@ impl EasyMailCore {
         match send_smtp_message(
             &acct.smtp_host,
             acct.smtp_port,
-            &acct.email_address,
+            acct.smtp_security(),
+            acct.login_name(),
             &password,
             &acct.email_address,
             &envelope_recipients,
@@ -1611,6 +1801,7 @@ impl EasyMailCore {
         let outbox_map = self.outbox.clone();
         let contacts_map = self.contacts.clone();
         let rules_map = self.rules.clone();
+        let oauth_rt = self.oauth.clone();
 
         self.in_flight.increment();
         let request_id_task = request_id.clone();
@@ -1642,6 +1833,29 @@ impl EasyMailCore {
                         "request_id": request_id_task.clone(),
                     }));
                 event_queue.push(evt);
+                return;
+            }
+
+            if command_type == "oauth.start" || command_type == "oauth.confirm_identity" {
+                // Blocking: loopback listener + HTTPS token endpoint (§8, §27.2).
+                let eq = event_queue.clone();
+                let rid = request_id_task.clone();
+                let store = secret_store.clone();
+                let rt = oauth_rt.clone();
+                let cf = cancel_flag.clone();
+                let p = params.clone();
+                let is_start = command_type == "oauth.start";
+                let _ = tokio::task::spawn_blocking(move || {
+                    let emit = |event_type: &str, payload: serde_json::Value| {
+                        eq.push(EventEnvelope::new(event_type, Some(rid.clone())).with_payload(payload));
+                    };
+                    if is_start {
+                        rt.start(store.as_ref(), &rid, &p, &cf, &emit);
+                    } else {
+                        rt.confirm_identity(store.as_ref(), &p, &emit);
+                    }
+                })
+                .await;
                 return;
             }
 
@@ -1780,21 +1994,15 @@ impl EasyMailCore {
                 };
 
                 if let Some(acct) = acct_opt {
-                    let k1 = account_credential_key(&acct.id);
-                    let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
-                    let pwd_opt = secret_store
-                        .retrieve(&k1)
-                        .unwrap_or(None)
-                        .or_else(|| secret_store.retrieve(&k2).unwrap_or(None));
-
-                    if let Some(pwd_bytes) = pwd_opt {
-                        let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+                    let pwd_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
+                    if let Ok(pwd) = pwd_opt {
                         if parsed_uid > 0 {
                             let _ = tokio::task::spawn_blocking(move || {
                                 update_imap_message_flag(
                                     &acct.imap_host,
                                     acct.imap_port,
-                                    &acct.email_address,
+                                    acct.imap_security(),
+                                    acct.login_name(),
                                     &pwd,
                                     "INBOX",
                                     parsed_uid,
@@ -2108,20 +2316,17 @@ impl EasyMailCore {
                         };
 
                         if let Some(acct) = acct_opt {
-                            let k1 = account_credential_key(&acct.id);
-                            let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
-                            let password = sec_c
-                                .retrieve(&k1)
-                                .unwrap_or(None)
-                                .or_else(|| sec_c.retrieve(&k2).unwrap_or(None))
-                                .map(|b| String::from_utf8_lossy(&b).to_string())
-                                .unwrap_or_default();
+                            // Missing credential keeps the earlier behaviour (unauthenticated
+                            // attempt, rejected by the server); OAuth never falls back to a password.
+                            let password = mail_auth_for(sec_c.as_ref(), &oauth_rt, &acct)
+                                .unwrap_or_else(|_| MailAuth::Password(String::new()));
 
                             let send_res = tokio::task::spawn_blocking(move || {
                                 send_smtp_message(
                                     &acct.smtp_host,
                                     acct.smtp_port,
-                                    &acct.email_address,
+                                    acct.smtp_security(),
+                                    acct.login_name(),
                                     &password,
                                     &sender_addr,
                                     &recipients,
@@ -2272,22 +2477,16 @@ impl EasyMailCore {
                 };
 
                 if let Some(acct) = acct_opt {
-                    let k1 = account_credential_key(&acct.id);
-                    let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
-                    let pwd_opt = secret_store
-                        .retrieve(&k1)
-                        .unwrap_or(None)
-                        .or_else(|| secret_store.retrieve(&k2).unwrap_or(None));
-
-                    if let Some(pwd_bytes) = pwd_opt {
-                        let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+                    let pwd_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
+                    if let Ok(pwd) = pwd_opt {
                         let folder_str = folder.to_string();
 
                         let res = tokio::task::spawn_blocking(move || {
                             fetch_imap_message_body_internal(
                                 &acct.imap_host,
                                 acct.imap_port,
-                                &acct.email_address,
+                                acct.imap_security(),
+                                acct.login_name(),
                                 &pwd,
                                 &folder_str,
                                 uid,
@@ -2370,21 +2569,15 @@ impl EasyMailCore {
                 };
 
                 if let Some(acct) = acct_opt {
-                    let k1 = account_credential_key(&acct.id);
-                    let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
-                    let pwd_opt = secret_store
-                        .retrieve(&k1)
-                        .unwrap_or(None)
-                        .or_else(|| secret_store.retrieve(&k2).unwrap_or(None));
-
-                    if let Some(pwd_bytes) = pwd_opt {
-                        let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+                    let pwd_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
+                    if let Ok(pwd) = pwd_opt {
                         if parsed_uid > 0 {
                             let _ = tokio::task::spawn_blocking(move || {
                                 update_imap_message_flag(
                                     &acct.imap_host,
                                     acct.imap_port,
-                                    &acct.email_address,
+                                    acct.imap_security(),
+                                    acct.login_name(),
                                     &pwd,
                                     "INBOX",
                                     parsed_uid,
@@ -2423,21 +2616,15 @@ impl EasyMailCore {
                 };
 
                 if let Some(acct) = acct_opt {
-                    let k1 = account_credential_key(&acct.id);
-                    let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
-                    let pwd_opt = secret_store
-                        .retrieve(&k1)
-                        .unwrap_or(None)
-                        .or_else(|| secret_store.retrieve(&k2).unwrap_or(None));
-
-                    if let Some(pwd_bytes) = pwd_opt {
-                        let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+                    let pwd_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
+                    if let Ok(pwd) = pwd_opt {
                         if parsed_uid > 0 {
                             let _ = tokio::task::spawn_blocking(move || {
                                 update_imap_message_flag(
                                     &acct.imap_host,
                                     acct.imap_port,
-                                    &acct.email_address,
+                                    acct.imap_security(),
+                                    acct.login_name(),
                                     &pwd,
                                     "INBOX",
                                     parsed_uid,
@@ -2465,7 +2652,18 @@ impl EasyMailCore {
                     .with_payload(serde_json::json!({ "phase": "connecting" }));
                 event_queue.push(evt_prog);
 
-                let accounts: Vec<AccountItem> = accounts_map.lock().unwrap().values().cloned().collect();
+                let only_account = params
+                    .get("account_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|_| command_type == "sync.account")
+                    .map(str::to_string);
+                let accounts: Vec<AccountItem> = accounts_map
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|a| only_account.as_deref().is_none_or(|id| a.id == id))
+                    .cloned()
+                    .collect();
 
                 let existing_uids_set: Option<HashSet<u32>> = params.get("existing_uids").and_then(|v| {
                     v.as_array().map(|arr| {
@@ -2474,15 +2672,8 @@ impl EasyMailCore {
                 });
 
                 for acct in accounts {
-                    let k1 = account_credential_key(&acct.id);
-                    let k2 = account_credential_key(&acct.email_address.to_ascii_lowercase());
-                    let password_opt = secret_store
-                        .retrieve(&k1)
-                        .unwrap_or(None)
-                        .or_else(|| secret_store.retrieve(&k2).unwrap_or(None));
-
-                    if let Some(pwd_bytes) = password_opt {
-                        let pwd = String::from_utf8_lossy(&pwd_bytes).to_string();
+                    let password_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
+                    if let Ok(pwd) = password_opt {
                         let cancel_flag_c = cancel_flag.clone();
                         let acct_c = acct.clone();
                         let eq_c = event_queue.clone();
@@ -2494,7 +2685,8 @@ impl EasyMailCore {
                             sync_imap_account_progressive(
                                 &acct_c.imap_host,
                                 acct_c.imap_port,
-                                &acct_c.email_address,
+                                acct_c.imap_security(),
+                                acct_c.login_name(),
                                 &pwd,
                                 local_uids_c.as_ref(),
                                 &cancel_flag_c,
@@ -2519,6 +2711,10 @@ impl EasyMailCore {
                         match res {
                             Ok(Ok(_)) => {}
                             Ok(Err(err)) => {
+                                if acct.auth_method == "oauth2" && err.code == ErrorCode::TokenExpired.as_str() {
+                                    // The server rejected the token: sign in again (§27.6).
+                                    event_queue.push(reauth_required_event(&acct, &err, &request_id_task));
+                                }
                                 let err_payload = serde_json::json!({
                                     "code": err.code,
                                     "message_key": err.message_key,
@@ -2535,6 +2731,12 @@ impl EasyMailCore {
                                     .with_payload(serde_json::json!({ "code": "INTERNAL_ERROR" }));
                                 event_queue.push(evt);
                             }
+                        }
+                    } else if let Err(err) = password_opt {
+                        if acct.auth_method == "oauth2" {
+                            // Refresh failed (revoked/expired consent, missing grant): never
+                            // skip silently and never try a password instead (§27.6).
+                            event_queue.push(reauth_required_event(&acct, &err, &request_id_task));
                         }
                     }
                 }
@@ -2569,11 +2771,21 @@ impl EasyMailCore {
                     .or(existing_id)
                     .unwrap_or_else(|| deterministic_account_id(&email_lower));
 
-                let password = params
-                    .get("password")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                // OAuth2 accounts never carry or store a password (§8, §27.6).
+                let auth_method = match params.get("auth_method").and_then(|v| v.as_str()) {
+                    Some("oauth2") => "oauth2".to_string(),
+                    _ => "password".to_string(),
+                };
+                let is_oauth = auth_method == "oauth2";
+                let password = if is_oauth {
+                    String::new()
+                } else {
+                    params
+                        .get("password")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
                 let name = params
                     .get("display_name")
                     .and_then(|v| v.as_str())
@@ -2603,10 +2815,31 @@ impl EasyMailCore {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(465) as u16;
 
+                // Transport security: explicit choice honoured, default by port;
+                // there is no unencrypted mode (§1, §8).
+                let imap_security = MailSecurity::from_config(
+                    params.get("imap_tls").and_then(|v| v.as_str()).unwrap_or(""),
+                    imap_port,
+                    993,
+                );
+                let smtp_security = MailSecurity::from_config(
+                    params.get("smtp_tls").and_then(|v| v.as_str()).unwrap_or(""),
+                    smtp_port,
+                    465,
+                );
+
+                let username = if is_oauth {
+                    String::new()
+                } else {
+                    clean_username(params.get("username").and_then(|v| v.as_str()).unwrap_or(""))
+                };
+
                 let cred_key_id = account_credential_key(&id);
                 let cred_key_email = account_credential_key(&email_lower);
 
-                let effective_password = if password.is_empty() {
+                let effective_password = if is_oauth {
+                    String::new()
+                } else if password.is_empty() {
                     secret_store
                         .retrieve(&cred_key_id)
                         .unwrap_or(None)
@@ -2614,8 +2847,33 @@ impl EasyMailCore {
                         .map(|b| String::from_utf8_lossy(&b).to_string())
                         .unwrap_or_default()
                 } else {
-                    let _ = secret_store.store(&cred_key_id, password.as_bytes());
-                    let _ = secret_store.store(&cred_key_email, password.as_bytes());
+                    // Secrets go only to the OS credential store (§5.2). A failure is
+                    // reported to the UI; there is no fallback storage (§5.4).
+                    let stored = easymail_crypto::store_verified(
+                        secret_store.as_ref(),
+                        &cred_key_id,
+                        password.as_bytes(),
+                    )
+                    .and_then(|_| {
+                        easymail_crypto::store_verified(
+                            secret_store.as_ref(),
+                            &cred_key_email,
+                            password.as_bytes(),
+                        )
+                    });
+                    if let Err(e) = stored {
+                        let evt = EventEnvelope::new(
+                            "account.credential_store_failed",
+                            Some(request_id_task.clone()),
+                        )
+                        .with_payload(serde_json::json!({
+                            "id": id,
+                            "code": e.code,
+                            "message_key": e.message_key,
+                        }));
+                        event_queue.push(evt);
+                        return;
+                    }
                     password.clone()
                 };
 
@@ -2625,31 +2883,60 @@ impl EasyMailCore {
                     display_name: name.clone(),
                     email_address: email.clone(),
                     status: "active".to_string(),
-                    auth_method: "password".to_string(),
+                    auth_method: auth_method.clone(),
                     imap_host: imap_host.clone(),
                     imap_port,
-                    imap_tls: "ssl_tls".to_string(),
+                    imap_tls: imap_security.as_config().to_string(),
                     smtp_host: smtp_host.clone(),
                     smtp_port,
-                    smtp_tls: "ssl_tls".to_string(),
+                    smtp_tls: smtp_security.as_config().to_string(),
+                    username: username.clone(),
+                };
+                let login_name = item.login_name().to_string();
+                // Credential for the initial sync: OAuth access token or password.
+                let initial_auth: Option<MailAuth> = if is_oauth {
+                    match mail_auth_for(secret_store.as_ref(), &oauth_rt, &item) {
+                        Ok(auth) => Some(auth),
+                        Err(err) => {
+                            let evt = EventEnvelope::new(
+                                "account.reauth_required",
+                                Some(request_id_task.clone()),
+                            )
+                            .with_account_id(id.clone())
+                            .with_payload(serde_json::json!({
+                                "id": id,
+                                "code": err.code,
+                                "message_key": err.message_key,
+                            }));
+                            event_queue.push(evt);
+                            None
+                        }
+                    }
+                } else if effective_password.is_empty() {
+                    None
+                } else {
+                    Some(MailAuth::Password(effective_password.clone()))
                 };
                 accounts_map.lock().unwrap().insert(id.clone(), item);
 
                 let imap_cfg_json = serde_json::json!({
                     "host": imap_host,
                     "port": imap_port,
-                    "tls": "ssl_tls",
+                    "tls": imap_security.as_config(),
+                    "username": username,
                 });
                 let smtp_cfg_json = serde_json::json!({
                     "host": smtp_host,
                     "port": smtp_port,
-                    "tls": "ssl_tls",
+                    "tls": smtp_security.as_config(),
+                    "username": username,
                 });
 
-                if !effective_password.is_empty() {
+                if let Some(pwd_clone) = initial_auth {
                     let host_clone = imap_host.clone();
                     let email_clone = email.clone();
-                    let pwd_clone = effective_password.clone();
+                    let login_clone = login_name.clone();
+                    let auth_method_c = auth_method.clone();
                     let cancel_flag_c = cancel_flag.clone();
                     let eq_c = event_queue.clone();
                     let req_id_c = request_id_task.clone();
@@ -2664,7 +2951,8 @@ impl EasyMailCore {
                         sync_imap_account_progressive(
                             &host_clone,
                             imap_port,
-                            &email_clone,
+                            imap_security,
+                            &login_clone,
                             &pwd_clone,
                             None,
                             &cancel_flag_c,
@@ -2678,6 +2966,7 @@ impl EasyMailCore {
                                         "provider": provider_clone,
                                         "imap_config": imap_cfg_clone,
                                         "smtp_config": smtp_cfg_clone,
+                                        "auth_method": auth_method_c,
                                         "folders": folders,
                                         "messages": batch_headers,
                                         "remaining_count": remaining,
@@ -2717,6 +3006,7 @@ impl EasyMailCore {
                                     "provider": provider,
                                     "imap_config": imap_cfg_json,
                                     "smtp_config": smtp_cfg_json,
+                                    "auth_method": auth_method,
                                     "folders": sync_res.folders,
                                     "messages": [],
                                     "remaining_count": 0,
@@ -2758,6 +3048,7 @@ impl EasyMailCore {
                         "provider": provider,
                         "imap_config": imap_cfg_json,
                         "smtp_config": smtp_cfg_json,
+                        "auth_method": auth_method,
                         "status": "active"
                     });
                     let evt = EventEnvelope::new("account.created", Some(request_id_task.clone()))
@@ -2775,15 +3066,86 @@ impl EasyMailCore {
                     if let Some(name) = params.get("display_name").and_then(|v| v.as_str()) {
                         item.display_name = name.to_string();
                     }
-                    if let Some(pwd) = params.get("password").and_then(|v| v.as_str()) {
-                        if !pwd.is_empty() {
-                            let cred_key_id = account_credential_key(id);
-                            let cred_key_email = account_credential_key(&item.email_address.to_ascii_lowercase());
-                            let _ = secret_store.store(&cred_key_id, pwd.as_bytes());
-                            let _ = secret_store.store(&cred_key_email, pwd.as_bytes());
+                    // Manual server settings (§8). OAuth accounts keep the provider's
+                    // official servers; a non-empty host is required.
+                    if item.auth_method != "oauth2" {
+                        let host = |k: &str| {
+                            params.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|h| !h.is_empty())
+                        };
+                        let port = |k: &str| {
+                            params.get(k).and_then(|v| v.as_u64()).filter(|p| (1..=65535).contains(p)).map(|p| p as u16)
+                        };
+                        if let Some(h) = host("imap_host") {
+                            item.imap_host = h.to_string();
+                        }
+                        if let Some(p) = port("imap_port") {
+                            item.imap_port = p;
+                        }
+                        if let Some(t) = params.get("imap_tls").and_then(|v| v.as_str()) {
+                            item.imap_tls = MailSecurity::from_config(t, item.imap_port, 993).as_config().to_string();
+                        }
+                        if let Some(h) = host("smtp_host") {
+                            item.smtp_host = h.to_string();
+                        }
+                        if let Some(p) = port("smtp_port") {
+                            item.smtp_port = p;
+                        }
+                        if let Some(t) = params.get("smtp_tls").and_then(|v| v.as_str()) {
+                            item.smtp_tls = MailSecurity::from_config(t, item.smtp_port, 465).as_config().to_string();
+                        }
+                        if let Some(u) = params.get("username").and_then(|v| v.as_str()) {
+                            item.username = clean_username(u);
                         }
                     }
-                    let payload = serde_json::json!({ "id": id, "status": "updated" });
+                    if let Some(pwd) = params.get("password").and_then(|v| v.as_str()) {
+                        // OAuth accounts never store a password (§8).
+                        if !pwd.is_empty() && item.auth_method != "oauth2" {
+                            let cred_key_id = account_credential_key(id);
+                            let cred_key_email = account_credential_key(&item.email_address.to_ascii_lowercase());
+                            let stored = easymail_crypto::store_verified(
+                                secret_store.as_ref(),
+                                &cred_key_id,
+                                pwd.as_bytes(),
+                            )
+                            .and_then(|_| {
+                                easymail_crypto::store_verified(
+                                    secret_store.as_ref(),
+                                    &cred_key_email,
+                                    pwd.as_bytes(),
+                                )
+                            });
+                            if let Err(e) = stored {
+                                let evt = EventEnvelope::new(
+                                    "account.credential_store_failed",
+                                    Some(request_id_task.clone()),
+                                )
+                                .with_payload(serde_json::json!({
+                                    "id": id,
+                                    "code": e.code,
+                                    "message_key": e.message_key,
+                                }));
+                                event_queue.push(evt);
+                                return;
+                            }
+                        }
+                    }
+                    // Full non-secret configuration so the facade can persist it.
+                    let payload = serde_json::json!({
+                        "id": id,
+                        "status": "updated",
+                        "display_name": item.display_name,
+                        "email_address": item.email_address,
+                        "provider": item.provider,
+                        "auth_method": item.auth_method,
+                        "imap_config": {
+                            "host": item.imap_host, "port": item.imap_port, "tls": item.imap_tls,
+                            "username": item.username,
+                        },
+                        "smtp_config": {
+                            "host": item.smtp_host, "port": item.smtp_port, "tls": item.smtp_tls,
+                            "username": item.username,
+                        },
+                    });
                     let evt = EventEnvelope::new("account.updated", Some(request_id_task.clone()))
                         .with_payload(payload);
                     event_queue.push(evt);
@@ -2804,6 +3166,7 @@ impl EasyMailCore {
 
                 let cred_key_id = account_credential_key(id);
                 let _ = secret_store.delete(&cred_key_id);
+                oauth_rt.forget_account(secret_store.as_ref(), id);
 
                 if let Some(email) = email_addr {
                     let cred_key_email = account_credential_key(&email.to_ascii_lowercase());
@@ -2818,37 +3181,84 @@ impl EasyMailCore {
             }
 
             if command_type == "account.test" {
-                let host = params.get("imap_host").and_then(|v| v.as_str()).unwrap_or("imap.seznam.cz");
-                let port = params.get("imap_port").and_then(|v| v.as_u64()).unwrap_or(993) as u16;
-                let email = params.get("email_address").and_then(|v| v.as_str()).unwrap_or("");
-                let password = params.get("password").and_then(|v| v.as_str()).unwrap_or("");
+                // Connection test for manual setup (§8): incoming and outgoing servers,
+                // login only, nothing downloaded or sent. The password given here is
+                // used for the test only and never stored. Credentials are sent only
+                // after the TLS handshake validated the server certificate.
+                let text = |k: &str, d: &str| {
+                    params.get(k).and_then(|v| v.as_str()).unwrap_or(d).trim().to_string()
+                };
+                let port_of = |k: &str, d: u64| params.get(k).and_then(|v| v.as_u64()).unwrap_or(d) as u16;
+                let imap_host = text("imap_host", "");
+                let smtp_host = text("smtp_host", "");
+                let imap_port = port_of("imap_port", 993);
+                let smtp_port = port_of("smtp_port", 465);
+                let imap_security = MailSecurity::from_config(&text("imap_tls", ""), imap_port, 993);
+                let smtp_security = MailSecurity::from_config(&text("smtp_tls", ""), smtp_port, 465);
+                let email = text("email_address", "");
+                let username = clean_username(&text("username", ""));
+                let login = if username.is_empty() { email.clone() } else { username };
+                let password = params.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let test_account_id = text("id", "");
+                let stored_account = accounts_map.lock().unwrap().get(&test_account_id).cloned();
 
-                let host_c = host.to_string();
-                let email_c = email.to_string();
-                let pwd_c = password.to_string();
-                let cancel_flag_c = cancel_flag.clone();
+                let fail = |stage: &str, code: &str, key: &str| {
+                    EventEnvelope::new("account.test_failed", Some(request_id_task.clone()))
+                        .with_payload(serde_json::json!({ "stage": stage, "code": code, "message_key": key }))
+                };
+                if imap_host.is_empty() || smtp_host.is_empty() || imap_port == 0 || smtp_port == 0 {
+                    event_queue.push(fail("settings", "INTERNAL_ERROR", "account.invalid_server_settings"));
+                    return;
+                }
 
+                // OAuth accounts always log in with the identity from their grant.
+                let login = match &stored_account {
+                    Some(acct) if acct.auth_method == "oauth2" => acct.email_address.clone(),
+                    _ => login,
+                };
+                let auth = match stored_account {
+                    Some(acct) if acct.auth_method == "oauth2" || password.is_empty() => {
+                        match mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct) {
+                            Ok(auth) => auth,
+                            Err(err) => {
+                                event_queue.push(fail("credentials", &err.code, &err.message_key));
+                                return;
+                            }
+                        }
+                    }
+                    _ if password.is_empty() => {
+                        event_queue.push(fail("credentials", "AUTH_REQUIRED", "account.no_password"));
+                        return;
+                    }
+                    _ => MailAuth::Password(password),
+                };
+
+                let cf = cancel_flag.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    sync_imap_account_internal(&host_c, port, &email_c, &pwd_c, &cancel_flag_c)
+                    test_imap_login(&imap_host, imap_port, imap_security, &login, &auth)
+                        .map_err(|e| ("imap", e))?;
+                    if cf.load(Ordering::SeqCst) {
+                        return Err(("cancelled", CoreError::new_code(ErrorCode::Cancelled, "account.test_cancelled")));
+                    }
+                    test_smtp_login(&smtp_host, smtp_port, smtp_security, &login, &auth)
+                        .map_err(|e| ("smtp", e))
                 })
                 .await;
 
+                if cancel_flag.load(Ordering::SeqCst) {
+                    let evt = EventEnvelope::new("command.cancelled", Some(request_id_task.clone()))
+                        .with_payload(serde_json::json!({ "code": ErrorCode::Cancelled.as_str() }));
+                    event_queue.push(evt);
+                    return;
+                }
                 match res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(())) => {
                         let evt = EventEnvelope::new("account.test_ok", Some(request_id_task.clone()))
-                            .with_payload(serde_json::json!({ "status": "ok" }));
+                            .with_payload(serde_json::json!({ "status": "ok", "imap": "ok", "smtp": "ok" }));
                         event_queue.push(evt);
                     }
-                    Ok(Err(e)) => {
-                        let evt = EventEnvelope::new("account.test_failed", Some(request_id_task.clone()))
-                            .with_payload(serde_json::json!({ "code": e.code, "message_key": e.message_key }));
-                        event_queue.push(evt);
-                    }
-                    Err(_) => {
-                        let evt = EventEnvelope::new("account.test_failed", Some(request_id_task.clone()))
-                            .with_payload(serde_json::json!({ "code": "INTERNAL_ERROR" }));
-                        event_queue.push(evt);
-                    }
+                    Ok(Err((stage, e))) => event_queue.push(fail(stage, &e.code, &e.message_key)),
+                    Err(_) => event_queue.push(fail("internal", "INTERNAL_ERROR", "task_failed")),
                 }
                 return;
             }
@@ -2882,6 +3292,21 @@ impl EasyMailCore {
     }
 
     pub fn query(&self, query: QueryDto) -> CoreResult<serde_json::Value> {
+        if query.query_type == "oauth.providers" {
+            // Which OAuth providers this build can use, with the permissions text (§27.2).
+            let list: Vec<serde_json::Value> = [oauth::OAuthProvider::Google, oauth::OAuthProvider::Microsoft]
+                .iter()
+                .map(|p| {
+                    let profile = (self.oauth.resolve)(*p);
+                    serde_json::json!({
+                        "provider": p.as_str(),
+                        "configured": profile.is_some(),
+                        "permissions": profile.as_ref().map(|pr| pr.permissions_description_cs.clone()),
+                    })
+                })
+                .collect();
+            return Ok(serde_json::Value::Array(list));
+        }
         if query.query_type == "account.list" {
             let map = self.accounts.lock().unwrap();
             let items: Vec<AccountItem> = map.values().cloned().collect();
@@ -2973,16 +3398,15 @@ impl EasyMailCore {
         };
 
         if let Some(acct) = accounts.first() {
-            let pwd_opt = self
-                .get_account_password(&acct.id)
-                .or_else(|| self.get_account_password(&acct.email_address));
+            let pwd_opt = self.mail_auth(&acct);
 
             if let Some(pwd) = pwd_opt {
                 if uid > 0 {
                     let _ = update_imap_message_flag(
                         &acct.imap_host,
                         acct.imap_port,
-                        &acct.email_address,
+                        acct.imap_security(),
+                        acct.login_name(),
                         &pwd,
                         "INBOX",
                         uid,
@@ -3019,16 +3443,15 @@ impl EasyMailCore {
         };
 
         if let Some(acct) = accounts.first() {
-            let pwd_opt = self
-                .get_account_password(&acct.id)
-                .or_else(|| self.get_account_password(&acct.email_address));
+            let pwd_opt = self.mail_auth(&acct);
 
             if let Some(pwd) = pwd_opt {
                 if uid > 0 {
                     let _ = update_imap_message_flag(
                         &acct.imap_host,
                         acct.imap_port,
-                        &acct.email_address,
+                        acct.imap_security(),
+                        acct.login_name(),
                         &pwd,
                         "INBOX",
                         uid,
@@ -3261,6 +3684,365 @@ mod tests {
         let contacts_res = core.query(list_q).unwrap();
         assert!(contacts_res.as_array().unwrap().len() >= 1);
 
+        core.shutdown(1000).unwrap();
+    }
+
+    fn wait_for_event(
+        core: &EasyMailCore,
+        event_type: &str,
+        timeout_ms: u64,
+    ) -> Option<EventEnvelope> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        while std::time::Instant::now() < deadline {
+            for evt in core.poll_events(50, 50) {
+                if evt.event_type == event_type {
+                    return Some(evt);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn oauth_account_end_to_end_without_any_password() {
+        use crate::oauth::tests::{browser_redirect, google, FakeTokenEndpoint};
+        use crate::oauth::{load_grant, parse_query, OAuthRuntime};
+
+        let store = Arc::new(easymail_crypto::InMemorySecretStore::new());
+        let endpoint = Arc::new(FakeTokenEndpoint::new(google()));
+        let runtime = OAuthRuntime::new(
+            endpoint.clone(),
+            Arc::new(|p| (p == oauth::OAuthProvider::Google).then(google)),
+            std::time::Duration::from_secs(10),
+        );
+        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(store.clone())
+            .with_oauth_runtime(runtime);
+        core.start().unwrap();
+
+        let providers = core.query(QueryDto::new("oauth.providers")).unwrap();
+        assert_eq!(providers[0]["provider"], "google");
+        assert_eq!(providers[0]["configured"], true);
+        assert_eq!(providers[1]["configured"], false);
+
+        let req = core
+            .execute(CommandDto::with_params(
+                "oauth.start",
+                serde_json::json!({"provider": "gmail", "email_hint": "jan@gmail.com"}),
+            ))
+            .unwrap();
+        let ready = wait_for_event(&core, "oauth.browser_ready", 3000).expect("browser_ready");
+        assert_eq!(ready.request_id.as_deref(), Some(req.as_str()));
+        let url = ready.payload["authorization_url"].as_str().unwrap().to_string();
+        let q = parse_query(url.split_once('?').unwrap().1);
+        *endpoint.expected_challenge.lock().unwrap() = Some(q["code_challenge"].clone());
+        *endpoint.nonce.lock().unwrap() = Some(q["nonce"].clone());
+
+        // A second attempt while the first is active is refused.
+        core.execute(CommandDto::with_params("oauth.start", serde_json::json!({"provider": "google"})))
+            .unwrap();
+        let refused = wait_for_event(&core, "oauth.failed", 3000).expect("concurrent attempt refused");
+        assert_eq!(refused.payload["state"], "already_in_progress");
+
+        std::thread::spawn(move || browser_redirect(&url, None));
+        let stored = wait_for_event(&core, "oauth.token_stored", 5000).expect("token_stored");
+        assert_eq!(stored.payload["account_id"], "acc:jan@gmail.com");
+        assert!(!stored.payload.to_string().contains("rt-1"));
+
+        // Create the account as the UI does after `token_stored` (unreachable IMAP host
+        // so the test never touches the network). A password in params is ignored.
+        core.execute(CommandDto::with_params(
+            "account.create",
+            serde_json::json!({
+                "id": "acc:jan@gmail.com", "email_address": "jan@gmail.com",
+                "auth_method": "oauth2", "provider": "google", "password": "must-be-ignored",
+                "imap_host": "127.0.0.1", "imap_port": 1, "smtp_host": "127.0.0.1", "smtp_port": 1,
+            }),
+        ))
+        .unwrap();
+        wait_for_event(&core, "account.create_failed", 15000).expect("IMAP unreachable in test");
+        assert!(core.has_account_credential("acc:jan@gmail.com"));
+        assert!(core.get_account_password("acc:jan@gmail.com").is_none(), "no password stored");
+        let acct = core.accounts.lock().unwrap().get("acc:jan@gmail.com").cloned().unwrap();
+        assert_eq!(acct.auth_method, "oauth2");
+        match core.mail_auth(&acct) {
+            Some(MailAuth::XOAuth2 { user, access_token }) => {
+                assert_eq!(user, "Jan@gmail.com");
+                assert_eq!(access_token, "at-1");
+            }
+            other => panic!("OAuth account must use XOAUTH2, got {other:?}"),
+        }
+
+        core.delete_account("acc:jan@gmail.com").unwrap();
+        assert!(load_grant(store.as_ref(), "acc:jan@gmail.com").unwrap().is_none());
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn oauth_account_without_valid_grant_reports_reauth_on_create_and_sync() {
+        let store = Arc::new(easymail_crypto::InMemorySecretStore::new());
+        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(store)
+            .with_oauth_runtime(oauth::OAuthRuntime::new(
+                Arc::new(crate::oauth::tests::FakeTokenEndpoint::new(crate::oauth::tests::google())),
+                Arc::new(|p| (p == oauth::OAuthProvider::Google).then(crate::oauth::tests::google)),
+                std::time::Duration::from_secs(1),
+            ));
+        core.start().unwrap();
+        core.execute(CommandDto::with_params(
+            "account.create",
+            serde_json::json!({
+                "id": "acc:bez@gmail.com", "email_address": "bez@gmail.com",
+                "auth_method": "oauth2", "provider": "google",
+                "imap_host": "127.0.0.1", "imap_port": 1, "smtp_host": "127.0.0.1", "smtp_port": 1,
+            }),
+        ))
+        .unwrap();
+        let on_create = wait_for_event(&core, "account.reauth_required", 3000).expect("reauth on create");
+        assert_eq!(on_create.payload["id"], "acc:bez@gmail.com");
+
+        core.execute(CommandDto::new("sync.all")).unwrap();
+        let on_sync = wait_for_event(&core, "account.reauth_required", 3000).expect("reauth on sync");
+        assert_eq!(on_sync.payload["code"], "TOKEN_EXPIRED");
+        assert!(core.get_account_password("acc:bez@gmail.com").is_none());
+        core.shutdown(1000).unwrap();
+    }
+
+    /// Plaintext fake server: plays `script` (a reply after each received line,
+    /// starting with a greeting) and records everything the client sent.
+    fn fake_plain_server(greeting: &'static str, replies: Vec<&'static str>) -> (u16, Arc<Mutex<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Mutex::new(String::new()));
+        let rec = received.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                let _ = sock.write_all(greeting.as_bytes());
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                for reply in replies {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    rec.lock().unwrap().push_str(&line);
+                    let _ = sock.write_all(reply.as_bytes());
+                }
+                let mut rest = String::new();
+                let _ = reader.read_to_string(&mut rest);
+                rec.lock().unwrap().push_str(&rest);
+            }
+        });
+        (port, received)
+    }
+
+    fn secret() -> MailAuth {
+        MailAuth::Password("Tajne-Heslo-123".to_string())
+    }
+
+    #[test]
+    fn imap_starttls_refused_by_server_never_sends_credentials() {
+        let (port, received) =
+            fake_plain_server("* OK fake IMAP\r\n", vec!["A00 NO STARTTLS not supported\r\n"]);
+        let err = test_imap_login("127.0.0.1", port, MailSecurity::StartTls, "jan@firma.cz", &secret())
+            .unwrap_err();
+        assert_eq!(err.message_key, "imap.starttls_unsupported");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let sent = received.lock().unwrap().clone();
+        assert_eq!(sent, "A00 STARTTLS\r\n");
+        assert!(!sent.contains("Tajne") && !sent.contains("LOGIN"));
+    }
+
+    #[test]
+    fn imap_implicit_tls_against_plaintext_server_fails_without_leaking() {
+        let (port, received) = fake_plain_server("* OK plaintext only\r\n", vec![]);
+        let err = test_imap_login("127.0.0.1", port, MailSecurity::ImplicitTls, "jan@firma.cz", &secret())
+            .unwrap_err();
+        assert_eq!(err.code, "TLS_VALIDATION_FAILED");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!received.lock().unwrap().contains("Tajne"));
+    }
+
+    #[test]
+    fn smtp_without_starttls_offer_is_refused_before_auth() {
+        let (port, received) = fake_plain_server(
+            "220 fake ESMTP\r\n",
+            vec!["250-fake\r\n250 AUTH LOGIN PLAIN\r\n", "221 bye\r\n"],
+        );
+        let err = test_smtp_login("127.0.0.1", port, MailSecurity::StartTls, "jan@firma.cz", &secret())
+            .unwrap_err();
+        assert_eq!(err.message_key, "smtp.starttls_unsupported");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let sent = received.lock().unwrap().clone();
+        assert!(sent.starts_with("EHLO"));
+        assert!(!sent.contains("AUTH") && !sent.contains("VGFqbmU"), "no credentials before TLS: {sent}");
+    }
+
+    #[test]
+    fn account_test_reports_failing_stage_and_stores_no_password() {
+        let store = Arc::new(easymail_crypto::InMemorySecretStore::new());
+        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(store.clone());
+        core.start().unwrap();
+        let (port, _received) =
+            fake_plain_server("* OK fake IMAP\r\n", vec!["A00 NO STARTTLS not supported\r\n"]);
+        core.execute(CommandDto::with_params(
+            "account.test",
+            serde_json::json!({
+                "email_address": "jan@firma.cz", "password": "Tajne-Heslo-123",
+                "imap_host": "127.0.0.1", "imap_port": port, "imap_tls": "starttls",
+                "smtp_host": "127.0.0.1", "smtp_port": 1, "smtp_tls": "ssl_tls",
+            }),
+        ))
+        .unwrap();
+        let evt = wait_for_event(&core, "account.test_failed", 5000).expect("test result");
+        assert_eq!(evt.payload["stage"], "imap");
+        assert_eq!(evt.payload["message_key"], "imap.starttls_unsupported");
+        assert!(!evt.payload.to_string().contains("Tajne"));
+        assert!(core.get_account_password("jan@firma.cz").is_none(), "test never stores the password");
+
+        core.execute(CommandDto::with_params(
+            "account.test",
+            serde_json::json!({"email_address": "a@b.cz", "password": "x", "imap_host": "", "smtp_host": ""}),
+        ))
+        .unwrap();
+        let evt = wait_for_event(&core, "account.test_failed", 3000).expect("validation result");
+        assert_eq!(evt.payload["stage"], "settings");
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn account_create_keeps_chosen_tls_modes() {
+        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(Arc::new(easymail_crypto::InMemorySecretStore::new()));
+        core.start().unwrap();
+        core.execute(CommandDto::with_params(
+            "account.create",
+            serde_json::json!({
+                "id": "acc:x@firma.cz", "email_address": "x@firma.cz", "provider": "custom",
+                "imap_host": "127.0.0.1", "imap_port": 143, "imap_tls": "starttls",
+                "smtp_host": "127.0.0.1", "smtp_port": 587, "smtp_tls": "starttls",
+            }),
+        ))
+        .unwrap();
+        let evt = wait_for_event(&core, "account.created", 3000).expect("created without credential");
+        assert_eq!(evt.payload["imap_config"]["tls"], "starttls");
+        assert_eq!(evt.payload["smtp_config"]["tls"], "starttls");
+        let acct = core.accounts.lock().unwrap().get("acc:x@firma.cz").cloned().unwrap();
+        assert_eq!(acct.imap_security(), MailSecurity::StartTls);
+        assert_eq!(acct.smtp_security(), MailSecurity::StartTls);
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn account_update_changes_manual_servers_but_never_oauth_servers() {
+        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(Arc::new(easymail_crypto::InMemorySecretStore::new()));
+        core.start().unwrap();
+        for (id, auth) in [("acc:m@firma.cz", "password"), ("acc:o@gmail.com", "oauth2")] {
+            core.execute(CommandDto::with_params(
+                "account.create",
+                serde_json::json!({
+                    "id": id, "email_address": id.trim_start_matches("acc:"), "auth_method": auth,
+                    "imap_host": "127.0.0.1", "imap_port": 993, "smtp_host": "127.0.0.1", "smtp_port": 465,
+                }),
+            ))
+            .unwrap();
+            if auth == "password" {
+                wait_for_event(&core, "account.created", 3000).expect("created");
+            } else {
+                wait_for_event(&core, "account.reauth_required", 3000).expect("oauth without grant");
+            }
+        }
+        let changes = serde_json::json!({
+            "imap_host": "imap.firma.cz", "imap_port": 143, "imap_tls": "starttls",
+            "smtp_host": "smtp.firma.cz", "smtp_port": 587, "smtp_tls": "starttls",
+        });
+        let mut p = changes.clone();
+        p["id"] = serde_json::json!("acc:m@firma.cz");
+        core.execute(CommandDto::with_params("account.update", p)).unwrap();
+        let evt = wait_for_event(&core, "account.updated", 3000).expect("updated");
+        assert_eq!(
+            evt.payload["imap_config"],
+            serde_json::json!({"host": "imap.firma.cz", "port": 143, "tls": "starttls", "username": ""})
+        );
+        assert_eq!(evt.payload["smtp_config"]["port"], 587);
+
+        let mut p = changes;
+        p["id"] = serde_json::json!("acc:o@gmail.com");
+        core.execute(CommandDto::with_params("account.update", p)).unwrap();
+        let evt = wait_for_event(&core, "account.updated", 3000).expect("updated");
+        assert_eq!(evt.payload["imap_config"]["host"], "127.0.0.1", "OAuth servers are not editable");
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn login_name_uses_username_only_for_password_accounts() {
+        let mut acct = AccountItem {
+            id: "acc:eva@firma.cz".into(),
+            provider: "custom".into(),
+            display_name: "Eva".into(),
+            email_address: "eva@firma.cz".into(),
+            status: "active".into(),
+            auth_method: "password".into(),
+            imap_host: "mail.firma.cz".into(),
+            imap_port: 993,
+            imap_tls: "ssl_tls".into(),
+            smtp_host: "mail.firma.cz".into(),
+            smtp_port: 465,
+            smtp_tls: "ssl_tls".into(),
+            username: String::new(),
+        };
+        assert_eq!(acct.login_name(), "eva@firma.cz", "empty user name means the address");
+        acct.username = "  FIRMA\\eva  ".into();
+        assert_eq!(acct.login_name(), "FIRMA\\eva");
+        acct.auth_method = "oauth2".into();
+        assert_eq!(acct.login_name(), "eva@firma.cz", "OAuth uses the grant identity");
+        assert_eq!(clean_username("a\u{0}b"), "", "control characters are rejected");
+        assert_eq!(clean_username(&"x".repeat(400)), "");
+    }
+
+    #[test]
+    fn username_is_stored_updated_and_ignored_for_oauth() {
+        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(Arc::new(easymail_crypto::InMemorySecretStore::new()));
+        core.start().unwrap();
+        core.execute(CommandDto::with_params(
+            "account.create",
+            serde_json::json!({
+                "id": "acc:eva@firma.cz", "email_address": "eva@firma.cz", "username": " eva.novakova ",
+                "imap_host": "127.0.0.1", "imap_port": 993, "smtp_host": "127.0.0.1", "smtp_port": 465,
+            }),
+        ))
+        .unwrap();
+        let evt = wait_for_event(&core, "account.created", 3000).expect("created");
+        assert_eq!(evt.payload["imap_config"]["username"], "eva.novakova");
+        assert_eq!(evt.payload["smtp_config"]["username"], "eva.novakova");
+        let acct = core.accounts.lock().unwrap().get("acc:eva@firma.cz").cloned().unwrap();
+        assert_eq!(acct.login_name(), "eva.novakova");
+
+        core.execute(CommandDto::with_params(
+            "account.update",
+            serde_json::json!({"id": "acc:eva@firma.cz", "username": ""}),
+        ))
+        .unwrap();
+        let evt = wait_for_event(&core, "account.updated", 3000).expect("updated");
+        assert_eq!(evt.payload["imap_config"]["username"], "");
+        let acct = core.accounts.lock().unwrap().get("acc:eva@firma.cz").cloned().unwrap();
+        assert_eq!(acct.login_name(), "eva@firma.cz");
+
+        core.execute(CommandDto::with_params(
+            "account.create",
+            serde_json::json!({
+                "id": "acc:o@gmail.com", "email_address": "o@gmail.com", "auth_method": "oauth2",
+                "username": "jiny", "imap_host": "127.0.0.1", "imap_port": 993,
+                "smtp_host": "127.0.0.1", "smtp_port": 465,
+            }),
+        ))
+        .unwrap();
+        wait_for_event(&core, "account.reauth_required", 3000).expect("oauth without grant");
+        let acct = core.accounts.lock().unwrap().get("acc:o@gmail.com").cloned().unwrap();
+        assert_eq!(acct.username, "", "OAuth accounts never take a user name");
         core.shutdown(1000).unwrap();
     }
 }

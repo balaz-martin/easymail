@@ -2,6 +2,17 @@
 
 use easymail_core::{CommandDto, CoreConfig, EasyMailCore, EventEnvelope, QueryDto};
 
+/// Keep tests away from the user's real data directory and OS credential store.
+fn new_isolated_core() -> EasyMailCore {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("easymail-core-it-{}", std::process::id()));
+        std::env::set_var("EASYMAIL_DATA_DIR", dir);
+        std::env::set_var("EASYMAIL_SECRET_STORE", "memory");
+    });
+    EasyMailCore::new(CoreConfig::default())
+}
+
 #[test]
 fn test_event_envelope_schema() {
     let evt = EventEnvelope::new("test.event", Some("req-123".to_string()));
@@ -26,7 +37,7 @@ fn test_event_envelope_schema() {
 
 #[test]
 fn test_execute_returns_immediately() {
-    let mut core = EasyMailCore::new(CoreConfig::default());
+    let mut core = new_isolated_core();
     core.start().unwrap();
     let cmd = CommandDto::new("test.ping");
     let start = std::time::Instant::now();
@@ -43,7 +54,7 @@ fn test_execute_returns_immediately() {
 
 #[test]
 fn test_execute_returns_valid_uuid() {
-    let mut core = EasyMailCore::new(CoreConfig::default());
+    let mut core = new_isolated_core();
     core.start().unwrap();
     let cmd = CommandDto::new("test.ping");
     let request_id = core.execute(cmd).unwrap();
@@ -53,7 +64,7 @@ fn test_execute_returns_valid_uuid() {
 
 #[test]
 fn test_poll_events_returns_events() {
-    let mut core = EasyMailCore::new(CoreConfig::default());
+    let mut core = new_isolated_core();
     core.start().unwrap();
     let cmd = CommandDto::new("test.ping");
     let request_id = core.execute(cmd).unwrap();
@@ -72,7 +83,7 @@ fn test_poll_events_returns_events() {
 
 #[test]
 fn test_cancel_known_request() {
-    let mut core = EasyMailCore::new(CoreConfig::default());
+    let mut core = new_isolated_core();
     core.start().unwrap();
     let cmd = CommandDto::new("test.ping");
     let request_id = core.execute(cmd).unwrap();
@@ -83,7 +94,7 @@ fn test_cancel_known_request() {
 
 #[test]
 fn test_cancel_unknown_request_fails() {
-    let mut core = EasyMailCore::new(CoreConfig::default());
+    let mut core = new_isolated_core();
     core.start().unwrap();
     let result = core.cancel("nonexistent");
     assert!(result.is_err(), "cancel should fail for unknown request_id");
@@ -92,7 +103,7 @@ fn test_cancel_unknown_request_fails() {
 
 #[test]
 fn test_shutdown_completes_within_timeout() {
-    let mut core = EasyMailCore::new(CoreConfig::default());
+    let mut core = new_isolated_core();
     core.start().unwrap();
     let start = std::time::Instant::now();
     core.shutdown(10_000).unwrap();
@@ -106,7 +117,7 @@ fn test_shutdown_completes_within_timeout() {
 
 #[test]
 fn test_execute_after_shutdown_fails() {
-    let mut core = EasyMailCore::new(CoreConfig::default());
+    let mut core = new_isolated_core();
     core.start().unwrap();
     core.shutdown(1000).unwrap();
     let cmd = CommandDto::new("test.ping");
@@ -116,7 +127,7 @@ fn test_execute_after_shutdown_fails() {
 
 #[test]
 fn test_events_contain_no_secrets() {
-    let mut core = EasyMailCore::new(CoreConfig::default());
+    let mut core = new_isolated_core();
     core.start().unwrap();
     let cmd = CommandDto::new("test.ping");
     core.execute(cmd).unwrap();
@@ -146,7 +157,7 @@ fn test_events_contain_no_secrets() {
 
 #[test]
 fn test_query_returns_ok() {
-    let mut core = EasyMailCore::new(CoreConfig::default());
+    let mut core = new_isolated_core();
     core.start().unwrap();
     let q = QueryDto::new("test.query");
     let result = core.query(q);
@@ -156,7 +167,7 @@ fn test_query_returns_ok() {
 
 #[test]
 fn test_cancel_before_completion_emits_cancelled_event() {
-    let mut core = EasyMailCore::new(CoreConfig::default());
+    let mut core = new_isolated_core();
     core.start().unwrap();
     let mut cmd = CommandDto::new("test.slow");
     cmd.params = serde_json::json!({ "delay_ms": 5000 });
@@ -185,7 +196,7 @@ fn test_cancel_before_completion_emits_cancelled_event() {
 
 #[test]
 fn test_poll_events_blocks_until_event_or_timeout() {
-    let mut core = EasyMailCore::new(CoreConfig::default());
+    let mut core = new_isolated_core();
     core.start().unwrap();
     let start = std::time::Instant::now();
     let events = core.poll_events(1, 100);
@@ -206,7 +217,7 @@ fn test_poll_events_blocks_until_event_or_timeout() {
 
 #[test]
 fn test_shutdown_waits_for_in_flight_task() {
-    let mut core = EasyMailCore::new(CoreConfig::default());
+    let mut core = new_isolated_core();
     core.start().unwrap();
     let mut cmd = CommandDto::new("test.slow");
     cmd.params = serde_json::json!({ "delay_ms": 200 });

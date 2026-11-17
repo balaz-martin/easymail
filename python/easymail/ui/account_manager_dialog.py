@@ -25,6 +25,14 @@ import wx
 
 from easymail.ui.account_wizard import AddAccountDialog, delete_gui_session, save_gui_session
 
+#: Czech provider names for the account table.
+PROVIDER_LABELS = {
+    "seznam": "Seznam.cz",
+    "google": "Gmail / Google Workspace",
+    "microsoft": "Outlook.com / Microsoft 365",
+    "custom": "Jiný poskytovatel",
+}
+
 
 class AccountManagerDialog(wx.Dialog):
     """Accessible Account Manager Dialog."""
@@ -71,6 +79,8 @@ class AccountManagerDialog(wx.Dialog):
         self.list_accounts.InsertColumn(2, "Poskytovatel", width=120)
         self.list_accounts.InsertColumn(3, "Stav", width=100)
         self.list_accounts.Bind(wx.EVT_KEY_DOWN, self._on_list_key_down)
+        self.list_accounts.Bind(wx.EVT_LIST_ITEM_SELECTED, lambda _e: self._update_action_state())
+        self.list_accounts.Bind(wx.EVT_LIST_ITEM_DESELECTED, lambda _e: self._update_action_state())
 
         body_sizer.Add(self.list_accounts, 1, wx.EXPAND | wx.RIGHT, 10)
 
@@ -86,6 +96,16 @@ class AccountManagerDialog(wx.Dialog):
         self.btn_edit.SetName("Upravit vybraný účet")
         self.btn_edit.Bind(wx.EVT_BUTTON, self._on_edit)
         btn_panel.Add(self.btn_edit, 0, wx.EXPAND | wx.BOTTOM, 6)
+
+        # Re-authentication for OAuth accounts (§27.6: revoked consent, expired refresh token).
+        self.btn_reauth = wx.Button(self, label="Přihlásit znovu...")
+        self.btn_reauth.SetName("Přihlásit se znovu k vybranému účtu přes prohlížeč")
+        self.btn_reauth.SetHelpText(
+            "Obnoví přihlášení účtu Gmail nebo Microsoft 365 v prohlížeči. "
+            "Dostupné jen pro účty s přihlášením přes poskytovatele."
+        )
+        self.btn_reauth.Bind(wx.EVT_BUTTON, self._on_reauth)
+        btn_panel.Add(self.btn_reauth, 0, wx.EXPAND | wx.BOTTOM, 6)
 
         self.btn_test = wx.Button(self, label="Otestovat spojení")
         self.btn_test.SetName("Otestovat spojení vybraného účtu")
@@ -132,17 +152,70 @@ class AccountManagerDialog(wx.Dialog):
         for idx, acct in enumerate(self.accounts):
             name = acct.get("display_name", "")
             email = acct.get("email_address", "")
-            prov = acct.get("provider", "custom")
-            status = acct.get("status", "active")
+            prov = PROVIDER_LABELS.get(str(acct.get("provider", "custom")), acct.get("provider", "custom"))
 
             item = self.list_accounts.InsertItem(idx, name)
             self.list_accounts.SetItem(item, 1, email)
             self.list_accounts.SetItem(item, 2, prov)
-            self.list_accounts.SetItem(item, 3, status)
+            self.list_accounts.SetItem(item, 3, self._status_text(acct))
 
         if self.accounts:
             self.list_accounts.Select(0)
             self.list_accounts.Focus(0)
+        self._update_action_state()
+
+    def _accounts_needing_reauth(self) -> set:
+        return getattr(self.parent_window, "accounts_needing_reauth", set()) or set()
+
+    def _status_text(self, acct: Dict[str, Any]) -> str:
+        if acct.get("id") in self._accounts_needing_reauth():
+            return "Vyžaduje nové přihlášení"
+        if acct.get("auth_method") == "oauth2" and acct.get("has_credential") is False:
+            return "Nepřihlášeno"
+        status = str(acct.get("status", "active"))
+        return {"active": "Aktivní", "paused": "Pozastaveno"}.get(status, status)
+
+    @staticmethod
+    def _is_oauth(acct: Optional[Dict[str, Any]]) -> bool:
+        return bool(acct) and acct.get("auth_method") == "oauth2"
+
+    def _update_action_state(self) -> None:
+        self.btn_reauth.Enable(self._is_oauth(self._get_selected_account()))
+
+    def _on_reauth(self, _event: Optional[wx.CommandEvent]) -> None:
+        acct = self._get_selected_account()
+        if not self._is_oauth(acct) or not self.core:
+            self.lbl_status.SetLabel("Nové přihlášení je dostupné jen pro účty Gmail a Microsoft 365.")
+            return
+        from easymail.ui.oauth_dialog import OAuthDialog
+
+        dlg = OAuthDialog(
+            self,
+            core=self.core,
+            provider=str(acct.get("provider", "")),
+            email_hint=str(acct.get("email_address", "")),
+            account_id=str(acct.get("id", "")),
+        )
+        try:
+            ok = dlg.ShowModal() == wx.ID_OK
+        finally:
+            dlg.Destroy()
+        self._after_reauth(acct, ok)
+
+    def _after_reauth(self, acct: Dict[str, Any], ok: bool) -> None:
+        if not ok:
+            # The OAuth dialog already explained the cause; no password fallback (§27.6).
+            self.lbl_status.SetLabel("Přihlášení nebylo obnoveno. Účet zůstal beze změny.")
+            return
+        self._accounts_needing_reauth().discard(acct.get("id"))
+        self.lbl_status.SetLabel(f"Přihlášení účtu {acct.get('email_address', '')} bylo obnoveno.")
+        if self.core:
+            try:
+                self.core.execute("sync.account", json.dumps({"account_id": acct.get("id")}))
+            except Exception:
+                pass
+        self._load_accounts()
+        self._notify_parent_refresh()
 
     def _get_selected_account(self) -> Optional[Dict[str, Any]]:
         idx = self.list_accounts.GetFirstSelected()
@@ -174,20 +247,19 @@ class AccountManagerDialog(wx.Dialog):
         try:
             if dlg.ShowModal() == wx.ID_OK and dlg.account_data:
                 data = dlg.account_data
-                acct_id = data.get("id") or f"acc:{data.get('email_address', '').strip().lower()}"
-                email_addr = data.get("email_address", "").strip()
-                pwd = data.get("password", "")
 
-                if self.parent_window and hasattr(self.parent_window, "_persist_account_password") and pwd:
-                    self.parent_window._persist_account_password(acct_id, email_addr, pwd)
-
+                # The password (if any) is handed to the core once; the core keeps
+                # it only in the OS credential store.
                 if self.core:
                     try:
                         self.core.execute("account.create", json.dumps(data))
                         self.lbl_status.SetLabel("Účet byl odeslán k vytvoření.")
                     except Exception as e:
                         wx.MessageBox(f"Chyba při vytváření účtu: {e}", "Chyba", wx.OK | wx.ICON_ERROR, self)
+                    finally:
+                        data.pop("password", None)
                 else:
+                    data.pop("password", None)
                     self.accounts.append(data)
                 self._load_accounts()
                 self._notify_parent_refresh()
@@ -206,10 +278,6 @@ class AccountManagerDialog(wx.Dialog):
                 data = dlg.account_data
                 acct_id = acct.get("id") or data.get("id")
                 data["id"] = acct_id
-                pwd = data.get("password", "")
-
-                if pwd and self.parent_window and hasattr(self.parent_window, "_persist_account_password"):
-                    self.parent_window._persist_account_password(acct_id, data.get("email_address", ""), pwd)
 
                 if self.core:
                     try:
@@ -217,6 +285,10 @@ class AccountManagerDialog(wx.Dialog):
                         self.lbl_status.SetLabel("Změny účtu byly uloženy.")
                     except Exception as e:
                         wx.MessageBox(f"Chyba při úpravě: {e}", "Chyba", wx.OK | wx.ICON_ERROR, self)
+                    finally:
+                        data.pop("password", None)
+                else:
+                    data.pop("password", None)
                 self._load_accounts()
                 self._notify_parent_refresh()
         finally:

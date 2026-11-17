@@ -50,3 +50,24 @@ fn stores_are_isolated_by_key() {
     assert_eq!(store.retrieve("a").unwrap(), Some(b"1".to_vec()));
     assert_eq!(store.retrieve("b").unwrap(), Some(b"2".to_vec()));
 }
+
+/// Round-trip against the real OS credential store under a unique, throwaway
+/// service namespace (never the "EasyMail" service). Ignored by default because
+/// CI runners may lack a credential store; run with `cargo test -- --ignored`.
+#[test]
+#[ignore = "requires an OS credential store (Windows Credential Manager / Secret Service)"]
+fn os_secret_store_roundtrip_in_isolated_namespace() {
+    use easymail_crypto::OsSecretStore;
+    let service = format!("EasyMail-test-{}", std::process::id());
+    let store = OsSecretStore::with_service(&service);
+    let key = "easymail:test:credential";
+    let secret = [0u8, 1, 2, 250, 255];
+
+    store.delete(key).unwrap();
+    assert_eq!(store.retrieve(key).unwrap(), None);
+    store.store(key, &secret).unwrap();
+    assert_eq!(store.retrieve(key).unwrap(), Some(secret.to_vec()));
+    store.delete(key).unwrap();
+    assert_eq!(store.retrieve(key).unwrap(), None);
+    store.delete(key).unwrap(); // idempotent
+}

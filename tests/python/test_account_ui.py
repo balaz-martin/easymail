@@ -31,7 +31,7 @@ def test_add_account_dialog_accessibility_attributes(wx_app):
         assert dlg.txt_name.GetName() == "Vaše zobrazované jméno"
         assert dlg.txt_email.GetName() == "E-mailová adresa"
         assert dlg.txt_pwd.GetName() == "Heslo nebo heslo aplikace"
-        assert dlg.choice_provider.GetName() == "Výběr poskytovatele"
+        assert dlg.choice_provider.GetName() == "Výběr poskytovatele a způsobu přihlášení"
         assert dlg.btn_ok.GetName() == "Otestovat a připojit"
         assert dlg.btn_cancel.GetName() == "Zrušit nastavení účtu"
     finally:

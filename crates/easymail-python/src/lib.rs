@@ -14,10 +14,13 @@ use std::sync::{Arc, Mutex};
 use easymail_core::{CommandDto, CoreConfig, CoreError, EasyMailCore, QueryDto};
 use easymail_crypto::{
     account_credential_key, create_default_secret_store, deterministic_account_id,
-    deterministic_folder_id, get_default_database_path, get_or_create_master_key,
+    deterministic_folder_id, get_default_database_path, get_easymail_app_dir,
+    get_or_create_master_key, migrate_legacy_secret_files, store_verified, SecretStore,
+    SecretStoreError,
 };
 use easymail_storage::{AccountRecord, Database, FolderRecord, MessageBodyRecord, MessageRecord};
 use pyo3::prelude::*;
+use uuid::Uuid;
 
 /// Python-facing event envelope.
 #[pyclass]
@@ -51,6 +54,81 @@ impl From<easymail_core::EventEnvelope> for EventEnvelopePy {
             payload: e.payload.to_string(),
         }
     }
+}
+
+fn secret_error(e: SecretStoreError) -> CoreError {
+    CoreError::new(&e.code, &e.message_key)
+}
+
+/// Store an account credential under both the id and the e-mail key, verified.
+fn store_account_credential(
+    store: &dyn SecretStore,
+    account_id: &str,
+    email: &str,
+    secret: &str,
+) -> Result<(), SecretStoreError> {
+    store_verified(store, &account_credential_key(account_id), secret.as_bytes())?;
+    let email_lower = email.trim().to_ascii_lowercase();
+    if !email_lower.is_empty() {
+        store_verified(store, &account_credential_key(&email_lower), secret.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Whether the secret store holds a credential for the account (id or e-mail key).
+fn account_has_credential(store: &dyn SecretStore, account_id: &str, email: &str) -> bool {
+    let present = |k: &str| {
+        !k.is_empty()
+            && matches!(store.retrieve(&account_credential_key(k)), Ok(Some(ref v)) if !v.is_empty())
+    };
+    let has_oauth_grant = !account_id.trim().is_empty()
+        && matches!(
+            store.retrieve(&easymail_core::oauth::oauth_grant_key(account_id.trim())),
+            Ok(Some(ref v)) if !v.is_empty()
+        );
+    has_oauth_grant || present(account_id.trim()) || present(&email.trim().to_ascii_lowercase())
+}
+
+/// Unlock the encrypted database (§5):
+/// 1. move secrets from legacy files into the OS credential store (one-time),
+/// 2. read the master key from the OS store (never regenerated on store errors),
+/// 3. open the SQLCipher database,
+/// 4. move legacy database passwords into the OS store, verified,
+/// 5. only then apply migrations (0003 drops the legacy password storage).
+///
+/// Any failure aborts before legacy copies are removed.
+pub(crate) fn open_encrypted_storage_with(
+    store: &dyn SecretStore,
+    data_dir: &Path,
+    db_path: &Path,
+) -> Result<Database, CoreError> {
+    migrate_legacy_secret_files(store, data_dir).map_err(secret_error)?;
+    let key = get_or_create_master_key(store).map_err(secret_error)?;
+
+    if let Some(parent) = db_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut db = Database::open(db_path, &key)?;
+
+    let legacy = db.legacy_account_passwords()?;
+    for entry in &legacy {
+        store_account_credential(store, &entry.account_id, &entry.email_address, &entry.password)
+            .map_err(secret_error)?;
+    }
+
+    let applied_before = db.get_applied_versions()?;
+    db.apply_migrations(easymail_storage::migrations::MIGRATIONS)?;
+    if !applied_before.contains(&3) {
+        // Compact pages freed by the dropped password column (best effort).
+        let _ = db.vacuum();
+    }
+    let _ = db.deduplicate_accounts();
+    Ok(db)
+}
+
+fn open_encrypted_storage(db_path: &str) -> Result<Database, CoreError> {
+    let store = create_default_secret_store();
+    open_encrypted_storage_with(store.as_ref(), &get_easymail_app_dir(), Path::new(db_path))
 }
 
 fn core_error_to_pyerr(e: &CoreError) -> PyErr {
@@ -105,89 +183,65 @@ impl EasyMailCorePy {
         }
     }
 
-    fn start(&self) -> PyResult<()> {
-        let secret_store = create_default_secret_store();
-        if self.db_path != ":memory:" {
-            let db_path = Path::new(&self.db_path);
-            if let Some(parent) = db_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(key) = get_or_create_master_key(secret_store.as_ref()) {
-                if let Ok(mut db) = Database::open(db_path, &key) {
-                    let _ = db.apply_migrations(easymail_storage::migrations::MIGRATIONS);
-                    let _ = db.deduplicate_accounts();
-                    let _ = db.init_account_passwords_table();
-                    let _ = db.ensure_account_password_column();
-                    let _ = db.init_contacts_table();
-
-                    if let Ok(accounts) = db.accounts().list() {
-                        for acc in accounts {
-                            let imap_cfg: serde_json::Value =
-                                serde_json::from_str(&acc.imap_config).unwrap_or(serde_json::json!({}));
-                            let smtp_cfg: serde_json::Value =
-                                serde_json::from_str(&acc.smtp_config).unwrap_or(serde_json::json!({}));
-
-                            let cred_key_id = account_credential_key(&acc.id);
-                            let cred_key_email = account_credential_key(&acc.email_address.to_ascii_lowercase());
-
-                            // Priority order: acc.password column -> account_passwords table -> SecretStore
-                            let pwd_str = if !acc.password.trim().is_empty() {
-                                acc.password.clone()
-                            } else {
-                                db.get_password(&acc.id)
-                                    .or_else(|| db.get_password(&acc.email_address))
-                                    .or_else(|| {
-                                        secret_store
-                                            .retrieve(&cred_key_id)
-                                            .unwrap_or(None)
-                                            .or_else(|| secret_store.retrieve(&cred_key_email).unwrap_or(None))
-                                            .map(|b| String::from_utf8_lossy(&b).to_string())
-                                    })
-                                    .unwrap_or_default()
-                            };
-
-                            // Ensure credential is kept in SQLite and secret store
-                            if !pwd_str.is_empty() {
-                                let _ = db.save_password(&acc.id, &acc.email_address, &pwd_str);
-                                let _ = secret_store.store(&cred_key_id, pwd_str.as_bytes());
-                                let _ = secret_store.store(&cred_key_email, pwd_str.as_bytes());
-                            }
-
-                            let params = serde_json::json!({
-                                "id": acc.id,
-                                "email_address": acc.email_address,
-                                "display_name": acc.display_name,
-                                "password": pwd_str,
-                                "provider": acc.provider,
-                                "imap_host": imap_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("imap.seznam.cz"),
-                                "imap_port": imap_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(993),
-                                "smtp_host": smtp_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("smtp.seznam.cz"),
-                                "smtp_port": smtp_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(465),
-                            });
-                            let _ = self.inner.lock().unwrap().execute(CommandDto {
-                                command_type: "account.create".to_string(),
-                                params,
-                            });
-                        }
-                    }
-                    *self.database.lock().unwrap() = Some(db);
-                }
-            }
+    /// Start the backend: unlock the encrypted database and start the runtime.
+    ///
+    /// Raises `RuntimeError` (with `code` / `message_key` attributes) when the OS
+    /// credential store or the encrypted database cannot be used. There is no
+    /// silent fallback (§5.1, §5.4).
+    fn start(&self, py: Python<'_>) -> PyResult<()> {
+        if self.db_path == ":memory:" {
+            return self.inner.lock().unwrap().start().map_err(|e| core_error_to_pyerr(&e));
         }
-        self.inner.lock().unwrap().start().map_err(|e| core_error_to_pyerr(&e))
+
+        let db_path = self.db_path.clone();
+        let opened = py.allow_threads(|| open_encrypted_storage(&db_path));
+        let db = opened.map_err(|e| core_error_to_pyerr(&e))?;
+        let accounts = db.accounts().list().unwrap_or_default();
+        *self.database.lock().unwrap() = Some(db);
+
+        // The runtime must run before commands are accepted (`core.not_started`).
+        self.inner.lock().unwrap().start().map_err(|e| core_error_to_pyerr(&e))?;
+
+        // Load persisted accounts into the core (credentials stay in the OS store).
+        let core = self.inner.lock().unwrap();
+        for acc in accounts {
+            let imap_cfg: serde_json::Value =
+                serde_json::from_str(&acc.imap_config).unwrap_or(serde_json::json!({}));
+            let smtp_cfg: serde_json::Value =
+                serde_json::from_str(&acc.smtp_config).unwrap_or(serde_json::json!({}));
+            // No password here: the core reads it from the OS credential store.
+            let params = serde_json::json!({
+                "id": acc.id,
+                "email_address": acc.email_address,
+                "display_name": acc.display_name,
+                "provider": acc.provider,
+                "auth_method": acc.auth_method,
+                "imap_host": imap_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("imap.seznam.cz"),
+                "imap_port": imap_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(993),
+                "imap_tls": imap_cfg.get("tls").and_then(|v| v.as_str()).unwrap_or(""),
+                "smtp_host": smtp_cfg.get("host").and_then(|v| v.as_str()).unwrap_or("smtp.seznam.cz"),
+                "smtp_port": smtp_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(465),
+                "smtp_tls": smtp_cfg.get("tls").and_then(|v| v.as_str()).unwrap_or(""),
+                "username": imap_cfg.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+            });
+            let _ = core.execute(CommandDto {
+                command_type: "account.create".to_string(),
+                params,
+            });
+        }
+        Ok(())
     }
 
-    /// Delete account and clean up database, storage, passwords and core state.
+    /// Delete account and clean up database, credentials (OS store, via core) and core state.
     pub fn delete_account(&self, py: Python<'_>, account_id: String) -> PyResult<bool> {
         let acc_id = account_id.trim().to_string();
         let db_opt = self.database.clone();
 
-        // 1. Delete from SQLite database (including account_passwords)
+        // 1. Delete from SQLite database
         py.allow_threads(|| {
             if let Ok(guard) = db_opt.lock() {
                 if let Some(ref db) = *guard {
                     let _ = db.delete_account(&acc_id);
-                    let _ = db.delete_password(&acc_id);
                 }
             }
         });
@@ -204,85 +258,34 @@ impl EasyMailCorePy {
         self.delete_account(py, account_id)
     }
 
-    /// Retrieve the stored password for an account by id or lowercase email.
-    pub fn get_account_password(&self, account_id_or_email: &str) -> Option<String> {
+    /// Whether a credential is stored for the account (by id or e-mail).
+    /// The secret itself never crosses the FFI boundary (§3.1, §5.2).
+    pub fn has_account_credential(&self, account_id_or_email: &str) -> bool {
         let trimmed = account_id_or_email.trim();
         if trimmed.is_empty() {
-            return None;
+            return false;
         }
-
-        // 1. Check persistent SQLite database directly
+        let mut email = trimmed.to_string();
         if let Ok(guard) = self.database.lock() {
             if let Some(ref db) = *guard {
-                if let Some(pwd) = db.get_password(trimmed) {
-                    if !pwd.is_empty() {
-                        return Some(pwd);
-                    }
-                }
                 if let Ok(Some(acc)) = db.accounts().get_by_id(trimmed) {
-                    if !acc.password.is_empty() {
-                        return Some(acc.password);
-                    }
+                    email = acc.email_address;
                 }
             }
         }
-
-        let secret_store = create_default_secret_store();
-
-        // 2. Check secret store by id
-        let key_id = account_credential_key(trimmed);
-        if let Ok(Some(bytes)) = secret_store.retrieve(&key_id) {
-            let pwd = String::from_utf8_lossy(&bytes).to_string();
-            if !pwd.is_empty() {
-                return Some(pwd);
-            }
-        }
-
-        // 3. Check secret store by lowercase email
-        let lower = trimmed.to_ascii_lowercase();
-        let key_email = account_credential_key(&lower);
-        if let Ok(Some(bytes)) = secret_store.retrieve(&key_email) {
-            let pwd = String::from_utf8_lossy(&bytes).to_string();
-            if !pwd.is_empty() {
-                return Some(pwd);
-            }
-        }
-
-        // 4. Check via inner core
-        if let Ok(core) = self.inner.lock() {
-            if let Some(pwd) = core.get_account_password(trimmed) {
-                return Some(pwd);
-            }
-        }
-
-        None
+        let store = create_default_secret_store();
+        account_has_credential(store.as_ref(), trimmed, &email)
     }
 
     #[pyo3(signature = (command_type, params_json = None))]
     fn execute(&self, command_type: String, params_json: Option<String>) -> PyResult<String> {
         let mut params = parse_params(params_json.as_deref())?;
 
-        // Intercept password saving / account creation to persist password in SQLite
-        if command_type == "account.create" || command_type == "account.update" || command_type == "account.save_password" {
-            let pwd = params.get("password").and_then(|v| v.as_str()).unwrap_or("");
-            let acct_id = params.get("id").or_else(|| params.get("account_id")).and_then(|v| v.as_str()).unwrap_or("");
-            let email = params.get("email_address").or_else(|| params.get("email")).and_then(|v| v.as_str()).unwrap_or("");
-
-            if !pwd.is_empty() {
-                if let Ok(guard) = self.database.lock() {
-                    if let Some(ref db) = *guard {
-                        let _ = db.save_password(acct_id, email, pwd);
-                    }
-                }
-            }
-        }
-
         if command_type == "account.delete" || command_type == "account.remove" {
             let acct_id = params.get("id").or_else(|| params.get("account_id")).and_then(|v| v.as_str()).unwrap_or("");
             if !acct_id.is_empty() {
                 if let Ok(guard) = self.database.lock() {
                     if let Some(ref db) = *guard {
-                        let _ = db.delete_password(acct_id);
                         let _ = db.delete_account(acct_id);
                     }
                 }
@@ -481,10 +484,27 @@ impl EasyMailCorePy {
                             let _ = db.messages().save_body(&rec);
                         }
                     }
+                    if evt.event_type == "account.updated" {
+                        // Persist edited non-secret settings (servers, ports, TLS, name).
+                        let id = evt.payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Ok(Some(mut rec)) = db.accounts().get_by_id(id) {
+                            let text = |k: &str| evt.payload.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                            if let Some(v) = text("display_name") {
+                                rec.display_name = v;
+                            }
+                            if let Some(cfg) = evt.payload.get("imap_config") {
+                                rec.imap_config = cfg.to_string();
+                            }
+                            if let Some(cfg) = evt.payload.get("smtp_config") {
+                                rec.smtp_config = cfg.to_string();
+                            }
+                            rec.updated_at = chrono::Utc::now().to_rfc3339();
+                            let _ = db.accounts().update(&rec);
+                        }
+                    }
                     if evt.event_type == "account.created" {
                         let email = evt.payload.get("email_address").and_then(|v| v.as_str()).unwrap_or("");
                         let email_lower = email.to_ascii_lowercase();
-                        let pwd_val = evt.payload.get("password").and_then(|v| v.as_str()).unwrap_or("");
 
                         // Reuse existing account ID if this email already exists in DB
                         let mut existing_id = None;
@@ -516,18 +536,17 @@ impl EasyMailCorePy {
                             display_name: name.to_string(),
                             email_address: email.to_string(),
                             status: "active".to_string(),
-                            auth_method: "password".to_string(),
+                            auth_method: match evt.payload.get("auth_method").and_then(|v| v.as_str()) {
+                                Some("oauth2") => "oauth2".to_string(),
+                                _ => "password".to_string(),
+                            },
                             imap_config: imap_cfg_str,
                             smtp_config: smtp_cfg_str,
                             sync_preferences: "{}".to_string(),
-                            password: pwd_val.to_string(),
                             created_at: now.clone(),
                             updated_at: now,
                         };
                         let _ = db.accounts().create(&rec);
-                        if !pwd_val.is_empty() {
-                            let _ = db.save_password(&id, email, pwd_val);
-                        }
                     }
                 }
             }
@@ -544,6 +563,7 @@ impl EasyMailCorePy {
                 if let Some(ref db) = *guard {
                     if let Ok(records) = db.accounts().list() {
                         if !records.is_empty() {
+                            let store = create_default_secret_store();
                             let mut accs = Vec::new();
                             for r in records {
                                 let imap_cfg: serde_json::Value =
@@ -551,21 +571,16 @@ impl EasyMailCorePy {
                                 let smtp_cfg: serde_json::Value =
                                     serde_json::from_str(&r.smtp_config).unwrap_or(serde_json::json!({}));
 
-                                // Fetch password directly from SQLite if available
-                                let pwd = if !r.password.is_empty() {
-                                    r.password.clone()
-                                } else {
-                                    db.get_password(&r.id)
-                                        .or_else(|| db.get_password(&r.email_address))
-                                        .unwrap_or_default()
-                                };
+                                // Never return the secret; only whether one exists.
+                                let has_credential =
+                                    account_has_credential(store.as_ref(), &r.id, &r.email_address);
 
                                 accs.push(serde_json::json!({
                                     "id": r.id,
                                     "provider": r.provider,
                                     "display_name": r.display_name,
                                     "email_address": r.email_address,
-                                    "password": pwd,
+                                    "has_credential": has_credential,
                                     "status": r.status,
                                     "auth_method": r.auth_method,
                                     "imap_host": imap_cfg.get("host").and_then(|v| v.as_str()).unwrap_or(""),
@@ -574,6 +589,7 @@ impl EasyMailCorePy {
                                     "smtp_host": smtp_cfg.get("host").and_then(|v| v.as_str()).unwrap_or(""),
                                     "smtp_port": smtp_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(465),
                                     "smtp_tls": smtp_cfg.get("tls").and_then(|v| v.as_str()).unwrap_or("ssl_tls"),
+                                    "username": imap_cfg.get("username").and_then(|v| v.as_str()).unwrap_or(""),
                                 }));
                             }
                             return Ok(serde_json::to_string(&accs).unwrap_or_else(|_| "[]".to_string()));
@@ -892,4 +908,106 @@ fn easymail_python(m: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
     m.add_class::<EasyMailCorePy>()?;
     m.add_class::<EventEnvelopePy>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod storage_unlock_tests {
+    use super::*;
+    use easymail_crypto::{
+        write_legacy_secret_file_for_tests, InMemorySecretStore, MASTER_KEY_NAME,
+    };
+    use std::collections::HashMap;
+
+    struct ReadOnlyStore(InMemorySecretStore);
+    impl SecretStore for ReadOnlyStore {
+        fn store(&self, _: &str, _: &[u8]) -> Result<(), SecretStoreError> {
+            Err(SecretStoreError::new("STORAGE_LOCKED", "crypto.os_store_unavailable"))
+        }
+        fn retrieve(&self, k: &str) -> Result<Option<Vec<u8>>, SecretStoreError> {
+            self.0.retrieve(k)
+        }
+        fn delete(&self, _: &str) -> Result<(), SecretStoreError> {
+            Err(SecretStoreError::new("STORAGE_LOCKED", "crypto.os_store_unavailable"))
+        }
+    }
+
+    /// Build the on-disk state left by earlier revisions: XOR credentials file,
+    /// plaintext db.key and a database (migrations 0001+0002) with a password column.
+    fn legacy_fixture(dir: &Path) -> [u8; 32] {
+        let key = easymail_crypto::generate_database_key();
+        let mut entries = HashMap::new();
+        entries.insert(MASTER_KEY_NAME.to_string(), key.to_vec());
+        write_legacy_secret_file_for_tests(&dir.join("credentials.json"), &entries);
+        std::fs::write(dir.join("db.key"), key).unwrap();
+
+        let mut db = Database::open(&dir.join("easymail.db"), &key).unwrap();
+        db.apply_migrations(&easymail_storage::migrations::MIGRATIONS[..2]).unwrap();
+        db.connection()
+            .execute_batch(
+                "INSERT INTO accounts (id, provider, display_name, email_address, status,
+                     auth_method, imap_config, smtp_config, sync_preferences, password,
+                     created_at, updated_at)
+                 VALUES ('acc:jan@seznam.cz', 'seznam', 'Jan', 'Jan@seznam.cz', 'active',
+                     'password', '{}', '{}', '{}', 'legacy-secret', '2026-01-01', '2026-01-01');",
+            )
+            .unwrap();
+        key
+    }
+
+    #[test]
+    fn legacy_secrets_move_to_secret_store_and_database_drops_password_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = legacy_fixture(dir.path());
+        let store = InMemorySecretStore::new();
+
+        let db = open_encrypted_storage_with(&store, dir.path(), &dir.path().join("easymail.db"))
+            .unwrap();
+
+        assert_eq!(store.retrieve(MASTER_KEY_NAME).unwrap(), Some(key.to_vec()));
+        for k in ["acc:jan@seznam.cz", "jan@seznam.cz"] {
+            assert_eq!(
+                store.retrieve(&account_credential_key(k)).unwrap(),
+                Some(b"legacy-secret".to_vec()),
+                "credential for {k}"
+            );
+        }
+        assert!(!dir.path().join("credentials.json").exists());
+        assert!(!dir.path().join("db.key").exists());
+        assert_eq!(db.get_applied_versions().unwrap(), vec![1, 2, 3]);
+        assert!(db.legacy_account_passwords().unwrap().is_empty());
+        assert_eq!(db.accounts().list().unwrap().len(), 1);
+        drop(db);
+
+        // Second start: everything comes from the secret store only.
+        let db = open_encrypted_storage_with(&store, dir.path(), &dir.path().join("easymail.db"))
+            .unwrap();
+        assert_eq!(db.accounts().list().unwrap().len(), 1);
+        assert!(account_has_credential(&store, "acc:jan@seznam.cz", "Jan@seznam.cz"));
+    }
+
+    #[test]
+    fn unavailable_secret_store_fails_safely_and_keeps_legacy_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        legacy_fixture(dir.path());
+        let store = ReadOnlyStore(InMemorySecretStore::new());
+
+        let err = open_encrypted_storage_with(&store, dir.path(), &dir.path().join("easymail.db"))
+            .err()
+            .expect("must fail");
+        assert_eq!(err.code, "STORAGE_LOCKED");
+        assert!(dir.path().join("credentials.json").exists());
+        assert!(dir.path().join("db.key").exists());
+    }
+
+    #[test]
+    fn fresh_install_creates_key_in_store_and_writes_no_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = InMemorySecretStore::new();
+        let db = open_encrypted_storage_with(&store, dir.path(), &dir.path().join("easymail.db"))
+            .unwrap();
+        assert_eq!(db.get_applied_versions().unwrap(), vec![1, 2, 3]);
+        assert!(store.retrieve(MASTER_KEY_NAME).unwrap().is_some());
+        assert!(!dir.path().join("db.key").exists());
+        assert!(!dir.path().join("credentials.json").exists());
+    }
 }

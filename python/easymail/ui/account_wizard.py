@@ -4,7 +4,8 @@ Field order and requirements (§27.1):
   1. Jméno (Display name - optional)
   2. E-mailová adresa (Email address - validated address parser)
   3. Poskytovatel / Typ ověření (Provider profile: Seznam.cz, Vlastní IMAP/SMTP)
-  4. Heslo (Password - cleared from field memory after handoff)
+  4. Heslo (Password - handed to the Rust core once, which stores it only in the
+     OS credential store; it is never written to files or read back into Python)
   5. Tlačítko Otestovat a připojit / Uložit
 
 Accessibility:
@@ -33,10 +34,25 @@ SEZNAM_CONFIG = {
 }
 
 
+#: Keys that must never be written to UI session files (§5.4, §16).
+SECRET_KEYS = ("password", "credential", "token", "refresh_token", "access_token")
+
+
+def strip_secrets(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of ``data`` without any secret fields."""
+    return {k: v for k, v in data.items() if k not in SECRET_KEYS}
+
+
 def get_gui_session_path() -> pathlib.Path:
-    """Return path to gui_session.json in LOCALAPPDATA or user home."""
+    """Return path to gui_session.json in the EasyMail data directory.
+
+    Honors ``EASYMAIL_DATA_DIR`` (same as the Rust core) so tests stay isolated.
+    """
+    custom = os.environ.get("EASYMAIL_DATA_DIR")
     appdata = os.environ.get("LOCALAPPDATA")
-    if appdata:
+    if custom:
+        base_dir = pathlib.Path(custom)
+    elif appdata:
         base_dir = pathlib.Path(appdata) / "EasyMail"
     else:
         home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or "."
@@ -46,13 +62,12 @@ def get_gui_session_path() -> pathlib.Path:
 
 
 def save_gui_session(credentials: Dict[str, Any]) -> None:
-    """Save active account credentials dictionary to gui_session.json."""
+    """Save non-secret account session data to gui_session.json (never passwords)."""
     try:
         path = get_gui_session_path()
         payload = {
             "account_id": credentials.get("id") or credentials.get("account_id", ""),
             "email": credentials.get("email_address") or credentials.get("email", ""),
-            "password": credentials.get("password", ""),
             "imap_host": credentials.get("imap_host", ""),
             "imap_port": credentials.get("imap_port", 993),
             "smtp_host": credentials.get("smtp_host", ""),
@@ -85,6 +100,92 @@ def is_valid_email(address: str) -> bool:
     return bool(re.match(pattern, address.strip()))
 
 
+#: Provider choices in the wizard: (key, Czech label). Order is significant.
+PROVIDER_CHOICES = [
+    ("seznam", "Seznam.cz (heslo pro poštovní aplikace, automatické nastavení)"),
+    ("google", "Gmail nebo Google Workspace (přihlášení přes Google v prohlížeči)"),
+    ("microsoft", "Outlook.com nebo Microsoft 365 (přihlášení přes Microsoft v prohlížeči)"),
+    ("custom", "Jiný poskytovatel (vlastní nastavení)"),
+]
+
+#: Providers that use OAuth2 only — never a password (§1, §27.6).
+OAUTH_PROVIDERS = ("google", "microsoft")
+
+_SEZNAM_DOMAINS = ("seznam.cz", "email.cz", "post.cz", "spoluzaci.cz", "stream.cz")
+_GOOGLE_DOMAINS = ("gmail.com", "googlemail.com")
+_MICROSOFT_DOMAINS = ("outlook.com", "outlook.cz", "hotmail.com", "hotmail.cz", "live.com", "live.cz", "msn.com")
+
+
+def suggest_provider(email: str) -> Optional[str]:
+    """Local preliminary recognition of known consumer domains (§27.6 step 2).
+
+    Only a suggestion: custom domains may run on Google Workspace or Microsoft 365.
+    """
+    domain = email.strip().lower().rpartition("@")[2]
+    if domain in _SEZNAM_DOMAINS:
+        return "seznam"
+    if domain in _GOOGLE_DOMAINS:
+        return "google"
+    if domain in _MICROSOFT_DOMAINS:
+        return "microsoft"
+    return None
+
+
+#: Transport security choices for manual setup. There is no unencrypted option (§1, §8).
+SECURITY_CHOICES = [("ssl_tls", "SSL/TLS"), ("starttls", "STARTTLS")]
+DEFAULT_PORTS = {"imap": {"ssl_tls": 993, "starttls": 143}, "smtp": {"ssl_tls": 465, "starttls": 587}}
+
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+
+
+def is_valid_hostname(host: str) -> bool:
+    """Plain host name or IPv4 address — no scheme, port, path or spaces."""
+    return bool(_HOSTNAME_RE.match(host.strip()))
+
+
+#: Czech explanations for connection test failures, keyed by message key (§3.5).
+TEST_FAILURE_MESSAGES = {
+    "account.invalid_server_settings": "Vyplňte adresy a porty příchozího i odchozího serveru.",
+    "account.no_password": "Zadejte heslo k účtu, aby bylo možné spojení otestovat.",
+    "imap.connect_failed": "Nelze se připojit k příchozímu serveru. Zkontrolujte jeho adresu a port.",
+    "imap.connect_timeout": "Příchozí server neodpověděl včas. Zkontrolujte adresu, port a připojení k internetu.",
+    "imap.tls_handshake_failed": (
+        "Zabezpečené spojení s příchozím serverem se nepodařilo navázat nebo jeho certifikát "
+        "není důvěryhodný. Zkontrolujte port a typ zabezpečení."
+    ),
+    "imap.starttls_unsupported": "Příchozí server nepodporuje STARTTLS. Zvolte SSL/TLS (obvykle port 993).",
+    "imap.auth_rejected": "Příchozí server odmítl e-mailovou adresu nebo heslo.",
+    "imap.greeting_failed": "Příchozí server neodpověděl jako server IMAP. Zkontrolujte port.",
+    "imap.server_not_ready": "Příchozí server neodpověděl jako server IMAP. Zkontrolujte port.",
+    "smtp.resolve_failed": "Adresu odchozího serveru se nepodařilo najít. Zkontrolujte ji.",
+    "smtp.connect_failed": "Nelze se připojit k odchozímu serveru. Zkontrolujte jeho adresu a port.",
+    "smtp.tls_handshake_failed": (
+        "Zabezpečené spojení s odchozím serverem se nepodařilo navázat nebo jeho certifikát "
+        "není důvěryhodný. Zkontrolujte port a typ zabezpečení."
+    ),
+    "smtp.starttls_unsupported": "Odchozí server nepodporuje STARTTLS. Zvolte SSL/TLS (obvykle port 465).",
+    "smtp.starttls_failed": "Odchozí server nedokázal zahájit STARTTLS. Zvolte SSL/TLS (obvykle port 465).",
+    "smtp.auth_rejected": "Odchozí server odmítl e-mailovou adresu nebo heslo.",
+    "smtp.greeting_failed": "Odchozí server neodpověděl jako server SMTP. Zkontrolujte port.",
+    "smtp.server_not_ready": "Odchozí server neodpověděl jako server SMTP. Zkontrolujte port.",
+}
+
+
+def describe_test_failure(payload: Dict[str, Any]) -> str:
+    key = str(payload.get("message_key") or "")
+    stage = str(payload.get("stage") or "")
+    if key in TEST_FAILURE_MESSAGES:
+        return TEST_FAILURE_MESSAGES[key]
+    if stage == "imap":
+        return "Test příchozího serveru (IMAP) selhal. Zkontrolujte nastavení."
+    if stage == "smtp":
+        return "Test odchozího serveru (SMTP) selhal. Zkontrolujte nastavení."
+    return "Test spojení se nezdařil."
+
+
 def deterministic_account_id(email: str) -> str:
     """Compute deterministic account ID from lowercase email."""
     return f"acc:{email.strip().lower()}"
@@ -109,7 +210,12 @@ class AddAccountDialog(wx.Dialog):
         self.core = core
         self.account_to_edit = account_to_edit
         self.account_data: Optional[Dict[str, Any]] = None
-        self._existing_password: str = ""
+        self._has_stored_credential: bool = False
+        self._provider_chosen_by_user: bool = False
+        self._prefilling: bool = False
+        self._test_request_id: Optional[str] = None
+        self._pending_account: Optional[Dict[str, Any]] = None
+        self.router: Optional[Any] = None
 
         self.SetName(title)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
@@ -124,7 +230,8 @@ class AddAccountDialog(wx.Dialog):
 
         lbl_info = wx.StaticText(
             self,
-            label="Zadejte své přihlašovací údaje k e-mailové schránce.\n"
+            label="Zadejte svou e-mailovou adresu a vyberte poskytovatele.\n"
+                  "Gmail a Microsoft 365 se přihlašují bezpečně v prohlížeči, bez hesla v EasyMail.\n"
                   "Pro Seznam.cz doporučujeme použít vygenerované Heslo pro poštovní aplikace.",
         )
         lbl_info.SetName("Pokyny k nastavení účtu")
@@ -150,30 +257,84 @@ class AddAccountDialog(wx.Dialog):
         form_sizer.Add(lbl_email, 0, wx.ALIGN_CENTER_VERTICAL)
         form_sizer.Add(self.txt_email, 1, wx.EXPAND)
 
-        # 3. Provider selection
-        lbl_provider = wx.StaticText(self, label="Poskytovatel:")
-        self.choice_provider = wx.Choice(
-            self,
-            choices=[
-                "Seznam.cz (automatické nastavení)",
-                "Jiný poskytovatel (vlastní nastavení)",
-            ],
-        )
+        # 3. Provider / authentication method (§27.1, §27.6)
+        lbl_provider = wx.StaticText(self, label="Poskytovatel a způsob přihlášení:")
+        self.choice_provider = wx.Choice(self, choices=[label for _k, label in PROVIDER_CHOICES])
         self.choice_provider.SetSelection(0)
-        self.choice_provider.SetName("Výběr poskytovatele")
+        self.choice_provider.SetName("Výběr poskytovatele a způsobu přihlášení")
+        self.choice_provider.Bind(wx.EVT_CHOICE, self._on_provider_chosen)
         form_sizer.Add(lbl_provider, 0, wx.ALIGN_CENTER_VERTICAL)
         form_sizer.Add(self.choice_provider, 1, wx.EXPAND)
 
-        # 4. Password / App password
+        # 4. Password only where the method safely supports it (§27.1 step 4)
         pwd_label = "Heslo aplikace:" if self.account_to_edit else "Heslo aplikace (*):"
-        lbl_pwd = wx.StaticText(self, label=pwd_label)
+        self.lbl_pwd = wx.StaticText(self, label=pwd_label)
         self.txt_pwd = wx.TextCtrl(self, style=wx.TE_PASSWORD)
         self.txt_pwd.SetName("Heslo nebo heslo aplikace")
         self.txt_pwd.SetHelpText("Zadejte heslo k účtu nebo heslo pro poštovní aplikace ze Seznam.cz.")
-        form_sizer.Add(lbl_pwd, 0, wx.ALIGN_CENTER_VERTICAL)
+        form_sizer.Add(self.lbl_pwd, 0, wx.ALIGN_CENTER_VERTICAL)
         form_sizer.Add(self.txt_pwd, 1, wx.EXPAND)
 
-        main_sizer.Add(form_sizer, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        main_sizer.Add(form_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+        # 5. Manual server settings (§8): host, port and TLS mode per server.
+        self.box_servers = wx.StaticBoxSizer(wx.VERTICAL, self, "Ruční nastavení serverů")
+        server_grid = wx.FlexGridSizer(cols=2, vgap=8, hgap=10)
+        server_grid.AddGrowableCol(1, 1)
+        self._server_controls = []
+
+        def add_row(label: str, ctrl: wx.Window, name: str, help_text: str) -> None:
+            lbl = wx.StaticText(self, label=label)
+            ctrl.SetName(name)
+            ctrl.SetHelpText(help_text)
+            server_grid.Add(lbl, 0, wx.ALIGN_CENTER_VERTICAL)
+            server_grid.Add(ctrl, 1, wx.EXPAND)
+            self._server_controls.extend([lbl, ctrl])
+
+        self.txt_imap_host = wx.TextCtrl(self)
+        add_row("Příchozí server IMAP:", self.txt_imap_host, "Adresa příchozího serveru IMAP",
+                "Například imap.vasedomena.cz, bez https:// a bez portu.")
+        self.spin_imap_port = wx.SpinCtrl(self, min=1, max=65535, initial=993)
+        add_row("Port IMAP:", self.spin_imap_port, "Port příchozího serveru IMAP",
+                "Obvykle 993 pro SSL/TLS nebo 143 pro STARTTLS.")
+        self.choice_imap_tls = wx.Choice(self, choices=[label for _k, label in SECURITY_CHOICES])
+        self.choice_imap_tls.SetSelection(0)
+        add_row("Zabezpečení IMAP:", self.choice_imap_tls, "Zabezpečení příchozího serveru IMAP",
+                "SSL/TLS nebo STARTTLS. Nešifrované připojení EasyMail nepodporuje.")
+        self.txt_smtp_host = wx.TextCtrl(self)
+        add_row("Odchozí server SMTP:", self.txt_smtp_host, "Adresa odchozího serveru SMTP",
+                "Například smtp.vasedomena.cz, bez https:// a bez portu.")
+        self.spin_smtp_port = wx.SpinCtrl(self, min=1, max=65535, initial=465)
+        add_row("Port SMTP:", self.spin_smtp_port, "Port odchozího serveru SMTP",
+                "Obvykle 465 pro SSL/TLS nebo 587 pro STARTTLS.")
+        self.choice_smtp_tls = wx.Choice(self, choices=[label for _k, label in SECURITY_CHOICES])
+        self.choice_smtp_tls.SetSelection(0)
+        add_row("Zabezpečení SMTP:", self.choice_smtp_tls, "Zabezpečení odchozího serveru SMTP",
+                "SSL/TLS nebo STARTTLS. Nešifrované připojení EasyMail nepodporuje.")
+        self.txt_username = wx.TextCtrl(self)
+        self.txt_username.SetHint("Ponechte prázdné, pokud je jménem e-mailová adresa")
+        add_row("Uživatelské jméno (volitelné):", self.txt_username,
+                "Uživatelské jméno pro příchozí i odchozí server",
+                "Vyplňte jen tehdy, když se k serveru nepřihlašujete e-mailovou adresou. "
+                "Prázdné pole znamená přihlášení e-mailovou adresou.")
+        self.choice_imap_tls.Bind(wx.EVT_CHOICE, lambda _e: self._on_security_changed("imap"))
+        self.choice_smtp_tls.Bind(wx.EVT_CHOICE, lambda _e: self._on_security_changed("smtp"))
+
+        self.lbl_servers_info = wx.StaticText(
+            self,
+            label="Bez vyplněného uživatelského jména se přihlašuje e-mailovou adresou. Před uložením "
+                  "EasyMail otestuje přihlášení k oběma serverům; heslo odešle až po ověření "
+                  "certifikátu serveru.",
+        )
+        self.lbl_servers_info.SetName("Informace k ručnímu nastavení serverů")
+        self.box_servers.Add(server_grid, 0, wx.EXPAND | wx.ALL, 6)
+        self.box_servers.Add(self.lbl_servers_info, 0, wx.ALL, 6)
+        self._server_controls.append(self.lbl_servers_info)
+        main_sizer.Add(self.box_servers, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+        self.lbl_provider_hint = wx.StaticText(self, label="")
+        self.lbl_provider_hint.SetName("Poznámka k výběru poskytovatele")
+        main_sizer.Add(self.lbl_provider_hint, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
 
         self.lbl_status = wx.StaticText(self, label="")
         self.lbl_status.SetName("Stav ověření účtu")
@@ -194,62 +355,263 @@ class AddAccountDialog(wx.Dialog):
         btn_sizer.Realize()
 
         self.btn_ok.Bind(wx.EVT_BUTTON, self._on_submit)
+        self.btn_cancel.Bind(wx.EVT_BUTTON, self._on_cancel)
 
         main_sizer.Add(btn_sizer, 0, wx.ALIGN_RIGHT | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
         self.SetSizer(main_sizer)
+        self._update_auth_controls()
+
+    # ------------------------------------------------------------ provider
+    def selected_provider(self) -> str:
+        idx = self.choice_provider.GetSelection()
+        return PROVIDER_CHOICES[idx][0] if 0 <= idx < len(PROVIDER_CHOICES) else "custom"
+
+    def _select_provider(self, key: str) -> None:
+        for idx, (k, _label) in enumerate(PROVIDER_CHOICES):
+            if k == key:
+                self.choice_provider.SetSelection(idx)
+                break
+        self._update_auth_controls()
+
+    def _on_provider_chosen(self, _event: wx.CommandEvent) -> None:
+        self._provider_chosen_by_user = True
+        self.lbl_provider_hint.SetLabel("")
+        self._update_auth_controls()
+
+    def _update_auth_controls(self) -> None:
+        """Hide the password for OAuth providers; never offer it as a substitute (§27.6)."""
+        is_oauth = self.selected_provider() in OAUTH_PROVIDERS
+        is_manual = self.selected_provider() == "custom"
+        self.lbl_pwd.Show(not is_oauth)
+        self.txt_pwd.Show(not is_oauth)
+        self.box_servers.GetStaticBox().Show(is_manual)
+        for ctrl in self._server_controls:
+            ctrl.Show(is_manual)
+        if is_oauth:
+            self.txt_pwd.Clear()
+            label = "Uložit změny" if (self.account_to_edit and self._has_stored_credential) \
+                else "Pokračovat k přihlášení v prohlížeči"
+        else:
+            label = "Uložit změny" if self.account_to_edit else "Otestovat a připojit"
+        self.btn_ok.SetLabel(label)
+        self.btn_ok.SetName(label)
+        self.Layout()
 
     def _prefill_data(self, data: Dict[str, Any]) -> None:
         self.txt_name.SetValue(data.get("display_name", ""))
         email = data.get("email_address", "")
+        self._prefilling = True
         self.txt_email.SetValue(email)
-        provider = data.get("provider", "seznam")
-        if provider == "seznam" or "@seznam.cz" in email or "@email.cz" in email or "@post.cz" in email:
-            self.choice_provider.SetSelection(0)
+        self._prefilling = False
+
+        # The stored password is never read back into the UI (§5.2). Leaving the
+        # field empty keeps the credential already held in the OS credential store.
+        self._has_stored_credential = self._account_has_credential(data)
+
+        provider = str(data.get("provider") or "").lower()
+        if data.get("auth_method") == "oauth2" and provider in OAUTH_PROVIDERS:
+            self._select_provider(provider)
+        elif provider == "seznam" or "@seznam.cz" in email or "@email.cz" in email or "@post.cz" in email:
+            self._select_provider("seznam")
         else:
-            self.choice_provider.SetSelection(1)
+            self._select_provider("custom")
+        self._provider_chosen_by_user = True
 
-        # Pre-fill password from data or core secret store / database
-        acct_id = str(data.get("id") or "")
-        pwd = data.get("password") or ""
-        if not pwd and self.core and hasattr(self.core, "get_account_password"):
-            try:
-                if acct_id:
-                    pwd = self.core.get_account_password(acct_id) or ""
-                if not pwd and email:
-                    pwd = self.core.get_account_password(email.strip().lower()) or ""
-            except Exception:
-                pwd = ""
+        if self.selected_provider() == "custom":
+            self._set_server_fields(data)
 
-        # Keyring fallback if needed
-        if not pwd:
+        if self._has_stored_credential and self.selected_provider() not in OAUTH_PROVIDERS:
+            self.txt_pwd.SetHint("Ponechte prázdné pro zachování uloženého hesla")
+            self.txt_pwd.SetHelpText(
+                "Heslo je uloženo v úložišti přihlašovacích údajů systému. "
+                "Ponechte pole prázdné, chcete-li ho zachovat, nebo zadejte nové heslo."
+            )
+
+    def _account_has_credential(self, data: Dict[str, Any]) -> bool:
+        if data.get("has_credential"):
+            return True
+        if not self.core or not hasattr(self.core, "has_account_credential"):
+            return False
+        for candidate in (str(data.get("id") or ""), str(data.get("email_address") or "").strip().lower()):
+            if not candidate:
+                continue
             try:
-                import keyring
-                if email:
-                    pwd = keyring.get_password("EasyMail", email.strip().lower()) or ""
-                if not pwd and acct_id:
-                    pwd = keyring.get_password("EasyMail", acct_id) or ""
+                if self.core.has_account_credential(candidate):
+                    return True
             except Exception:
                 pass
-
-        if pwd:
-            self._existing_password = pwd
-            self.txt_pwd.SetValue(pwd)
+        return False
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         if event.GetKeyCode() == wx.WXK_ESCAPE:
-            self.EndModal(wx.ID_CANCEL)
+            self._on_cancel(None)
         else:
             event.Skip()
 
-    def _on_email_changed(self, _event: wx.CommandEvent) -> None:
-        email = self.txt_email.GetValue().strip().lower()
-        if "@seznam.cz" in email or "@email.cz" in email or "@post.cz" in email:
-            self.choice_provider.SetSelection(0)
+    def _on_cancel(self, _event: Optional[wx.CommandEvent]) -> None:
+        """Escape/Zrušit: first cancels a running connection test, then closes."""
+        if self._test_request_id is not None:
+            try:
+                self.core.cancel(self._test_request_id)
+            except Exception:
+                pass
+            self._finish_test()
+            self.lbl_status.SetLabel("Test spojení byl zrušen. Účet nebyl uložen.")
+            return
+        self.EndModal(wx.ID_CANCEL)
 
-    def _on_submit(self, _event: wx.CommandEvent) -> None:
+    # ------------------------------------------------------- manual servers
+    @staticmethod
+    def _security_key(choice: wx.Choice) -> str:
+        idx = choice.GetSelection()
+        return SECURITY_CHOICES[idx][0] if 0 <= idx < len(SECURITY_CHOICES) else "ssl_tls"
+
+    @staticmethod
+    def _select_security(choice: wx.Choice, key: str) -> None:
+        for idx, (k, _label) in enumerate(SECURITY_CHOICES):
+            if k == key:
+                choice.SetSelection(idx)
+                return
+        choice.SetSelection(0)
+
+    def _on_security_changed(self, kind: str) -> None:
+        """Switch the port to the new mode's default if it still had the old default."""
+        choice = self.choice_imap_tls if kind == "imap" else self.choice_smtp_tls
+        spin = self.spin_imap_port if kind == "imap" else self.spin_smtp_port
+        if spin.GetValue() in DEFAULT_PORTS[kind].values():
+            spin.SetValue(DEFAULT_PORTS[kind][self._security_key(choice)])
+
+    def _set_server_fields(self, data: Dict[str, Any]) -> None:
+        self.txt_username.SetValue(str(data.get("username") or ""))
+        self.txt_imap_host.SetValue(str(data.get("imap_host") or ""))
+        self.txt_smtp_host.SetValue(str(data.get("smtp_host") or ""))
+        try:
+            self.spin_imap_port.SetValue(int(data.get("imap_port") or 993))
+            self.spin_smtp_port.SetValue(int(data.get("smtp_port") or 465))
+        except (TypeError, ValueError):
+            pass
+        imap_tls = str(data.get("imap_tls") or "")
+        smtp_tls = str(data.get("smtp_tls") or "")
+        self._select_security(self.choice_imap_tls,
+                              imap_tls or ("starttls" if self.spin_imap_port.GetValue() == 143 else "ssl_tls"))
+        self._select_security(self.choice_smtp_tls,
+                              smtp_tls or ("starttls" if self.spin_smtp_port.GetValue() == 587 else "ssl_tls"))
+
+    def _manual_settings(self) -> Optional[Dict[str, Any]]:
+        """Validated manual server settings, or None after announcing the problem."""
+        imap_host = self.txt_imap_host.GetValue().strip()
+        smtp_host = self.txt_smtp_host.GetValue().strip()
+        for host, ctrl, what in ((imap_host, self.txt_imap_host, "příchozího serveru IMAP"),
+                                 (smtp_host, self.txt_smtp_host, "odchozího serveru SMTP")):
+            if not is_valid_hostname(host):
+                self.lbl_status.SetLabel(
+                    f"Chyba: Zadejte platnou adresu {what}, například mail.vasedomena.cz "
+                    f"(bez https:// a bez portu)."
+                )
+                ctrl.SetFocus()
+                wx.Bell()
+                return None
+        username = self.txt_username.GetValue().strip()
+        if len(username) > 320 or any(ord(c) < 32 for c in username):
+            self.lbl_status.SetLabel("Chyba: Uživatelské jméno obsahuje nepovolené znaky nebo je příliš dlouhé.")
+            self.txt_username.SetFocus()
+            wx.Bell()
+            return None
+        return {
+            "username": username,
+            "imap_host": imap_host,
+            "imap_port": self.spin_imap_port.GetValue(),
+            "imap_tls": self._security_key(self.choice_imap_tls),
+            "smtp_host": smtp_host,
+            "smtp_port": self.spin_smtp_port.GetValue(),
+            "smtp_tls": self._security_key(self.choice_smtp_tls),
+        }
+
+    # ------------------------------------------------------ connection test
+    def _router(self) -> Optional[Any]:
+        if self.router is None:
+            from easymail.ui.oauth_dialog import find_event_router
+            self.router = find_event_router(self.GetParent())
+        return self.router
+
+    def _start_connection_test(self, account: Dict[str, Any], password: str) -> None:
+        if self._test_request_id is not None:
+            return  # one test at a time; prevents duplicate submission (§27.1)
+        router = self._router()
+        if router is None:
+            self.lbl_status.SetLabel("Spojení teď nelze otestovat. Účet nebyl uložen.")
+            return
+        params = {k: account[k] for k in ("id", "email_address", "username", "imap_host", "imap_port",
+                                          "imap_tls", "smtp_host", "smtp_port", "smtp_tls")}
+        if password:
+            params["password"] = password
+        try:
+            self._test_request_id = self.core.execute("account.test", json.dumps(params))
+        except Exception:
+            self._test_request_id = None
+            self.lbl_status.SetLabel("Test spojení se nepodařilo spustit. Účet nebyl uložen.")
+            return
+        self._pending_account = dict(account, **({"password": password} if password else {}))
+        router.add_request_listener(self._test_request_id, self.on_test_event)
+        self.btn_ok.Disable()
+        self.lbl_status.SetLabel(
+            "Testuji přihlášení k příchozímu a odchozímu serveru… Test můžete zrušit klávesou Escape."
+        )
+
+    def _finish_test(self) -> None:
+        if self._test_request_id is not None and self._router() is not None:
+            self._router().remove_request_listener(self._test_request_id)
+        self._test_request_id = None
+        self.btn_ok.Enable()
+
+    def on_test_event(self, event_type: str, payload: Dict[str, Any]) -> None:
+        """Result of the correlated `account.test` request (GUI thread)."""
+        pending = self._pending_account
+        self._finish_test()
+        if event_type == "account.test_ok" and pending is not None:
+            self._pending_account = None
+            self.account_data = pending
+            save_gui_session(strip_secrets(pending))
+            self.txt_pwd.Clear()
+            self.lbl_status.SetLabel("Test spojení proběhl úspěšně. Účet se ukládá.")
+            self.EndModal(wx.ID_OK)
+            return
+        if event_type == "command.cancelled":
+            self.lbl_status.SetLabel("Test spojení byl zrušen. Účet nebyl uložen.")
+            return
+        self.lbl_status.SetLabel("Chyba: " + describe_test_failure(payload) + " Účet nebyl uložen.")
+        self.btn_ok.SetFocus()
+
+    def _on_email_changed(self, _event: wx.CommandEvent) -> None:
+        """Suggest a provider from well-known domains — a suggestion, not proof (§27.6)."""
+        if getattr(self, "_prefilling", False) or getattr(self, "_provider_chosen_by_user", False):
+            return
+        suggestion = suggest_provider(self.txt_email.GetValue())
+        if suggestion:
+            self._select_provider(suggestion)
+            self.lbl_provider_hint.SetLabel(
+                "Poskytovatel byl navržen podle adresy. Pokud vaše schránka běží jinde "
+                "(např. firemní doména na Microsoft 365 nebo Google Workspace), vyberte ho ručně."
+            )
+
+    # -------------------------------------------------------------- submit
+    def _run_oauth(self, provider: str, email: str) -> Optional[Dict[str, Any]]:
+        """Open the OAuth dialog; return the non-secret grant payload or None."""
+        from easymail.ui.oauth_dialog import OAuthDialog
+
+        account_id = self.account_to_edit.get("id") if self.account_to_edit else None
+        dlg = OAuthDialog(self, core=self.core, provider=provider, email_hint=email,
+                          account_id=account_id)
+        try:
+            ok = dlg.ShowModal() == wx.ID_OK
+            return dlg.result if ok else None
+        finally:
+            dlg.Destroy()
+
+    def _on_submit(self, _event: Optional[wx.CommandEvent]) -> None:
         name = self.txt_name.GetValue().strip()
         email = self.txt_email.GetValue().strip()
-        pwd = self.txt_pwd.GetValue()
+        provider = self.selected_provider()
 
         if not email or not is_valid_email(email):
             self.lbl_status.SetLabel("Chyba: Zadejte platnou e-mailovou adresu.")
@@ -257,27 +619,27 @@ class AddAccountDialog(wx.Dialog):
             wx.Bell()
             return
 
-        # If editing and user left password field empty, keep the existing saved password
-        if not pwd and self.account_to_edit and self._existing_password:
-            pwd = self._existing_password
+        if provider in OAUTH_PROVIDERS:
+            self._submit_oauth(provider, name, email)
+            return
 
-        if not pwd:
+        pwd = self.txt_pwd.GetValue()
+        # Editing with an empty field keeps the credential already in the OS store.
+        keep_stored = not pwd and bool(self.account_to_edit) and self._has_stored_credential
+
+        if not pwd and not keep_stored:
             self.lbl_status.SetLabel("Chyba: Zadejte heslo k účtu.")
             self.txt_pwd.SetFocus()
             wx.Bell()
             return
 
-        is_seznam = self.choice_provider.GetSelection() == 0
-        cfg = SEZNAM_CONFIG if is_seznam else {
-            "provider": "custom",
-            "imap_host": "",
-            "imap_port": 993,
-            "imap_tls": "ssl_tls",
-            "smtp_host": "",
-            "smtp_port": 465,
-            "smtp_tls": "ssl_tls",
-            "auth_method": "password",
-        }
+        if provider == "seznam":
+            cfg = SEZNAM_CONFIG
+        else:
+            manual = self._manual_settings()
+            if manual is None:
+                return
+            cfg = dict(manual, provider="custom", auth_method="password")
 
         account_id = (
             self.account_to_edit.get("id")
@@ -289,7 +651,6 @@ class AddAccountDialog(wx.Dialog):
             "id": account_id,
             "display_name": name if name else email,
             "email_address": email,
-            "password": pwd,
             "provider": cfg["provider"],
             "imap_host": cfg["imap_host"],
             "imap_port": cfg["imap_port"],
@@ -298,10 +659,59 @@ class AddAccountDialog(wx.Dialog):
             "smtp_port": cfg["smtp_port"],
             "smtp_tls": cfg["smtp_tls"],
             "auth_method": cfg["auth_method"],
+            # Optional login name (manual setup); empty = the e-mail address.
+            "username": cfg.get("username", ""),
         }
 
-        # Save credentials to gui_session.json for guaranteed auto-login on startup
-        save_gui_session(self.account_data)
+        if provider == "custom" and self.core:
+            # Manual setup is saved only after a successful incoming+outgoing test (§8, §27.1).
+            account = self.account_data
+            self.account_data = None
+            self._start_connection_test(account, pwd)
+            return
+
+        # The password is handed to the core exactly once (account.create/update),
+        # which stores it in the OS credential store. It is not kept in session files.
+        if pwd:
+            self.account_data["password"] = pwd
+        save_gui_session(strip_secrets(self.account_data))
 
         self.txt_pwd.Clear()
+        self.EndModal(wx.ID_OK)
+
+    def _submit_oauth(self, provider: str, name: str, email: str) -> None:
+        """OAuth path: sign in via the browser; no password is ever collected."""
+        editing = bool(self.account_to_edit)
+        if editing and self._has_stored_credential:
+            base = dict(self.account_to_edit or {})
+            base.update({"display_name": name or email, "provider": provider, "auth_method": "oauth2"})
+            self.account_data = strip_secrets(base)
+            save_gui_session(self.account_data)
+            self.EndModal(wx.ID_OK)
+            return
+
+        self.lbl_status.SetLabel("Otevírám dialog přihlášení přes prohlížeč…")
+        grant = self._run_oauth(provider, email)
+        if not grant:
+            # Specific cause was shown in the OAuth dialog; no password fallback (§27.6).
+            self.lbl_status.SetLabel("Přihlášení nebylo dokončeno. Účet nebyl přidán.")
+            self.btn_ok.SetFocus()
+            return
+
+        settings = grant.get("settings") or {}
+        authorized_email = grant.get("email_address") or email
+        self.account_data = {
+            "id": grant.get("account_id") or deterministic_account_id(authorized_email),
+            "display_name": name if name else authorized_email,
+            "email_address": authorized_email,
+            "provider": provider,
+            "auth_method": "oauth2",
+            "imap_host": settings.get("imap_host", ""),
+            "imap_port": settings.get("imap_port", 993),
+            "imap_tls": settings.get("imap_tls", "ssl_tls"),
+            "smtp_host": settings.get("smtp_host", ""),
+            "smtp_port": settings.get("smtp_port", 465),
+            "smtp_tls": settings.get("smtp_tls", "ssl_tls"),
+        }
+        save_gui_session(self.account_data)
         self.EndModal(wx.ID_OK)

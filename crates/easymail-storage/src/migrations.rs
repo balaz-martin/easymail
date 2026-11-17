@@ -191,9 +191,16 @@ CREATE INDEX IF NOT EXISTS idx_rules_execution_order ON rules(execution_order AS
 CREATE INDEX IF NOT EXISTS idx_messages_folder_uid ON messages(folder_id, uid DESC);
 ";
 
-/// Migration 0003: Add password column to accounts if it was missing in earlier revisions.
-pub const MIGRATION_0003_PASSWORD_COLUMN_DDL: &str = "
-ALTER TABLE accounts ADD COLUMN password TEXT NOT NULL DEFAULT '';
+/// Migration 0003: remove credential storage from the database (§5.2, §8).
+///
+/// Earlier revisions kept account passwords in `accounts.password` and an
+/// ad-hoc `account_passwords` table. Callers MUST move those secrets into the
+/// OS credential store (`Database::legacy_account_passwords`) before applying
+/// this migration.
+pub const MIGRATION_0003_REMOVE_PASSWORDS_DDL: &str = "
+ALTER TABLE accounts DROP COLUMN password;
+DROP INDEX IF EXISTS idx_account_passwords_email;
+DROP TABLE IF EXISTS account_passwords;
 ";
 
 /// One schema migration.
@@ -238,7 +245,15 @@ pub const MIGRATION_0002: Migration = Migration {
     ",
 };
 
-pub const MIGRATIONS: &[Migration] = &[MIGRATION_0001, MIGRATION_0002];
+pub const MIGRATION_0003: Migration = Migration {
+    id: "0003_remove_password_storage",
+    version: 3,
+    up: MIGRATION_0003_REMOVE_PASSWORDS_DDL,
+    // Secrets are not restored on downgrade; the column comes back empty.
+    down: "ALTER TABLE accounts ADD COLUMN password TEXT NOT NULL DEFAULT '';",
+};
+
+pub const MIGRATIONS: &[Migration] = &[MIGRATION_0001, MIGRATION_0002, MIGRATION_0003];
 
 pub fn validate_registry(migrations: &[Migration]) -> Result<(), String> {
     for pair in migrations.windows(2) {
@@ -355,8 +370,9 @@ mod tests {
     #[test]
     fn default_registry_is_valid() {
         validate_registry(MIGRATIONS).unwrap();
-        assert_eq!(MIGRATIONS.len(), 2);
+        assert_eq!(MIGRATIONS.len(), 3);
         assert_eq!(MIGRATIONS[0].version, 1);
         assert_eq!(MIGRATIONS[1].version, 2);
+        assert_eq!(MIGRATIONS[2].version, 3);
     }
 }

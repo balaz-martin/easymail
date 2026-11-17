@@ -5,6 +5,9 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 /// Account entity per specification section 4.1.
+///
+/// Credentials are never part of this record: passwords and tokens live only
+/// in the OS credential store (§5.2, §8).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountRecord {
     pub id: String,
@@ -16,8 +19,6 @@ pub struct AccountRecord {
     pub imap_config: String,
     pub smtp_config: String,
     pub sync_preferences: String,
-    #[serde(default)]
-    pub password: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -33,141 +34,71 @@ impl<'a> AccountRepository<'a> {
 
     /// Insert or update an account record into the database.
     pub fn create(&self, account: &AccountRecord) -> CoreResult<()> {
-        let has_pwd_col = self.has_password_column();
-        if has_pwd_col {
-            self.conn
-                .execute(
-                    "INSERT INTO accounts (
-                        id, provider, display_name, email_address, status,
-                        auth_method, imap_config, smtp_config, sync_preferences,
-                        password, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                    ON CONFLICT(id) DO UPDATE SET
-                        provider = excluded.provider,
-                        display_name = excluded.display_name,
-                        email_address = excluded.email_address,
-                        status = excluded.status,
-                        auth_method = excluded.auth_method,
-                        imap_config = excluded.imap_config,
-                        smtp_config = excluded.smtp_config,
-                        sync_preferences = excluded.sync_preferences,
-                        password = CASE WHEN excluded.password != '' THEN excluded.password ELSE accounts.password END,
-                        updated_at = excluded.updated_at;",
-                    params![
-                        account.id,
-                        account.provider,
-                        account.display_name,
-                        account.email_address,
-                        account.status,
-                        account.auth_method,
-                        account.imap_config,
-                        account.smtp_config,
-                        account.sync_preferences,
-                        account.password,
-                        account.created_at,
-                        account.updated_at,
-                    ],
-                )
-                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.insert_failed"))?;
-        } else {
-            self.conn
-                .execute(
-                    "INSERT INTO accounts (
-                        id, provider, display_name, email_address, status,
-                        auth_method, imap_config, smtp_config, sync_preferences,
-                        created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                    ON CONFLICT(id) DO UPDATE SET
-                        provider = excluded.provider,
-                        display_name = excluded.display_name,
-                        email_address = excluded.email_address,
-                        status = excluded.status,
-                        auth_method = excluded.auth_method,
-                        imap_config = excluded.imap_config,
-                        smtp_config = excluded.smtp_config,
-                        sync_preferences = excluded.sync_preferences,
-                        updated_at = excluded.updated_at;",
-                    params![
-                        account.id,
-                        account.provider,
-                        account.display_name,
-                        account.email_address,
-                        account.status,
-                        account.auth_method,
-                        account.imap_config,
-                        account.smtp_config,
-                        account.sync_preferences,
-                        account.created_at,
-                        account.updated_at,
-                    ],
-                )
-                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.insert_failed"))?;
-        }
+        self.conn
+            .execute(
+                "INSERT INTO accounts (
+                    id, provider, display_name, email_address, status,
+                    auth_method, imap_config, smtp_config, sync_preferences,
+                    created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                ON CONFLICT(id) DO UPDATE SET
+                    provider = excluded.provider,
+                    display_name = excluded.display_name,
+                    email_address = excluded.email_address,
+                    status = excluded.status,
+                    auth_method = excluded.auth_method,
+                    imap_config = excluded.imap_config,
+                    smtp_config = excluded.smtp_config,
+                    sync_preferences = excluded.sync_preferences,
+                    updated_at = excluded.updated_at;",
+                params![
+                    account.id,
+                    account.provider,
+                    account.display_name,
+                    account.email_address,
+                    account.status,
+                    account.auth_method,
+                    account.imap_config,
+                    account.smtp_config,
+                    account.sync_preferences,
+                    account.created_at,
+                    account.updated_at,
+                ],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.insert_failed"))?;
         Ok(())
     }
 
     /// Update an existing account record.
     pub fn update(&self, account: &AccountRecord) -> CoreResult<()> {
-        let has_pwd_col = self.has_password_column();
-        let updated = if has_pwd_col {
-            self.conn
-                .execute(
-                    "UPDATE accounts SET
-                        provider = ?2,
-                        display_name = ?3,
-                        email_address = ?4,
-                        status = ?5,
-                        auth_method = ?6,
-                        imap_config = ?7,
-                        smtp_config = ?8,
-                        sync_preferences = ?9,
-                        password = CASE WHEN ?10 != '' THEN ?10 ELSE password END,
-                        updated_at = ?11
-                     WHERE id = ?1;",
-                    params![
-                        account.id,
-                        account.provider,
-                        account.display_name,
-                        account.email_address,
-                        account.status,
-                        account.auth_method,
-                        account.imap_config,
-                        account.smtp_config,
-                        account.sync_preferences,
-                        account.password,
-                        account.updated_at,
-                    ],
-                )
-                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.update_failed"))?
-        } else {
-            self.conn
-                .execute(
-                    "UPDATE accounts SET
-                        provider = ?2,
-                        display_name = ?3,
-                        email_address = ?4,
-                        status = ?5,
-                        auth_method = ?6,
-                        imap_config = ?7,
-                        smtp_config = ?8,
-                        sync_preferences = ?9,
-                        updated_at = ?10
-                     WHERE id = ?1;",
-                    params![
-                        account.id,
-                        account.provider,
-                        account.display_name,
-                        account.email_address,
-                        account.status,
-                        account.auth_method,
-                        account.imap_config,
-                        account.smtp_config,
-                        account.sync_preferences,
-                        account.updated_at,
-                    ],
-                )
-                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.update_failed"))?
-        };
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE accounts SET
+                    provider = ?2,
+                    display_name = ?3,
+                    email_address = ?4,
+                    status = ?5,
+                    auth_method = ?6,
+                    imap_config = ?7,
+                    smtp_config = ?8,
+                    sync_preferences = ?9,
+                    updated_at = ?10
+                 WHERE id = ?1;",
+                params![
+                    account.id,
+                    account.provider,
+                    account.display_name,
+                    account.email_address,
+                    account.status,
+                    account.auth_method,
+                    account.imap_config,
+                    account.smtp_config,
+                    account.sync_preferences,
+                    account.updated_at,
+                ],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.update_failed"))?;
 
         if updated == 0 {
             return Err(CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"));
@@ -175,105 +106,60 @@ impl<'a> AccountRepository<'a> {
         Ok(())
     }
 
-    fn has_password_column(&self) -> bool {
-        let mut stmt = match self.conn.prepare("PRAGMA table_info(accounts);") {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        let rows = stmt.query_map([], |row| row.get::<_, String>(1));
-        if let Ok(iter) = rows {
-            for col in iter.flatten() {
-                if col.eq_ignore_ascii_case("password") {
-                    return true;
-                }
-            }
-        }
-        false
+    fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRecord> {
+        Ok(AccountRecord {
+            id: row.get(0)?,
+            provider: row.get(1)?,
+            display_name: row.get(2)?,
+            email_address: row.get(3)?,
+            status: row.get(4)?,
+            auth_method: row.get(5)?,
+            imap_config: row.get(6)?,
+            smtp_config: row.get(7)?,
+            sync_preferences: row.get(8)?,
+            created_at: row.get(9)?,
+            updated_at: row.get(10)?,
+        })
     }
 
     /// Retrieve an account by its unique ID.
     pub fn get_by_id(&self, id: &str) -> CoreResult<Option<AccountRecord>> {
-        let has_pwd = self.has_password_column();
-        let query = if has_pwd {
-            "SELECT id, provider, display_name, email_address, status,
-                    auth_method, imap_config, smtp_config, sync_preferences,
-                    password, created_at, updated_at
-             FROM accounts WHERE id = ?1;"
-        } else {
-            "SELECT id, provider, display_name, email_address, status,
-                    auth_method, imap_config, smtp_config, sync_preferences,
-                    '', created_at, updated_at
-             FROM accounts WHERE id = ?1;"
-        };
-
         let mut stmt = self
             .conn
-            .prepare(query)
+            .prepare(
+                "SELECT id, provider, display_name, email_address, status,
+                        auth_method, imap_config, smtp_config, sync_preferences,
+                        created_at, updated_at
+                 FROM accounts WHERE id = ?1;",
+            )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.query_failed"))?;
 
         let mut rows = stmt
-            .query(params![id])
+            .query_map(params![id], Self::map_row)
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.query_failed"))?;
 
-        if let Some(row) = rows.next().map_err(|_| {
-            CoreError::new_code(ErrorCode::StorageCorrupt, "account.read_failed")
-        })? {
-            Ok(Some(AccountRecord {
-                id: row.get(0).unwrap(),
-                provider: row.get(1).unwrap(),
-                display_name: row.get(2).unwrap(),
-                email_address: row.get(3).unwrap(),
-                status: row.get(4).unwrap(),
-                auth_method: row.get(5).unwrap(),
-                imap_config: row.get(6).unwrap(),
-                smtp_config: row.get(7).unwrap(),
-                sync_preferences: row.get(8).unwrap(),
-                password: row.get(9).unwrap_or_default(),
-                created_at: row.get(10).unwrap(),
-                updated_at: row.get(11).unwrap(),
-            }))
-        } else {
-            Ok(None)
+        match rows.next() {
+            Some(row) => row
+                .map(Some)
+                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.read_failed")),
+            None => Ok(None),
         }
     }
 
     /// List all registered accounts.
     pub fn list(&self) -> CoreResult<Vec<AccountRecord>> {
-        let has_pwd = self.has_password_column();
-        let query = if has_pwd {
-            "SELECT id, provider, display_name, email_address, status,
-                    auth_method, imap_config, smtp_config, sync_preferences,
-                    password, created_at, updated_at
-             FROM accounts ORDER BY created_at ASC;"
-        } else {
-            "SELECT id, provider, display_name, email_address, status,
-                    auth_method, imap_config, smtp_config, sync_preferences,
-                    '', created_at, updated_at
-             FROM accounts ORDER BY created_at ASC;"
-        };
-
         let mut stmt = self
             .conn
-            .prepare(query)
+            .prepare(
+                "SELECT id, provider, display_name, email_address, status,
+                        auth_method, imap_config, smtp_config, sync_preferences,
+                        created_at, updated_at
+                 FROM accounts ORDER BY created_at ASC;",
+            )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.query_failed"))?;
 
         let rows = stmt
-            .query_map([], |row| {
-                Ok(AccountRecord {
-                    id: row.get(0)?,
-                    provider: row.get(1)?,
-                    display_name: row.get(2)?,
-                    email_address: row.get(3)?,
-                    status: row.get(4)?,
-                    auth_method: row.get(5)?,
-                    imap_config: row.get(6)?,
-                    smtp_config: row.get(7)?,
-                    sync_preferences: row.get(8)?,
-                    password: row.get(9).unwrap_or_default(),
-                    created_at: row.get(10)?,
-                    updated_at: row.get(11)?,
-                })
-            })
+            .query_map([], Self::map_row)
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.query_failed"))?;
 
         let mut accounts = Vec::new();
@@ -326,7 +212,6 @@ mod tests {
             imap_config: r#"{"host":"imap.seznam.cz","port":993,"tls":"ssl_tls"}"#.to_string(),
             smtp_config: r#"{"host":"smtp.seznam.cz","port":465,"tls":"ssl_tls"}"#.to_string(),
             sync_preferences: r#"{"interval_minutes":10}"#.to_string(),
-            password: "SecretPassword".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -335,7 +220,6 @@ mod tests {
 
         let fetched = repo.get_by_id("acct-uuid-1").unwrap().expect("must exist");
         assert_eq!(fetched, acct);
-        assert_eq!(fetched.password, "SecretPassword");
 
         let list = repo.list().unwrap();
         assert_eq!(list.len(), 1);

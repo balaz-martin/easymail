@@ -40,6 +40,23 @@ pub struct StoredContact {
     pub notes: String,
 }
 
+/// A password found in legacy database storage (see `legacy_account_passwords`).
+pub struct LegacyAccountPassword {
+    pub account_id: String,
+    pub email_address: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for LegacyAccountPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the secret (§16, §17).
+        f.debug_struct("LegacyAccountPassword")
+            .field("account_id", &self.account_id)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
 /// A wrapper around an encrypted SQLCipher SQLite connection.
 pub struct Database {
     conn: Connection,
@@ -63,9 +80,6 @@ impl Database {
         db.configure_performance_pragmas()?;
         db.verify_encryption_and_fts5()?;
         db.init_schema_migrations_table()?;
-        db.init_account_passwords_table()?;
-        db.ensure_account_password_column()?;
-        db.init_contacts_table()?;
 
         Ok(db)
     }
@@ -80,9 +94,6 @@ impl Database {
         db.configure_performance_pragmas()?;
         db.verify_encryption_and_fts5()?;
         db.init_schema_migrations_table()?;
-        db.init_account_passwords_table()?;
-        db.ensure_account_password_column()?;
-        db.init_contacts_table()?;
 
         Ok(db)
     }
@@ -147,33 +158,38 @@ impl Database {
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.migration_init_failed"))
     }
 
-    /// Ensure the `account_passwords` table exists for reliable persistence across restarts.
-    pub fn init_account_passwords_table(&self) -> CoreResult<()> {
-        self.conn
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS account_passwords (
-                    account_id TEXT PRIMARY KEY,
-                    email TEXT,
-                    password TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_account_passwords_email ON account_passwords(email);",
-            )
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.passwords_init_failed"))
+    /// Compatibility no-op: the `contacts` table is owned by migration 0001
+    /// (§4.1, §5.6). Earlier revisions created a conflicting ad-hoc table here,
+    /// which made migration 0002 fail; see `apply_migrations` for the upgrade path.
+    pub fn init_contacts_table(&self) -> CoreResult<()> {
+        Ok(())
     }
 
-    /// Ensure the `contacts` table exists for storing address book records.
-    pub fn init_contacts_table(&self) -> CoreResult<()> {
-        self.conn
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS contacts (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    email TEXT NOT NULL UNIQUE,
-                    notes TEXT
-                );
-                CREATE INDEX IF NOT EXISTS idx_contacts_email ON contacts(email);",
-            )
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.contacts_init_failed"))
+    /// Return true when `table` has a column named `column`.
+    fn table_has_column(conn: &Connection, table: &str, column: &str) -> CoreResult<bool> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table});"))
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.query_failed"))?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.query_failed"))?;
+        for name in names.flatten() {
+            if name.eq_ignore_ascii_case(column) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Return true when a table with the given name exists.
+    fn table_exists(conn: &Connection, table: &str) -> CoreResult<bool> {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1;",
+            params![table],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.query_failed"))
     }
 
     /// Save or update a contact in the database.
@@ -189,12 +205,20 @@ impl Database {
 
         self.conn
             .execute(
-                "INSERT INTO contacts (id, name, email, notes)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(email) DO UPDATE SET
-                     name = excluded.name,
-                     notes = excluded.notes;",
-                params![clean_id, clean_name, clean_email, clean_notes],
+                "INSERT INTO contacts
+                     (id, email_address, display_name, source, user_notes, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'local', ?4, ?5, ?5)
+                 ON CONFLICT(email_address) DO UPDATE SET
+                     display_name = excluded.display_name,
+                     user_notes = excluded.user_notes,
+                     updated_at = excluded.updated_at;",
+                params![
+                    clean_id,
+                    clean_email,
+                    clean_name,
+                    clean_notes,
+                    chrono::Utc::now().to_rfc3339()
+                ],
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.save_failed"))?;
 
@@ -209,7 +233,7 @@ impl Database {
         let count = self
             .conn
             .execute(
-                "DELETE FROM contacts WHERE id = ?1 OR email = ?1 OR email = ?2;",
+                "DELETE FROM contacts WHERE id = ?1 OR lower(email_address) = ?2;",
                 params![trimmed, lower],
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.delete_failed"))?;
@@ -221,7 +245,10 @@ impl Database {
     pub fn list_contacts(&self) -> CoreResult<Vec<StoredContact>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, email, notes FROM contacts ORDER BY name ASC, email ASC;")
+            .prepare(
+                "SELECT id, display_name, email_address, user_notes FROM contacts
+                 ORDER BY display_name ASC, email_address ASC;",
+            )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.list_failed"))?;
 
         let rows = stmt
@@ -244,140 +271,74 @@ impl Database {
         Ok(list)
     }
 
-    /// Ensure the `password` column is present in `accounts` table.
-    pub fn ensure_account_password_column(&self) -> CoreResult<()> {
-        let has_pwd = {
-            let mut stmt = match self.conn.prepare("PRAGMA table_info(accounts);") {
-                Ok(s) => s,
-                Err(_) => return Ok(()),
-            };
-            let rows = stmt.query_map([], |row| row.get::<_, String>(1));
-            let mut found = false;
-            if let Ok(iter) = rows {
-                for col in iter.flatten() {
-                    if col.eq_ignore_ascii_case("password") {
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            found
-        };
-
-        if !has_pwd {
-            let _ = self.conn.execute_batch("ALTER TABLE accounts ADD COLUMN password TEXT NOT NULL DEFAULT '';");
+    /// Passwords left in the database by earlier revisions, one per account,
+    /// using the precedence those revisions applied (`accounts.password`
+    /// first, then `account_passwords` by id, then by email address).
+    ///
+    /// Used exactly once, before migration 0003 removes these columns, to move
+    /// the secrets into the OS credential store (§5.2). Returns an empty list
+    /// when the legacy storage no longer exists.
+    pub fn legacy_account_passwords(&self) -> CoreResult<Vec<LegacyAccountPassword>> {
+        if !Self::table_exists(&self.conn, "accounts")? {
+            return Ok(Vec::new());
         }
-        Ok(())
-    }
-
-    /// Save password associated with an account ID and optional email address.
-    /// Inserts or replaces in both `account_passwords` and `accounts` tables.
-    pub fn save_password(&self, key: &str, email: &str, password: &str) -> CoreResult<()> {
-        let trimmed_key = key.trim();
-        let trimmed_email = email.trim();
-        let trimmed_pwd = password.trim();
-
-        if trimmed_pwd.is_empty() {
-            return Ok(());
+        let has_column = Self::table_has_column(&self.conn, "accounts", "password")?;
+        let has_table = Self::table_exists(&self.conn, "account_passwords")?;
+        if !has_column && !has_table {
+            return Ok(Vec::new());
         }
 
-        let email_lower = if trimmed_email.is_empty() {
-            trimmed_key.to_ascii_lowercase()
+        let column_expr = if has_column { "NULLIF(a.password, '')" } else { "NULL" };
+        let table_expr = if has_table {
+            "(SELECT NULLIF(p.password, '') FROM account_passwords p
+               WHERE p.account_id = a.id AND p.password <> '' LIMIT 1),
+              (SELECT NULLIF(p.password, '') FROM account_passwords p
+               WHERE (lower(p.email) = lower(a.email_address)
+                      OR lower(p.account_id) = lower(a.email_address))
+                 AND p.password <> '' LIMIT 1)"
         } else {
-            trimmed_email.to_ascii_lowercase()
+            "NULL, NULL"
         };
-
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.tx_failed"))?;
-
-        if !trimmed_key.is_empty() {
-            tx.execute(
-                "INSERT INTO account_passwords (account_id, email, password)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(account_id) DO UPDATE SET
-                     email = excluded.email,
-                     password = excluded.password;",
-                params![trimmed_key, email_lower, trimmed_pwd],
-            )
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.save_password_failed"))?;
-
-            let _ = tx.execute(
-                "UPDATE accounts SET password = ?1 WHERE id = ?2 OR email_address = ?3;",
-                params![trimmed_pwd, trimmed_key, email_lower],
-            );
-        }
-
-        if !email_lower.is_empty() && email_lower != trimmed_key {
-            tx.execute(
-                "INSERT INTO account_passwords (account_id, email, password)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(account_id) DO UPDATE SET
-                     email = excluded.email,
-                     password = excluded.password;",
-                params![email_lower, email_lower, trimmed_pwd],
-            )
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.save_password_failed"))?;
-        }
-
-        tx.commit()
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.commit_failed"))?;
-
-        Ok(())
-    }
-
-    /// Retrieve password by account ID or email address.
-    pub fn get_password(&self, key_or_email: &str) -> Option<String> {
-        let trimmed = key_or_email.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-
-        let lower = trimmed.to_ascii_lowercase();
-
-        // 1. Check account_passwords
-        let query_res: Result<String, _> = self.conn.query_row(
-            "SELECT password FROM account_passwords WHERE account_id = ?1 OR email = ?1 OR account_id = ?2 OR email = ?2 LIMIT 1;",
-            params![trimmed, lower],
-            |row| row.get(0),
+        let sql = format!(
+            "SELECT a.id, a.email_address, COALESCE({column_expr}, {table_expr}) AS pwd
+             FROM accounts a ORDER BY a.created_at ASC;"
         );
 
-        if let Ok(pwd) = query_res {
-            if !pwd.trim().is_empty() {
-                return Some(pwd);
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.query_failed"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.query_failed"))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (account_id, email_address, pwd) = row
+                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.query_failed"))?;
+            if let Some(password) = pwd.filter(|p| !p.trim().is_empty()) {
+                out.push(LegacyAccountPassword {
+                    account_id,
+                    email_address,
+                    password: password.trim().to_string(),
+                });
             }
         }
-
-        // 2. Check accounts table password column
-        let acc_res: Result<String, _> = self.conn.query_row(
-            "SELECT password FROM accounts WHERE id = ?1 OR email_address = ?1 OR id = ?2 OR email_address = ?2 LIMIT 1;",
-            params![trimmed, lower],
-            |row| row.get(0),
-        );
-
-        match acc_res {
-            Ok(pwd) if !pwd.trim().is_empty() => Some(pwd),
-            _ => None,
-        }
+        Ok(out)
     }
 
-    /// Delete password entry for an account ID and/or email address.
-    pub fn delete_password(&self, key_or_email: &str) -> CoreResult<()> {
-        let trimmed = key_or_email.trim();
-        if trimmed.is_empty() {
-            return Ok(());
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        let _ = self.conn.execute(
-            "DELETE FROM account_passwords WHERE account_id = ?1 OR email = ?1 OR account_id = ?2 OR email = ?2;",
-            params![trimmed, lower],
-        );
-        let _ = self.conn.execute(
-            "UPDATE accounts SET password = '' WHERE id = ?1 OR email_address = ?1 OR id = ?2 OR email_address = ?2;",
-            params![trimmed, lower],
-        );
-        Ok(())
+    /// Rebuild the database file so pages freed by dropped legacy columns are
+    /// not kept around (still encrypted by SQLCipher; no SSD overwrite promise, §5.7).
+    pub fn vacuum(&self) -> CoreResult<()> {
+        self.conn
+            .execute_batch("VACUUM;")
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.vacuum_failed"))
     }
 
     /// Set message flag in database (e.g. `\\Seen` or `\\Flagged`).
@@ -527,6 +488,24 @@ impl Database {
             .transaction()
             .map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.tx_failed"))?;
 
+        // Earlier revisions created an ad-hoc `contacts(id, name, email, notes)`
+        // table before migrations ran, which made migration 0002 fail. While the
+        // initial schema is still pending, move such a table aside and copy its
+        // rows into the migration-owned table inside the same transaction.
+        let creates_initial_schema = plan.iter().any(|m| m.version == 1);
+        let legacy_contacts = creates_initial_schema
+            && Self::table_exists(&tx, "contacts")?
+            && !Self::table_has_column(&tx, "contacts", "email_address")?;
+        if legacy_contacts {
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS idx_contacts_email;
+                 ALTER TABLE contacts RENAME TO contacts_legacy_v0;",
+            )
+            .map_err(|_| {
+                CoreError::new_code(ErrorCode::MigrationFailed, "storage.legacy_contacts_failed")
+            })?;
+        }
+
         for migration in plan {
             tx.execute_batch(migration.up).map_err(|_| {
                 CoreError::new_code(ErrorCode::MigrationFailed, "storage.migration_exec_failed")
@@ -539,6 +518,24 @@ impl Database {
             )
             .map_err(|_| {
                 CoreError::new_code(ErrorCode::MigrationFailed, "storage.migration_record_failed")
+            })?;
+        }
+
+        if legacy_contacts {
+            let now = chrono::Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT OR IGNORE INTO contacts
+                     (id, email_address, display_name, source, user_notes, created_at, updated_at)
+                 SELECT id, trim(email), trim(name), 'legacy', COALESCE(notes, ''), ?1, ?1
+                 FROM contacts_legacy_v0
+                 WHERE trim(email) <> '';",
+                params![now],
+            )
+            .map_err(|_| {
+                CoreError::new_code(ErrorCode::MigrationFailed, "storage.legacy_contacts_failed")
+            })?;
+            tx.execute_batch("DROP TABLE contacts_legacy_v0;").map_err(|_| {
+                CoreError::new_code(ErrorCode::MigrationFailed, "storage.legacy_contacts_failed")
             })?;
         }
 
@@ -574,18 +571,13 @@ impl Database {
         Ok(count)
     }
 
-    /// Delete an account and all its associated data (messages, bodies, folders, drafts, outbox, passwords) completely.
+    /// Delete an account and all its associated data (messages, bodies, folders, drafts, outbox) completely.
+    /// Credentials live in the OS credential store and are removed by the caller.
     pub fn delete_account(&self, account_id: &str) -> CoreResult<()> {
         let trimmed_id = account_id.trim();
         if trimmed_id.is_empty() {
             return Err(CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"));
         }
-
-        let email_addr: Option<String> = self.conn.query_row(
-            "SELECT email_address FROM accounts WHERE id = ?1 LIMIT 1;",
-            params![trimmed_id],
-            |row| row.get(0),
-        ).ok();
 
         let tx = self
             .conn
@@ -609,13 +601,6 @@ impl Database {
 
         // Delete outbox items
         let _ = tx.execute("DELETE FROM outbox WHERE account_id = ?1;", params![trimmed_id]);
-
-        // Delete account passwords
-        let _ = tx.execute("DELETE FROM account_passwords WHERE account_id = ?1;", params![trimmed_id]);
-        if let Some(ref email) = email_addr {
-            let email_lower = email.trim().to_ascii_lowercase();
-            let _ = tx.execute("DELETE FROM account_passwords WHERE email = ?1 OR account_id = ?1;", params![email_lower]);
-        }
 
         // Delete account record
         let deleted = tx
@@ -675,10 +660,10 @@ mod tests {
         assert!(db.verify_encryption_and_fts5().is_ok());
 
         let applied = db.apply_migrations(migrations::MIGRATIONS).unwrap();
-        assert_eq!(applied, 2);
+        assert_eq!(applied, 3);
 
         let versions = db.get_applied_versions().unwrap();
-        assert_eq!(versions, vec![1, 2]);
+        assert_eq!(versions, vec![1, 2, 3]);
 
         let reapplied = db.apply_migrations(migrations::MIGRATIONS).unwrap();
         assert_eq!(reapplied, 0);
@@ -687,7 +672,8 @@ mod tests {
     #[test]
     fn test_contacts_crud_operations() {
         let key = generate_database_key();
-        let db = Database::open_in_memory(&key).unwrap();
+        let mut db = Database::open_in_memory(&key).unwrap();
+        db.apply_migrations(migrations::MIGRATIONS).unwrap();
 
         db.save_contact("c-1", "Jan Novak", "jan@example.cz", "Poznamka").unwrap();
         let list = db.list_contacts().unwrap();
@@ -708,22 +694,116 @@ mod tests {
     }
 
     #[test]
-    fn test_password_storage_persistence() {
+    fn legacy_adhoc_contacts_table_is_migrated_without_data_loss() {
         let key = generate_database_key();
-        let db = Database::open_in_memory(&key).unwrap();
+        let mut db = Database::open_in_memory(&key).unwrap();
+        // Simulate a database created by the earlier revision.
+        db.conn
+            .execute_batch(
+                "CREATE TABLE contacts (id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                     email TEXT NOT NULL UNIQUE, notes TEXT);
+                 CREATE INDEX idx_contacts_email ON contacts(email);
+                 INSERT INTO contacts VALUES ('c-1', 'Jana Nová', 'jana@example.cz', NULL);
+                 INSERT INTO contacts VALUES ('c-2', 'Bez adresy', '  ', 'x');",
+            )
+            .unwrap();
 
-        db.save_password("acc:user@test.cz", "user@test.cz", "Heslo123").unwrap();
+        assert_eq!(db.apply_migrations(migrations::MIGRATIONS).unwrap(), 3);
+        assert!(Database::table_has_column(&db.conn, "contacts", "email_address").unwrap());
+        assert!(!Database::table_exists(&db.conn, "contacts_legacy_v0").unwrap());
 
-        // Retrieval by account_id
-        assert_eq!(db.get_password("acc:user@test.cz").as_deref(), Some("Heslo123"));
-        // Retrieval by email
-        assert_eq!(db.get_password("user@test.cz").as_deref(), Some("Heslo123"));
-        // Case-insensitive retrieval
-        assert_eq!(db.get_password("USER@TEST.CZ").as_deref(), Some("Heslo123"));
+        let list = db.list_contacts().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "c-1");
+        assert_eq!(list[0].name, "Jana Nová");
+        assert_eq!(list[0].email, "jana@example.cz");
+        assert_eq!(list[0].notes, "");
+    }
 
-        // Deletion
-        db.delete_password("user@test.cz").unwrap();
-        assert_eq!(db.get_password("user@test.cz"), None);
+    #[test]
+    fn contacts_persist_across_reopen_of_encrypted_file_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("easymail-test.db");
+        let key = generate_database_key();
+        {
+            let mut db = Database::open(&path, &key).unwrap();
+            assert_eq!(db.apply_migrations(migrations::MIGRATIONS).unwrap(), 3);
+            db.save_contact("c-1", "Petr", "petr@example.cz", "").unwrap();
+        }
+        let mut db = Database::open(&path, &key).unwrap();
+        assert_eq!(db.apply_migrations(migrations::MIGRATIONS).unwrap(), 0);
+        let list = db.list_contacts().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].email, "petr@example.cz");
+        assert!(db.delete_contact("PETR@example.cz").unwrap());
+        assert!(db.list_contacts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_passwords_are_exposed_once_then_removed_by_migration_0003() {
+        let key = generate_database_key();
+        let mut db = Database::open_in_memory(&key).unwrap();
+        // Bring the schema to the state of earlier revisions (0001 + 0002).
+        db.apply_migrations(&migrations::MIGRATIONS[..2]).unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TABLE account_passwords (account_id TEXT PRIMARY KEY, email TEXT,
+                     password TEXT NOT NULL);
+                 CREATE INDEX idx_account_passwords_email ON account_passwords(email);",
+            )
+            .unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        for (id, email, pwd) in [
+            ("acc:a@x.cz", "a@x.cz", "col-pw"),
+            ("acc:b@x.cz", "B@x.cz", ""),
+            ("acc:c@x.cz", "c@x.cz", ""),
+        ] {
+            db.conn
+                .execute(
+                    "INSERT INTO accounts (id, provider, display_name, email_address, status,
+                         auth_method, imap_config, smtp_config, sync_preferences, password,
+                         created_at, updated_at)
+                     VALUES (?1, 'custom', ?2, ?2, 'active', 'password', '{}', '{}', '{}', ?3, ?4, ?4);",
+                    params![id, email, pwd, now],
+                )
+                .unwrap();
+        }
+        db.conn
+            .execute_batch(
+                "INSERT INTO account_passwords VALUES ('acc:a@x.cz', 'a@x.cz', 'table-pw-a');
+                 INSERT INTO account_passwords VALUES ('b@x.cz', 'b@x.cz', 'table-pw-b');",
+            )
+            .unwrap();
+
+        let legacy = db.legacy_account_passwords().unwrap();
+        let found: Vec<(&str, &str)> = legacy
+            .iter()
+            .map(|l| (l.account_id.as_str(), l.password.as_str()))
+            .collect();
+        // Column wins over table; table matched by email; account c has none.
+        assert_eq!(found, vec![("acc:a@x.cz", "col-pw"), ("acc:b@x.cz", "table-pw-b")]);
+        assert!(!format!("{:?}", legacy[0]).contains("col-pw"), "Debug must redact");
+
+        assert_eq!(db.apply_migrations(migrations::MIGRATIONS).unwrap(), 1);
+        assert!(!Database::table_has_column(&db.conn, "accounts", "password").unwrap());
+        assert!(!Database::table_exists(&db.conn, "account_passwords").unwrap());
+        assert!(db.legacy_account_passwords().unwrap().is_empty());
+        assert_eq!(db.accounts().list().unwrap().len(), 3);
+        db.vacuum().unwrap();
+    }
+
+    #[test]
+    fn reopening_migrated_database_does_not_recreate_password_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("easymail-test.db");
+        let key = generate_database_key();
+        {
+            let mut db = Database::open(&path, &key).unwrap();
+            db.apply_migrations(migrations::MIGRATIONS).unwrap();
+        }
+        let db = Database::open(&path, &key).unwrap();
+        assert!(!Database::table_has_column(&db.conn, "accounts", "password").unwrap());
+        assert!(!Database::table_exists(&db.conn, "account_passwords").unwrap());
     }
 
     #[test]
@@ -743,7 +823,6 @@ mod tests {
             imap_config: "{}".to_string(),
             smtp_config: "{}".to_string(),
             sync_preferences: "{}".to_string(),
-            password: "p1".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -757,7 +836,6 @@ mod tests {
             imap_config: "{}".to_string(),
             smtp_config: "{}".to_string(),
             sync_preferences: "{}".to_string(),
-            password: "p2".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -794,7 +872,6 @@ mod tests {
             imap_config: "{}".to_string(),
             smtp_config: "{}".to_string(),
             sync_preferences: "{}".to_string(),
-            password: "".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -851,7 +928,6 @@ mod tests {
             imap_config: "{}".to_string(),
             smtp_config: "{}".to_string(),
             sync_preferences: "{}".to_string(),
-            password: "".to_string(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };

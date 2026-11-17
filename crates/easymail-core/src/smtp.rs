@@ -14,7 +14,7 @@ use std::time::Duration;
 use native_tls::{TlsConnector, TlsStream};
 
 use crate::outbox::{encode_base64_mime, extract_pure_email_address, split_and_extract_email_addresses};
-use crate::{CoreError, ErrorCode};
+use crate::{CoreError, ErrorCode, MailAuth};
 
 /// Result of an SMTP delivery attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,12 +108,247 @@ fn resolve_socket_addr(host: &str, port: u16) -> Option<SocketAddr> {
         .next()
 }
 
+/// Transport security for IMAP and SMTP. There is deliberately no plaintext
+/// variant: unencrypted connections are not allowed (§1, §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailSecurity {
+    /// TLS from the first byte (IMAPS 993, SMTPS 465).
+    ImplicitTls,
+    /// Plain connect, mandatory STARTTLS upgrade before any credential is sent.
+    StartTls,
+}
+
+impl MailSecurity {
+    /// Parse a stored TLS mode. An explicit mode is always honoured; a missing
+    /// or unknown value falls back to the conventional mode for the port.
+    /// Nothing maps to plaintext.
+    pub fn from_config(mode: &str, port: u16, implicit_port: u16) -> Self {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "starttls" => Self::StartTls,
+            "ssl_tls" | "ssl" | "tls" => Self::ImplicitTls,
+            _ if port == implicit_port => Self::ImplicitTls,
+            _ => Self::StartTls,
+        }
+    }
+
+    pub fn as_config(&self) -> &'static str {
+        match self {
+            Self::ImplicitTls => "ssl_tls",
+            Self::StartTls => "starttls",
+        }
+    }
+}
+
+/// Failure while opening an SMTP session: the delivery classification for the
+/// outbox plus a stable error code/key for connection tests (§3.5).
+pub struct SmtpOpenError {
+    pub result: SmtpDeliveryResult,
+    pub code: ErrorCode,
+    pub message_key: &'static str,
+}
+
+fn open_fail(result: SmtpDeliveryResult, code: ErrorCode, message_key: &'static str) -> SmtpOpenError {
+    SmtpOpenError { result, code, message_key }
+}
+
+/// Connect, secure (implicit TLS or mandatory STARTTLS) and authenticate.
+/// Credentials are only sent after the TLS handshake validated the server.
+fn open_authenticated(
+    host: &str,
+    port: u16,
+    security: MailSecurity,
+    username: &str,
+    auth: &MailAuth,
+) -> Result<SmtpStream, SmtpOpenError> {
+    use SmtpDeliveryResult::{Permanent, Retryable};
+    let net = ErrorCode::NetworkUnavailable;
+
+    let socket_addr = resolve_socket_addr(host, port).ok_or_else(|| {
+        open_fail(
+            Retryable(format!("Nepodařilo se přeložit adresu serveru SMTP: {}:{}", host, port)),
+            net,
+            "smtp.resolve_failed",
+        )
+    })?;
+
+    let tcp = TcpStream::connect_timeout(&socket_addr, Duration::from_secs(15)).map_err(|_| {
+        open_fail(
+            Retryable("Nepodařilo se navázat spojení se serverem SMTP".to_string()),
+            net,
+            "smtp.connect_failed",
+        )
+    })?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(20)));
+
+    let connector = TlsConnector::builder().build().map_err(|_| {
+        open_fail(
+            Permanent("Inicializace TLS knihovny selhala".to_string()),
+            ErrorCode::TlsValidationFailed,
+            "smtp.tls_init_failed",
+        )
+    })?;
+
+    let mut stream = match security {
+        MailSecurity::ImplicitTls => match connector.connect(host, tcp) {
+            Ok(tls_stream) => SmtpStream::Tls(BufReader::new(tls_stream)),
+            Err(e) => {
+                return Err(open_fail(
+                    Retryable(format!("TLS handshake se serverem SMTP selhal: {}", e)),
+                    ErrorCode::TlsValidationFailed,
+                    "smtp.tls_handshake_failed",
+                ));
+            }
+        },
+        MailSecurity::StartTls => SmtpStream::Plain(BufReader::new(tcp)),
+    };
+
+    let (code, greeting) = read_smtp_response(&mut stream).map_err(|e| {
+        open_fail(
+            Retryable(format!("Chyba při čtení uvítací zprávy SMTP: {}", e.message_key)),
+            net,
+            "smtp.greeting_failed",
+        )
+    })?;
+    if code != 220 {
+        return Err(open_fail(
+            Retryable(format!("SMTP server není připraven: {}", greeting.trim())),
+            net,
+            "smtp.server_not_ready",
+        ));
+    }
+
+    let retry = |e: CoreError| open_fail(Retryable(e.message_key), ErrorCode::NetworkUnavailable, "smtp.command_failed");
+
+    let (code, ehlo_resp) = smtp_command(&mut stream, "EHLO localhost\r\n").map_err(retry)?;
+    if code != 250 {
+        return Err(open_fail(
+            Retryable("Server odmítl příkaz EHLO".to_string()),
+            net,
+            "smtp.ehlo_rejected",
+        ));
+    }
+
+    if security == MailSecurity::StartTls {
+        if !ehlo_resp.to_ascii_uppercase().contains("STARTTLS") {
+            // Strictly reject unencrypted connection per §1, §6.2
+            return Err(open_fail(
+                Permanent("Server nepodporuje šifrování STARTTLS. Nešifrovaný přenos je zakázán.".to_string()),
+                ErrorCode::TlsValidationFailed,
+                "smtp.starttls_unsupported",
+            ));
+        }
+        let (stls_code, _) = smtp_command(&mut stream, "STARTTLS\r\n").map_err(retry)?;
+        if stls_code != 220 {
+            return Err(open_fail(
+                Permanent("Server selhal při zahájení STARTTLS".to_string()),
+                ErrorCode::TlsValidationFailed,
+                "smtp.starttls_failed",
+            ));
+        }
+        let plain_tcp = match stream {
+            SmtpStream::Plain(reader) => reader.into_inner(),
+            SmtpStream::Tls(_) => unreachable!("STARTTLS starts from a plain stream"),
+        };
+        let tls_stream = connector.connect(host, plain_tcp).map_err(|e| {
+            open_fail(
+                Retryable(format!("STARTTLS handshake selhal: {}", e)),
+                ErrorCode::TlsValidationFailed,
+                "smtp.tls_handshake_failed",
+            )
+        })?;
+        stream = SmtpStream::Tls(BufReader::new(tls_stream));
+
+        // Repeat EHLO after TLS negotiation (RFC 3207)
+        let (post_ehlo_code, _) = smtp_command(&mut stream, "EHLO localhost\r\n").map_err(retry)?;
+        if post_ehlo_code != 250 {
+            return Err(open_fail(
+                Retryable("Server odmítl EHLO po STARTTLS".to_string()),
+                net,
+                "smtp.ehlo_rejected",
+            ));
+        }
+    }
+
+    // OAuth2 accounts authenticate only with XOAUTH2 (no password fallback, §8).
+    if let MailAuth::XOAuth2 { user, access_token } = auth {
+        let initial = crate::oauth::xoauth2_initial_response(user, access_token);
+        let (code, _) = smtp_command(&mut stream, &format!("AUTH XOAUTH2 {initial}\r\n")).map_err(retry)?;
+        let code = if code == 334 {
+            // Error challenge: an empty response yields the final status (RFC 7628).
+            smtp_command(&mut stream, "\r\n").map_err(retry)?.0
+        } else {
+            code
+        };
+        if code != 235 {
+            return Err(open_fail(
+                Permanent("Přihlášení OAuth k serveru SMTP bylo odmítnuto. Přihlaste se k účtu znovu.".to_string()),
+                ErrorCode::TokenExpired,
+                "oauth.reauth_required",
+            ));
+        }
+        return Ok(stream);
+    }
+
+    let password = match auth {
+        MailAuth::Password(p) => p.as_str(),
+        MailAuth::XOAuth2 { .. } => "",
+    };
+    if username.is_empty() || password.is_empty() {
+        return Ok(stream);
+    }
+
+    let rejected = |text: String| open_fail(Permanent(text), ErrorCode::AuthRejected, "smtp.auth_rejected");
+    let (auth_code, _) = smtp_command(&mut stream, "AUTH LOGIN\r\n").map_err(retry)?;
+    if auth_code == 334 {
+        let u_b64 = encode_base64_mime(username.as_bytes()).replace("\r\n", "");
+        let p_b64 = encode_base64_mime(password.as_bytes()).replace("\r\n", "");
+        let (u_code, _) = smtp_command(&mut stream, &format!("{}\r\n", u_b64)).map_err(retry)?;
+        if u_code != 334 {
+            return Err(rejected("Server odmítl uživatelské jméno SMTP".to_string()));
+        }
+        let (p_code, p_resp) = smtp_command(&mut stream, &format!("{}\r\n", p_b64)).map_err(retry)?;
+        if p_code != 235 {
+            return Err(rejected(format!("Autentizace SMTP selhala (heslo odmítnuto): {}", p_resp.trim())));
+        }
+    } else {
+        // AUTH PLAIN, still inside TLS
+        let mut plain_bytes = vec![0u8];
+        plain_bytes.extend_from_slice(username.as_bytes());
+        plain_bytes.push(0);
+        plain_bytes.extend_from_slice(password.as_bytes());
+        let plain_b64 = encode_base64_mime(&plain_bytes).replace("\r\n", "");
+        let (plain_code, p_resp) =
+            smtp_command(&mut stream, &format!("AUTH PLAIN {}\r\n", plain_b64)).map_err(retry)?;
+        if plain_code != 235 {
+            return Err(rejected(format!("Autentizace SMTP AUTH PLAIN selhala: {}", p_resp.trim())));
+        }
+    }
+    Ok(stream)
+}
+
+/// Connection test for the outgoing server: connect, secure, authenticate and
+/// QUIT. No message is sent (§8 "incoming/outgoing connection tests").
+pub fn test_smtp_login(
+    host: &str,
+    port: u16,
+    security: MailSecurity,
+    username: &str,
+    auth: &MailAuth,
+) -> Result<(), CoreError> {
+    let mut stream = open_authenticated(host, port, security, username, auth)
+        .map_err(|e| CoreError::new_code(e.code, e.message_key))?;
+    let _ = smtp_command(&mut stream, "QUIT\r\n");
+    Ok(())
+}
+
 /// Execute SMTP delivery for a single outbox item with strict TLS and ambiguous result handling (§7.1).
 pub fn send_smtp_message(
     host: &str,
     port: u16,
+    security: MailSecurity,
     username: &str,
-    password: &str,
+    auth: &MailAuth,
     sender: &str,
     recipients: &[String],
     rfc5322_bytes: &[u8],
@@ -122,167 +357,10 @@ pub fn send_smtp_message(
         return SmtpDeliveryResult::Permanent("Žádní příjemci zprávy".to_string());
     }
 
-    let socket_addr = match resolve_socket_addr(host, port) {
-        Some(addr) => addr,
-        None => {
-            return SmtpDeliveryResult::Retryable(
-                format!("Nepodařilo se přeložit adresu serveru SMTP: {}:{}", host, port),
-            );
-        }
+    let mut stream = match open_authenticated(host, port, security, username, auth) {
+        Ok(stream) => stream,
+        Err(e) => return e.result,
     };
-
-    // Connect via TCP with timeout
-    let tcp = match TcpStream::connect_timeout(&socket_addr, Duration::from_secs(15)) {
-        Ok(s) => s,
-        Err(_) => {
-            return SmtpDeliveryResult::Retryable(
-                "Nepodařilo se navázat spojení se serverem SMTP".to_string(),
-            );
-        }
-    };
-
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(20)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(20)));
-
-    let connector = match TlsConnector::builder().build() {
-        Ok(c) => c,
-        Err(_) => {
-            return SmtpDeliveryResult::Permanent(
-                "Inicializace TLS knihovny selhala".to_string(),
-            );
-        }
-    };
-
-    let mut stream = if port == 465 {
-        // Implicit TLS (SMTPS)
-        match connector.connect(host, tcp) {
-            Ok(tls_stream) => SmtpStream::Tls(BufReader::new(tls_stream)),
-            Err(e) => {
-                return SmtpDeliveryResult::Retryable(format!(
-                    "TLS handshake se serverem SMTP selhal: {}",
-                    e
-                ));
-            }
-        }
-    } else {
-        // Explicit TLS / STARTTLS on port 587 or 25
-        SmtpStream::Plain(BufReader::new(tcp))
-    };
-
-    // Read initial greeting (220)
-    let (code, greeting) = match read_smtp_response(&mut stream) {
-        Ok(res) => res,
-        Err(e) => return SmtpDeliveryResult::Retryable(format!("Chyba při čtení uvítací zprávy SMTP: {}", e.message_key)),
-    };
-
-    if code != 220 {
-        return SmtpDeliveryResult::Retryable(format!("SMTP server není připraven: {}", greeting.trim()));
-    }
-
-    // EHLO
-    let (code, ehlo_resp) = match smtp_command(&mut stream, "EHLO localhost\r\n") {
-        Ok(res) => res,
-        Err(e) => return SmtpDeliveryResult::Retryable(e.message_key),
-    };
-    if code != 250 {
-        return SmtpDeliveryResult::Retryable("Server odmítl příkaz EHLO".to_string());
-    }
-
-    // Upgrade with STARTTLS if port is not 465
-    if port != 465 {
-        if !ehlo_resp.to_ascii_uppercase().contains("STARTTLS") {
-            // Strictly reject unencrypted connection per §1, §6.2
-            return SmtpDeliveryResult::Permanent(
-                "Server nepodporuje šifrování STARTTLS. Nešifrovaný přenos je zakázán.".to_string(),
-            );
-        }
-
-        let (stls_code, _) = match smtp_command(&mut stream, "STARTTLS\r\n") {
-            Ok(res) => res,
-            Err(e) => return SmtpDeliveryResult::Retryable(e.message_key),
-        };
-        if stls_code != 220 {
-            return SmtpDeliveryResult::Permanent("Server selhal při zahájení STARTTLS".to_string());
-        }
-
-        // Upgrade TCP stream to TLS
-        let plain_tcp = match stream {
-            SmtpStream::Plain(reader) => reader.into_inner(),
-            _ => unreachable!(),
-        };
-
-        let tls_stream = match connector.connect(host, plain_tcp) {
-            Ok(s) => s,
-            Err(e) => {
-                return SmtpDeliveryResult::Retryable(format!(
-                    "STARTTLS handshake selhal: {}",
-                    e
-                ));
-            }
-        };
-        stream = SmtpStream::Tls(BufReader::new(tls_stream));
-
-        // Repeat EHLO after TLS negotiation (RFC 3207)
-        let (post_ehlo_code, _) = match smtp_command(&mut stream, "EHLO localhost\r\n") {
-            Ok(res) => res,
-            Err(e) => return SmtpDeliveryResult::Retryable(e.message_key),
-        };
-        if post_ehlo_code != 250 {
-            return SmtpDeliveryResult::Retryable("Server odmítl EHLO po STARTTLS".to_string());
-        }
-    }
-
-    // Authenticate if username and password provided
-    if !username.is_empty() && !password.is_empty() {
-        let (auth_code, _) = match smtp_command(&mut stream, "AUTH LOGIN\r\n") {
-            Ok(res) => res,
-            Err(e) => return SmtpDeliveryResult::Retryable(e.message_key),
-        };
-
-        if auth_code == 334 {
-            let u_b64 = encode_base64_mime(username.as_bytes()).replace("\r\n", "");
-            let p_b64 = encode_base64_mime(password.as_bytes()).replace("\r\n", "");
-
-            let (u_code, _) = match smtp_command(&mut stream, &format!("{}\r\n", u_b64)) {
-                Ok(res) => res,
-                Err(e) => return SmtpDeliveryResult::Retryable(e.message_key),
-            };
-            if u_code != 334 {
-                return SmtpDeliveryResult::Permanent("Server odmítl uživatelské jméno SMTP".to_string());
-            }
-
-            let (p_code, p_resp) = match smtp_command(&mut stream, &format!("{}\r\n", p_b64)) {
-                Ok(res) => res,
-                Err(e) => return SmtpDeliveryResult::Retryable(e.message_key),
-            };
-            if p_code != 235 {
-                return SmtpDeliveryResult::Permanent(format!(
-                    "Autentizace SMTP selhala (heslo odmítnuto): {}",
-                    p_resp.trim()
-                ));
-            }
-        } else {
-            // Try AUTH PLAIN as fallback
-            let mut plain_bytes = Vec::new();
-            plain_bytes.push(0);
-            plain_bytes.extend_from_slice(username.as_bytes());
-            plain_bytes.push(0);
-            plain_bytes.extend_from_slice(password.as_bytes());
-            let plain_b64 = encode_base64_mime(&plain_bytes).replace("\r\n", "");
-
-            let (plain_code, p_resp) =
-                match smtp_command(&mut stream, &format!("AUTH PLAIN {}\r\n", plain_b64)) {
-                    Ok(res) => res,
-                    Err(e) => return SmtpDeliveryResult::Retryable(e.message_key),
-                };
-            if plain_code != 235 {
-                return SmtpDeliveryResult::Permanent(format!(
-                    "Autentizace SMTP AUTH PLAIN selhala: {}",
-                    p_resp.trim()
-                ));
-            }
-        }
-    }
 
     // MAIL FROM
     let clean_sender = extract_pure_email_address(sender);
@@ -369,5 +447,24 @@ pub fn send_smtp_message(
                 e.message_key
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::MailSecurity;
+
+    #[test]
+    fn tls_mode_parsing_honours_explicit_choice_and_has_no_plaintext() {
+        assert_eq!(MailSecurity::from_config("starttls", 587, 465), MailSecurity::StartTls);
+        assert_eq!(MailSecurity::from_config("ssl_tls", 465, 465), MailSecurity::ImplicitTls);
+        assert_eq!(MailSecurity::from_config("ssl_tls", 993, 993), MailSecurity::ImplicitTls);
+        // An explicit choice is never reinterpreted, whatever the port.
+        assert_eq!(MailSecurity::from_config("ssl_tls", 587, 465), MailSecurity::ImplicitTls);
+        assert_eq!(MailSecurity::from_config("", 993, 993), MailSecurity::ImplicitTls);
+        assert_eq!(MailSecurity::from_config("", 143, 993), MailSecurity::StartTls);
+        // There is no plaintext mode: "none" still means an encrypted connection.
+        assert_eq!(MailSecurity::from_config("none", 25, 465), MailSecurity::StartTls);
+        assert_eq!(MailSecurity::StartTls.as_config(), "starttls");
     }
 }

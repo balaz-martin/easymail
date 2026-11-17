@@ -25,6 +25,7 @@ from easymail.ui.account_wizard import (
     AddAccountDialog,
     delete_gui_session,
     get_gui_session_path,
+    strip_secrets,
 )
 from easymail.ui.composer_window import (
     MessageComposerWindow,
@@ -57,7 +58,10 @@ def load_gui_session() -> Optional[Dict[str, Any]]:
 
 
 def save_gui_session(credentials: Dict[str, Any]) -> None:
-    """Save active account credentials dictionary to gui_session.json preserving existing password."""
+    """Save non-secret account session data to gui_session.json.
+
+    Secrets are never written here; they live only in the OS credential store.
+    """
     try:
         path = get_gui_session_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -72,14 +76,8 @@ def save_gui_session(credentials: Dict[str, Any]) -> None:
             except Exception:
                 existing = {}
 
-        data_to_save = dict(credentials)
-
-        # Protect password: if data does not contain a non-empty password, preserve existing
-        new_pwd = data_to_save.get("password") or data_to_save.get("credential")
-        if not new_pwd or not str(new_pwd).strip():
-            existing_pwd = existing.get("password") or existing.get("credential")
-            if existing_pwd and str(existing_pwd).strip():
-                data_to_save["password"] = str(existing_pwd).strip()
+        existing = strip_secrets(existing)
+        data_to_save = strip_secrets(dict(credentials))
 
         # Normalize email address fields
         email_val = (
@@ -399,196 +397,80 @@ class EasyMailMainWindow(wx.Frame):
 
         self.Bind(wx.EVT_CLOSE, self.on_close)
 
-    def _get_account_password(self, account: Dict[str, Any]) -> Optional[str]:
-        """Try retrieving stored password from core, gui_session or keyring for an account."""
-        # 1. Directly present in account record dict
-        existing_pwd = account.get("password") or account.get("credential")
-        if existing_pwd and str(existing_pwd).strip():
-            return str(existing_pwd).strip()
-
-        # 2. Check saved gui_session.json
-        sess = load_gui_session()
-        if sess and sess.get("password"):
-            sess_email = (sess.get("email") or sess.get("email_address") or "").strip().lower()
-            sess_id = (sess.get("account_id") or sess.get("id") or "").strip()
-            acct_email = str(account.get("email_address") or "").strip().lower()
-            acct_id = str(account.get("id") or "").strip()
-            if (sess_email and sess_email == acct_email) or (sess_id and sess_id == acct_id):
-                return str(sess["password"]).strip()
-
-        if not self.core:
-            return None
-
+    def _has_account_credential(self, account: Dict[str, Any]) -> bool:
+        """Whether the core holds a credential for the account (the secret never reaches Python)."""
+        if account.get("has_credential"):
+            return True
+        if not self.core or not hasattr(self.core, "has_account_credential"):
+            return False
         acct_id = str(account.get("id") or "").strip()
         email = str(account.get("email_address") or "").strip().lower()
+        for candidate in (acct_id, email):
+            if not candidate:
+                continue
+            try:
+                if self.core.has_account_credential(candidate):
+                    return True
+            except Exception:
+                pass
+        return False
 
-        # 3. Direct core.get_account_password method (checks SQLite & SecretStore)
-        if hasattr(self.core, "get_account_password"):
-            for candidate in (acct_id, email):
-                if candidate:
-                    try:
-                        pwd = self.core.get_account_password(candidate)
-                        if pwd and str(pwd).strip():
-                            return str(pwd).strip()
-                    except Exception:
-                        pass
+    def _migrate_legacy_session_secret(self) -> None:
+        """One-time migration of a password left in gui_session.json by earlier revisions.
 
-        # 4. Secret store retrieve check
-        if hasattr(self.core, "retrieve_secret"):
-            for candidate in (acct_id, email):
-                if candidate:
-                    try:
-                        key = f"easymail:account:{candidate}:credential"
-                        raw_bytes = self.core.retrieve_secret(key)
-                        if raw_bytes:
-                            if isinstance(raw_bytes, (bytes, bytearray)):
-                                pwd = raw_bytes.decode("utf-8", errors="replace").strip()
-                            else:
-                                pwd = str(raw_bytes).strip()
-                            if pwd:
-                                return pwd
-                    except Exception:
-                        pass
-
-        # 5. Keyring fallback
+        The password is handed to the core (which stores it in the OS credential
+        store) and removed from the file. Afterwards the file holds no secrets.
+        """
         try:
-            import keyring
-            for candidate in (email, acct_id):
-                if candidate:
-                    pwd = keyring.get_password("EasyMail", candidate)
-                    if pwd and str(pwd).strip():
-                        return str(pwd).strip()
+            path = get_gui_session_path()
+            if not path.exists():
+                return
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
         except Exception:
-            pass
-
-        return None
-
-    def _persist_account_password(self, account_id: str, email: str, password: str) -> None:
-        """Persistently save password into EasyMailCore secret store, database and keyring."""
-        if not password or not self.core:
+            return
+        if not isinstance(data, dict):
+            return
+        secret = str(data.get("password") or data.get("credential") or "").strip()
+        if not any(k in data for k in ("password", "credential")):
             return
 
-        trimmed_id = account_id.strip()
-        trimmed_email = email.strip().lower()
+        email_addr = (data.get("email") or data.get("email_address") or "").strip()
+        if secret and email_addr and self.core:
+            use_tls = data.get("use_tls", True)
+            payload = {
+                "id": data.get("account_id") or data.get("id") or f"acc:{email_addr.lower()}",
+                "display_name": data.get("display_name") or email_addr,
+                "email_address": email_addr,
+                "password": secret,
+                "provider": data.get("provider", "seznam"),
+                "imap_host": data.get("imap_host", "imap.seznam.cz"),
+                "imap_port": data.get("imap_port", 993),
+                "imap_tls": "ssl_tls" if use_tls else "none",
+                "smtp_host": data.get("smtp_host", "smtp.seznam.cz"),
+                "smtp_port": data.get("smtp_port", 465),
+                "smtp_tls": "ssl_tls" if use_tls else "none",
+                "auth_method": data.get("auth_method", "password"),
+            }
+            try:
+                self.core.execute("account.create", json.dumps(payload))
+            except Exception:
+                pass
+        secret = ""
 
-        # 1. Direct core helper if present
-        if hasattr(self.core, "save_account_password"):
-            if trimmed_id:
-                try:
-                    self.core.save_account_password(trimmed_id, password)
-                except Exception:
-                    pass
-            if trimmed_email and trimmed_email != trimmed_id:
-                try:
-                    self.core.save_account_password(trimmed_email, password)
-                except Exception:
-                    pass
-
-        # 2. Secret store helper if present
-        if hasattr(self.core, "store_secret"):
-            if trimmed_id:
-                try:
-                    key = f"easymail:account:{trimmed_id}:credential"
-                    self.core.store_secret(key, password.encode("utf-8"))
-                except Exception:
-                    pass
-            if trimmed_email and trimmed_email != trimmed_id:
-                try:
-                    key_email = f"easymail:account:{trimmed_email}:credential"
-                    self.core.store_secret(key_email, password.encode("utf-8"))
-                except Exception:
-                    pass
-
-        # 3. Core command execution
         try:
-            self.core.execute(
-                "account.save_password",
-                json.dumps({"account_id": trimmed_id, "email": trimmed_email, "password": password}),
-            )
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(strip_secrets(data), f, indent=2, ensure_ascii=False)
         except Exception:
             pass
-
-        # 4. Keyring persistence fallback
-        try:
-            import keyring
-            if trimmed_email:
-                keyring.set_password("EasyMail", trimmed_email, password)
-            if trimmed_id:
-                keyring.set_password("EasyMail", trimmed_id, password)
-        except Exception:
-            pass
-
-    def _apply_saved_session(self, sess: Dict[str, Any]) -> bool:
-        """Apply session saved in gui_session.json to establish guaranteed login and active account."""
-        email_addr = (sess.get("email") or sess.get("email_address") or "").strip()
-        pwd = sess.get("password", "")
-        acct_id = sess.get("account_id") or sess.get("id") or f"acc:{email_addr.lower()}"
-
-        account_payload = {
-            "id": acct_id,
-            "display_name": sess.get("display_name") or email_addr,
-            "email_address": email_addr,
-            "password": pwd,
-            "provider": sess.get("provider", "seznam"),
-            "imap_host": sess.get("imap_host", "imap.seznam.cz"),
-            "imap_port": sess.get("imap_port", 993),
-            "imap_tls": "ssl_tls" if sess.get("use_tls", True) else "none",
-            "smtp_host": sess.get("smtp_host", "smtp.seznam.cz"),
-            "smtp_port": sess.get("smtp_port", 465),
-            "smtp_tls": "ssl_tls" if sess.get("use_tls", True) else "none",
-            "use_tls": sess.get("use_tls", True),
-            "auth_method": sess.get("auth_method", "password"),
-        }
-
-        # Step a: Persist password to core and keyring
-        if pwd:
-            self._persist_account_password(acct_id, email_addr, pwd)
-
-        # Step b: Send full payload to core (both create and update so core guarantees password in memory)
-        if self.core:
-            try:
-                self.core.execute("account.create", json.dumps(account_payload))
-            except Exception as e_create:
-                self.SetStatusText(f"Informace: Účet již existuje nebo create: {e_create}", 0)
-
-            try:
-                self.core.execute("account.update", json.dumps(account_payload))
-            except Exception as e_update:
-                self.SetStatusText(f"Chyba při aktualizaci účtu: {e_update}", 0)
-
-        # Step c: Run the exact same flow as show_account_wizard
-        self.refresh_accounts_and_state()
-        self._load_cached_messages_sync()
-        self.on_action("sync.all")
-
-        # Select INBOX in folder tree if available
-        if self.accounts:
-            root_child, cookie = self.tree_folders.GetFirstChild(self.tree_root)
-            while root_child.IsOk():
-                child, c_cookie = self.tree_folders.GetFirstChild(root_child)
-                while child.IsOk():
-                    txt = self.tree_folders.GetItemText(child)
-                    if "Doručená pošta" in txt:
-                        self.tree_folders.SelectItem(child)
-                        break
-                    child, c_cookie = self.tree_folders.GetNextChild(root_child, c_cookie)
-                root_child, cookie = self.tree_folders.GetNextChild(self.tree_root, cookie)
-
-        return True
 
     def _load_initial_state(self) -> None:
-        """Query existing accounts from session or core, verify password, load cached messages and start sync."""
-        # 1. First priority: Check guaranteed saved gui_session.json
-        saved_sess = load_gui_session()
-        if saved_sess and (saved_sess.get("password") or "").strip():
-            try:
-                if self._apply_saved_session(saved_sess):
-                    return
-            except Exception as ex:
-                self.SetStatusText(f"Chyba při načítání uložené relace: {ex}", 0)
-
+        """Query existing accounts from the core, check stored credentials, load cached messages and start sync."""
         if not self.core:
             return
+
+        # Earlier revisions kept a password in gui_session.json; move it to the core once.
+        self._migrate_legacy_session_secret()
 
         try:
             parsed = None
@@ -615,9 +497,7 @@ class EasyMailMainWindow(wx.Frame):
 
                 for acct in parsed:
                     acct_node = self._add_account_to_tree(acct)
-                    pwd = self._get_account_password(acct)
-                    if pwd:
-                        acct["password"] = pwd
+                    if self._has_account_credential(acct):
                         has_valid_account = True
                         save_gui_session(acct)
 
@@ -638,10 +518,10 @@ class EasyMailMainWindow(wx.Frame):
                     self.tree_folders.SelectItem(first_inbox_item)
 
                 if has_valid_account:
-                    # Password found in core/keyring: immediately sync, never ask user
+                    # Credential present in the OS credential store: sync without asking
                     self.on_action("sync.all")
                 else:
-                    # Account exists but no password anywhere: open wizard for that account
+                    # Account exists but no stored credential: open wizard for that account
                     first_acct = parsed[0]
                     wx.CallAfter(self.show_account_wizard, first_acct)
             else:
@@ -718,9 +598,6 @@ class EasyMailMainWindow(wx.Frame):
             if isinstance(parsed, list):
                 for acct in parsed:
                     self._add_account_to_tree(acct)
-                    pwd = self._get_account_password(acct)
-                    if pwd:
-                        acct["password"] = pwd
 
             # Refresh messages for remaining accounts
             self._trigger_background_list_messages()
@@ -981,6 +858,19 @@ class EasyMailMainWindow(wx.Frame):
         except Exception:
             pass
 
+    def add_request_listener(self, request_id: str, callback: Any) -> None:
+        """Route events correlated to ``request_id`` to ``callback(event_type, payload)``.
+
+        Used by dialogs (e.g. the OAuth dialog) that own a backend request while
+        the main window keeps polling events on the GUI thread (§3.2, §27.2).
+        """
+        if not hasattr(self, "_request_listeners"):
+            self._request_listeners: Dict[str, Any] = {}
+        self._request_listeners[request_id] = callback
+
+    def remove_request_listener(self, request_id: str) -> None:
+        getattr(self, "_request_listeners", {}).pop(request_id, None)
+
     def handle_backend_event(self, evt: Any) -> None:
         """Handle incoming EventEnvelope."""
         event_type = getattr(evt, "event_type", "")
@@ -989,6 +879,30 @@ class EasyMailMainWindow(wx.Frame):
             payload = json.loads(payload_raw) if isinstance(payload_raw, str) else payload_raw
         except Exception:
             payload = {}
+
+        request_id = getattr(evt, "request_id", None)
+        listener = getattr(self, "_request_listeners", {}).get(request_id) if request_id else None
+        if listener is not None:
+            try:
+                listener(event_type, payload if isinstance(payload, dict) else {})
+            except Exception:
+                pass
+            return
+
+        if event_type == "account.reauth_required":
+            account_id = payload.get("id") or getattr(evt, "account_id", "") or ""
+            if not hasattr(self, "accounts_needing_reauth"):
+                self.accounts_needing_reauth = set()
+            already_known = account_id in self.accounts_needing_reauth
+            self.accounts_needing_reauth.add(account_id)
+            if not already_known:
+                address = payload.get("email_address") or account_id
+                self.SetStatusText(
+                    f"Účet {address} vyžaduje nové přihlášení. "
+                    f"Otevřete Správu účtů a zvolte Přihlásit znovu.",
+                    0,
+                )
+            return
 
         if event_type == "account.created":
             email_addr = payload.get("email_address", "Nový účet")
@@ -1729,7 +1643,8 @@ class EasyMailMainWindow(wx.Frame):
             cur = msg.get("status", "Nová")
             is_currently_read = (cur in ["Přečteno", "Viděno"])
             new_is_read = not is_currently_read
-            new_status = "Přečteno" if new_is_read else "Nová"
+            # Explicit user toggle: "Nepřečteno" (consistent with ReaderWindow).
+            new_status = "Přečteno" if new_is_read else "Nepřečteno"
             msg["status"] = new_status
             self.list_messages.RefreshItem(idx)
             self.SetStatusText(f"Zpráva označena jako {new_status.lower()}", 0)
@@ -1864,16 +1779,13 @@ class EasyMailMainWindow(wx.Frame):
         try:
             if dlg.ShowModal() == wx.ID_OK and dlg.account_data:
                 data = dlg.account_data
-                account_id = data.get("id") or f"acc:{data['email_address'].strip().lower()}"
                 email_addr = data.get("email_address", "").strip()
-                password = data.get("password", "")
 
                 self.SetStatusText(f"Ověřuji a připojuji účet {email_addr}...", 0)
 
-                # Persist credentials securely in core, keyring and session
-                if password:
-                    self._persist_account_password(account_id, email_addr, password)
-                save_gui_session(data)
+                # The core stores the password in the OS credential store; the
+                # session file only keeps non-secret data.
+                save_gui_session(strip_secrets(data))
 
                 cmd = "account.update" if account_to_edit else "account.create"
                 if self.core:
@@ -1885,7 +1797,11 @@ class EasyMailMainWindow(wx.Frame):
                             "Chyba",
                             wx.OK | wx.ICON_ERROR,
                         )
+                    finally:
+                        # The secret was handed to the core; drop it from UI memory.
+                        data.pop("password", None)
                 else:
+                    data.pop("password", None)
                     self._add_account_to_tree(data)
                     self.SetStatusText(f"Účet {email_addr} byl přidán (offline režim)", 0)
 
