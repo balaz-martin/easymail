@@ -112,6 +112,213 @@ def save_gui_session(credentials: Dict[str, Any]) -> None:
         pass
 
 
+class AccessibleContactsDialog(wx.Dialog):
+    """Accessible contacts / address book dialog (Adresář kontaktů) for screen readers."""
+
+    def __init__(self, parent: wx.Window, core: Optional[Any] = None, on_compose_to: Optional[Any] = None):
+        super().__init__(
+            parent,
+            title="Adresář kontaktů",
+            size=(640, 480),
+            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
+        )
+        self.SetName("Adresář kontaktů")
+        self.core = core
+        self.on_compose_to = on_compose_to
+        self.contacts: List[Dict[str, Any]] = []
+
+        panel = wx.Panel(self)
+        sizer = wx.BoxSizer(wx.VERTICAL)
+
+        lbl = wx.StaticText(panel, label="Uložené kontakty v adresáři:")
+        lbl.SetName("Popisek kontaktů")
+        sizer.Add(lbl, 0, wx.ALL, 8)
+
+        self.list_ctrl = wx.ListCtrl(
+            panel,
+            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
+        )
+        self.list_ctrl.SetName("Seznam kontaktů")
+        self.list_ctrl.InsertColumn(0, "Jméno", width=180)
+        self.list_ctrl.InsertColumn(1, "E-mail", width=220)
+        self.list_ctrl.InsertColumn(2, "Poznámka", width=180)
+        self.list_ctrl.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.on_item_activated)
+        sizer.Add(self.list_ctrl, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+        btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_add = wx.Button(panel, label="Přidat kontakt")
+        self.btn_add.SetName("Přidat kontakt")
+        self.btn_add.Bind(wx.EVT_BUTTON, self.on_add_contact)
+        btn_sizer.Add(self.btn_add, 0, wx.RIGHT, 6)
+
+        self.btn_edit = wx.Button(panel, label="Upravit")
+        self.btn_edit.SetName("Upravit kontakt")
+        self.btn_edit.Bind(wx.EVT_BUTTON, self.on_edit_contact)
+        btn_sizer.Add(self.btn_edit, 0, wx.RIGHT, 6)
+
+        self.btn_delete = wx.Button(panel, label="Odstranit")
+        self.btn_delete.SetName("Odstranit kontakt")
+        self.btn_delete.Bind(wx.EVT_BUTTON, self.on_delete_contact)
+        btn_sizer.Add(self.btn_delete, 0, wx.RIGHT, 6)
+
+        self.btn_compose = wx.Button(panel, label="Napsat zprávu")
+        self.btn_compose.SetName("Napsat zprávu vybranému kontaktu")
+        self.btn_compose.Bind(wx.EVT_BUTTON, self.on_compose_message)
+        btn_sizer.Add(self.btn_compose, 0, wx.RIGHT, 6)
+
+        btn_sizer.AddStretchSpacer()
+
+        self.btn_close = wx.Button(panel, wx.ID_CANCEL, label="Zavřít")
+        self.btn_close.SetName("Zavřít adresář")
+        btn_sizer.Add(self.btn_close, 0)
+
+        sizer.Add(btn_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        panel.SetSizer(sizer)
+
+        self.load_contacts()
+        self.CentreOnParent()
+
+    def load_contacts(self) -> None:
+        self.contacts = []
+        if self.core:
+            try:
+                res = None
+                if hasattr(self.core, "list_contacts"):
+                    res = self.core.list_contacts()
+                else:
+                    res = self.core.query("contact.list", None)
+                parsed = json.loads(res) if isinstance(res, str) else res
+                if isinstance(parsed, list):
+                    self.contacts = parsed
+            except Exception:
+                pass
+
+        self.refresh_list()
+
+    def refresh_list(self) -> None:
+        self.list_ctrl.DeleteAllItems()
+        for idx, c in enumerate(self.contacts):
+            name = str(c.get("display_name") or c.get("name") or "")
+            email_addr = str(c.get("email_address") or c.get("email") or "")
+            notes = str(c.get("notes") or c.get("note") or "")
+            self.list_ctrl.InsertItem(idx, name)
+            self.list_ctrl.SetItem(idx, 1, email_addr)
+            self.list_ctrl.SetItem(idx, 2, notes)
+
+        if self.contacts:
+            self.list_ctrl.Select(0)
+            self.list_ctrl.Focus(0)
+
+    def _get_selected_contact(self) -> Optional[Dict[str, Any]]:
+        idx = self.list_ctrl.GetFirstSelected()
+        if 0 <= idx < len(self.contacts):
+            return self.contacts[idx]
+        return None
+
+    def on_add_contact(self, _event: wx.CommandEvent) -> None:
+        dlg_name = wx.TextEntryDialog(self, "Zadejte jméno kontaktu:", "Nový kontakt")
+        if dlg_name.ShowModal() != wx.ID_OK:
+            dlg_name.Destroy()
+            return
+        name = dlg_name.GetValue().strip()
+        dlg_name.Destroy()
+
+        dlg_email = wx.TextEntryDialog(self, "Zadejte e-mailovou adresu:", "Nový kontakt")
+        if dlg_email.ShowModal() != wx.ID_OK:
+            dlg_email.Destroy()
+            return
+        email_addr = dlg_email.GetValue().strip()
+        dlg_email.Destroy()
+
+        dlg_note = wx.TextEntryDialog(self, "Zadejte poznámku (volitelné):", "Nový kontakt")
+        note = dlg_note.GetValue().strip() if dlg_note.ShowModal() == wx.ID_OK else ""
+        dlg_note.Destroy()
+
+        if not email_addr and not name:
+            return
+
+        new_contact = {
+            "id": f"cnt-{len(self.contacts) + 1}",
+            "display_name": name,
+            "email_address": email_addr,
+            "notes": note,
+        }
+        if self.core:
+            try:
+                self.core.execute("contact.save", json.dumps(new_contact))
+            except Exception:
+                pass
+
+        self.contacts.append(new_contact)
+        self.refresh_list()
+
+    def on_edit_contact(self, _event: wx.CommandEvent) -> None:
+        c = self._get_selected_contact()
+        if not c:
+            wx.MessageBox("Vyberte kontakt, který chcete upravit.", "Upravit kontakt", wx.OK | wx.ICON_INFORMATION, self)
+            return
+
+        dlg_name = wx.TextEntryDialog(self, "Upravte jméno kontaktu:", "Upravit kontakt", c.get("display_name", ""))
+        if dlg_name.ShowModal() != wx.ID_OK:
+            dlg_name.Destroy()
+            return
+        c["display_name"] = dlg_name.GetValue().strip()
+        dlg_name.Destroy()
+
+        dlg_email = wx.TextEntryDialog(self, "Upravte e-mail:", "Upravit kontakt", c.get("email_address", ""))
+        if dlg_email.ShowModal() != wx.ID_OK:
+            dlg_email.Destroy()
+            return
+        c["email_address"] = dlg_email.GetValue().strip()
+        dlg_email.Destroy()
+
+        dlg_note = wx.TextEntryDialog(self, "Upravte poznámku:", "Upravit kontakt", c.get("notes", ""))
+        if dlg_note.ShowModal() == wx.ID_OK:
+            c["notes"] = dlg_note.GetValue().strip()
+        dlg_note.Destroy()
+
+        if self.core:
+            try:
+                self.core.execute("contact.save", json.dumps(c))
+            except Exception:
+                pass
+
+        self.refresh_list()
+
+    def on_delete_contact(self, _event: wx.CommandEvent) -> None:
+        c = self._get_selected_contact()
+        if not c:
+            wx.MessageBox("Vyberte kontakt k odstranění.", "Odstranit kontakt", wx.OK | wx.ICON_INFORMATION, self)
+            return
+
+        name = c.get("display_name") or c.get("email_address")
+        if wx.MessageBox(f"Opravdu si přejete smazat kontakt '{name}'?", "Potvrdit smazání", wx.YES_NO | wx.ICON_QUESTION, self) != wx.YES:
+            return
+
+        cid = c.get("id")
+        if self.core and cid:
+            try:
+                self.core.execute("contact.delete", json.dumps({"contact_id": cid}))
+            except Exception:
+                pass
+
+        self.contacts = [item for item in self.contacts if item != c]
+        self.refresh_list()
+
+    def on_compose_message(self, _event: wx.CommandEvent) -> None:
+        c = self._get_selected_contact()
+        if not c:
+            wx.MessageBox("Vyberte kontakt, kterému chcete napsat zprávu.", "Napsat zprávu", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        email_addr = c.get("email_address") or ""
+        self.EndModal(wx.ID_OK)
+        if self.on_compose_to:
+            self.on_compose_to(email_addr)
+
+    def on_item_activated(self, _event: wx.ListEvent) -> None:
+        self.on_compose_message(_event)
+
+
 class VirtualMessageListCtrl(wx.ListCtrl):
     """Accessible virtual ListCtrl that supports 50,000+ items without UI freeze (§10.1)."""
 
@@ -133,7 +340,9 @@ class VirtualMessageListCtrl(wx.ListCtrl):
         if 0 <= item < len(self._items):
             m = self._items[item]
             if column == 0:
-                return str(m.get("status", "Nová"))
+                flagged = " ★" if m.get("is_flagged") or m.get("flagged") else ""
+                status_txt = str(m.get("status", "Nová"))
+                return f"{status_txt}{flagged}"
             elif column == 1:
                 return clean_header_text(m.get("sender", ""))
             elif column == 2:
@@ -543,14 +752,15 @@ class EasyMailMainWindow(wx.Frame):
 
         # Search bar over message list
         search_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        lbl_search = wx.StaticText(self.panel_messages, label="Hledat zprávy (Ctrl+E):")
+        self.lbl_search = wx.StaticText(self.panel_messages, label="Hledat ve zprávách:")
+        self.lbl_search.SetName("Hledat ve zprávách:")
         self.txt_search = wx.TextCtrl(self.panel_messages, style=wx.TE_PROCESS_ENTER)
-        self.txt_search.SetName("Pole pro vyhledávání zpráv")
+        self.txt_search.SetName("Hledat ve zprávách")
         self.txt_search.SetHelpText("Zadejte text a stiskněte Enter pro vyhledání, nebo Escape pro obnovení všech zpráv.")
         self.txt_search.Bind(wx.EVT_TEXT_ENTER, self.on_search_enter)
         self.txt_search.Bind(wx.EVT_KEY_DOWN, self.on_search_key_down)
 
-        search_sizer.Add(lbl_search, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        search_sizer.Add(self.lbl_search, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         search_sizer.Add(self.txt_search, 1, wx.EXPAND)
         messages_sizer.Add(search_sizer, 0, wx.EXPAND | wx.ALL, 6)
 
@@ -558,7 +768,7 @@ class EasyMailMainWindow(wx.Frame):
         self.list_messages = VirtualMessageListCtrl(self.panel_messages)
         self.list_messages.SetName("Seznam zpráv")
         self.list_messages.SetHelpText("Seznam zpráv ve složce. Pohyb šipkami nahoru a dolů. Enter otevře zprávu.")
-        self.list_messages.InsertColumn(0, "Stav", width=90)
+        self.list_messages.InsertColumn(0, "Stav", width=100)
         self.list_messages.InsertColumn(1, "Odesílatel", width=180)
         self.list_messages.InsertColumn(2, "Předmět", width=300)
         self.list_messages.InsertColumn(3, "Datum", width=140)
@@ -657,6 +867,7 @@ class EasyMailMainWindow(wx.Frame):
             (wx.ACCEL_CTRL | wx.ACCEL_ALT, ord("K"), wx.NewIdRef()),
             (wx.ACCEL_CTRL, ord("K"), wx.NewIdRef()),
             (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("F"), wx.NewIdRef()),
+            (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("C"), wx.NewIdRef()),
             (wx.ACCEL_NORMAL, wx.WXK_DELETE, wx.NewIdRef()),
             (wx.ACCEL_SHIFT, wx.WXK_DELETE, wx.NewIdRef()),
         ]
@@ -680,9 +891,10 @@ class EasyMailMainWindow(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda _: self.show_contacts_dialog(), id=accel_entries[16][2])
         self.Bind(wx.EVT_MENU, lambda _: self.show_shortcuts_manager(), id=accel_entries[17][2])
         self.Bind(wx.EVT_MENU, lambda _: self.quick_filter(), id=accel_entries[18][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.search_messages(), id=accel_entries[19][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=False), id=accel_entries[20][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=True), id=accel_entries[21][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.focus_search(), id=accel_entries[19][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.show_contacts_dialog(), id=accel_entries[20][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=False), id=accel_entries[21][2])
+        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=True), id=accel_entries[22][2])
 
         accel_table = wx.AcceleratorTable(
             [wx.AcceleratorEntry(f, k, i) for f, k, i in accel_entries]
@@ -1091,6 +1303,12 @@ class EasyMailMainWindow(wx.Frame):
             permanent = event.ShiftDown()
             self.delete_selected_message(permanent=permanent)
             return
+        elif kc in (ord("M"), ord("m")) and not event.ControlDown() and not event.AltDown():
+            self.toggle_current_read_state()
+            return
+        elif kc in (ord("S"), ord("s")) and not event.ControlDown() and not event.AltDown():
+            self.toggle_current_flagged_state()
+            return
         event.Skip()
 
     def open_message_reader(self, msg: Dict[str, Any]) -> None:
@@ -1165,8 +1383,8 @@ class EasyMailMainWindow(wx.Frame):
         subj = clean_header_text(msg.get("subject", "(Bez předmětu)"))
         if permanent:
             confirm = wx.MessageBox(
-                f"Opravdu si přejete trvale odstranit zprávu '{subj}'?\n\nTato operace je nevratná.",
-                "Trvale smazat zprávu",
+                "Opravdu chcete zprávu trvale odstranit?",
+                "Potvrzení smazání",
                 wx.YES_NO | wx.ICON_WARNING,
                 self,
             )
@@ -1183,8 +1401,7 @@ class EasyMailMainWindow(wx.Frame):
         self._populate_message_list(preferred_index=idx)
         self.list_messages.SetFocus()
 
-        del_status = "trvale smazána" if permanent else "přesunuta do koše"
-        self.SetStatusText(f"Zpráva '{subj}' byla {del_status}", 0)
+        self.SetStatusText("Zpráva byla smazána", 0)
 
         if self.core:
             def _delete_worker() -> None:
@@ -1197,7 +1414,7 @@ class EasyMailMainWindow(wx.Frame):
                             json.dumps({"message_id": msg_id, "is_permanent": permanent}),
                         )
                 except Exception as ex:
-                    wx.CallAfter(self.SetStatusText, f"Chyba při mazání zprávy na serveru: {ex}", 0)
+                    wx.CallAfter(self.SetStatusText, f"Chyba při mazání zprávy: {ex}", 0)
 
             threading.Thread(target=_delete_worker, daemon=True).start()
 
@@ -1221,15 +1438,8 @@ class EasyMailMainWindow(wx.Frame):
             dlg.Destroy()
 
     def search_messages(self) -> None:
-        """Search all messages (Ctrl+Shift+F, §13, §14)."""
-        dlg = wx.TextEntryDialog(self, "Vyhledat zprávy podle odesílatele, předmětu nebo textu:", "Hledat ve všech zprávách")
-        try:
-            if dlg.ShowModal() == wx.ID_OK:
-                term = dlg.GetValue().strip()
-                if term:
-                    self.quick_filter_by_term(term)
-        finally:
-            dlg.Destroy()
+        """Search all messages (Ctrl+Shift+F or Ctrl+E). Focus the accessible search box."""
+        self.focus_search()
 
     def on_search_enter(self, _event: wx.CommandEvent) -> None:
         """Handle Enter key pressed in search box."""
@@ -1242,11 +1452,14 @@ class EasyMailMainWindow(wx.Frame):
 
         def _search_worker() -> None:
             found_msgs = None
-            if self.core and hasattr(self.core, "search_messages"):
+            if self.core:
                 try:
-                    raw_res = self.core.search_messages("", term)
+                    if hasattr(self.core, "search_messages"):
+                        raw_res = self.core.search_messages(term, folder_id=self._current_folder_id, limit=50000)
+                    else:
+                        raw_res = self.core.query("message.search", json.dumps({"query": term, "folder_id": self._current_folder_id}))
                     parsed_res = json.loads(raw_res) if isinstance(raw_res, str) else raw_res
-                    if parsed_res:
+                    if isinstance(parsed_res, list):
                         found_msgs = parsed_res
                 except Exception:
                     pass
@@ -1274,7 +1487,7 @@ class EasyMailMainWindow(wx.Frame):
         self.messages = local_results
         self._populate_message_list()
         self.list_messages.SetFocus()
-        self.SetStatusText(f"Nalezeno {len(self.messages)} zpráv odpovídajících '{term}'", 0)
+        self.SetStatusText(f"Nalezeno zpráv: {len(self.messages)}", 0)
 
     def on_search_key_down(self, event: wx.KeyEvent) -> None:
         """Handle Escape key to clear search and restore current folder messages."""
@@ -1289,13 +1502,13 @@ class EasyMailMainWindow(wx.Frame):
         self.txt_search.Clear()
         self.messages = list(self.all_messages)
         self._populate_message_list()
-        self.SetStatusText(f"Zobrazeny všechny zprávy ({len(self.messages)})", 0)
+        self.SetStatusText(f"Nalezeno zpráv: {len(self.messages)}", 0)
 
     def focus_search(self) -> None:
-        """Focus the search box with Ctrl+E."""
+        """Focus the search box with Ctrl+E or Ctrl+Shift+F."""
         self.txt_search.SetFocus()
         self.txt_search.SelectAll()
-        self.SetStatusText("Vyhledávací pole zpráv", 0)
+        self.SetStatusText("Pole pro vyhledávání zpráv", 0)
 
     def quick_filter_by_term(self, term: str) -> None:
         self.txt_search.SetValue(term)
@@ -1306,7 +1519,7 @@ class EasyMailMainWindow(wx.Frame):
             or t in clean_header_text(m.get("sender", "")).lower()
         ]
         self._populate_message_list()
-        self.SetStatusText(f"Výsledky hledání '{term}': {len(self.messages)} zpráv", 0)
+        self.SetStatusText(f"Nalezeno zpráv: {len(self.messages)}", 0)
 
     def reply_to_selected(self, reply_all: bool = False) -> None:
         msg = self._get_selected_message()
@@ -1516,7 +1729,7 @@ class EasyMailMainWindow(wx.Frame):
             cur = msg.get("status", "Nová")
             is_currently_read = (cur in ["Přečteno", "Viděno"])
             new_is_read = not is_currently_read
-            new_status = "Přečteno" if new_is_read else "Nepřečteno"
+            new_status = "Přečteno" if new_is_read else "Nová"
             msg["status"] = new_status
             self.list_messages.RefreshItem(idx)
             self.SetStatusText(f"Zpráva označena jako {new_status.lower()}", 0)
@@ -1536,6 +1749,35 @@ class EasyMailMainWindow(wx.Frame):
                         pass
 
                 threading.Thread(target=_toggle_worker, args=(msg_id, new_is_read), daemon=True).start()
+
+    def toggle_current_flagged_state(self) -> None:
+        """Toggle flagged / starred status for selected message (S key)."""
+        idx = self.list_messages.GetFirstSelected()
+        if 0 <= idx < len(self.messages):
+            msg = self.messages[idx]
+            cur_flagged = bool(msg.get("is_flagged") or msg.get("flagged", False))
+            new_flagged = not cur_flagged
+            msg["is_flagged"] = new_flagged
+            msg["flagged"] = new_flagged
+            self.list_messages.RefreshItem(idx)
+            status_txt = "s hvězdičkou" if new_flagged else "bez hvězdičky"
+            self.SetStatusText(f"Zpráva označena jako {status_txt}", 0)
+
+            msg_id = str(msg.get("id") or msg.get("uid") or "")
+            if self.core:
+                def _flag_worker(m_id: str, flag: bool) -> None:
+                    try:
+                        if hasattr(self.core, "set_message_flagged"):
+                            self.core.set_message_flagged(m_id, flag)
+                        else:
+                            self.core.execute(
+                                "message.set_flagged",
+                                json.dumps({"message_id": m_id, "is_flagged": flag}),
+                            )
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_flag_worker, args=(msg_id, new_flagged), daemon=True).start()
 
     def focus_folders(self) -> None:
         self.tree_folders.SetFocus()
@@ -1573,7 +1815,10 @@ class EasyMailMainWindow(wx.Frame):
             dlg.Destroy()
 
     def show_contacts_dialog(self) -> None:
-        dlg = ContactsDialog(self, core=self.core)
+        def _on_compose_to(email_addr: str) -> None:
+            self.open_new_composer(initial_draft={"to": [email_addr]})
+
+        dlg = AccessibleContactsDialog(self, core=self.core, on_compose_to=_on_compose_to)
         try:
             dlg.ShowModal()
         finally:
@@ -1683,11 +1928,13 @@ class EasyMailMainWindow(wx.Frame):
             self.delete_selected_message(permanent=False)
         elif action_id == "msg.delete_permanent":
             self.delete_selected_message(permanent=True)
+        elif action_id in ("msg.flag", "msg.star", "msg.toggle_flag"):
+            self.toggle_current_flagged_state()
         elif action_id == "edit.quick_filter":
             self.quick_filter()
         elif action_id == "edit.search_messages":
-            self.search_messages()
-        elif action_id == "tools.contacts":
+            self.focus_search()
+        elif action_id in ("tools.contacts", "contacts.show"):
             self.show_contacts_dialog()
         elif action_id == "tools.rules":
             self.show_rules_dialog()
