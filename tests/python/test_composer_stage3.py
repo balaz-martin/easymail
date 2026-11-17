@@ -104,7 +104,10 @@ def test_composer_forward_mode_prefill(wx_app):
     frame.Destroy()
 
 
-def test_composer_save_draft_dispatches_core_command(wx_app):
+def test_composer_save_draft_dispatches_core_command(wx_app, monkeypatch):
+    # A manual save confirms with a modal message box; never block the test run on it.
+    shown = []
+    monkeypatch.setattr(wx, "MessageBox", lambda *a, **k: shown.append(a) or wx.OK)
     mock_core = MockCore()
     frame = MessageComposerWindow(
         None,
@@ -124,6 +127,7 @@ def test_composer_save_draft_dispatches_core_command(wx_app):
     assert params["to"] == ["target@firma.cz"]
     assert params["subject"] == "Rozepsaný koncept"
     assert params["body"] == "Ahoj, píšu..."
+    assert shown and shown[0][0] == "Koncept byl úspěšně uložen."
 
     frame.Destroy()
 
