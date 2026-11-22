@@ -1,0 +1,268 @@
+"""Uživatelská příručka EasyMail (Nápověda, Uživatelská příručka).
+
+Kapitoly jsou prostý text, aby se daly pohodlně číst odečítačem obrazovky i na
+braillském řádku. Zápis ``[id.akce]`` se při zobrazení nahradí názvem akce
+a její aktuální klávesovou zkratkou z registru akcí, takže příručka vždy
+odpovídá zkratkám, které má uživatel skutečně nastavené (§11, §26.6).
+Řádky jednoho odstavce se při zobrazení spojí do jednoho (braillský řádek).
+"""
+
+import re
+from typing import Any, List, Optional, Tuple
+
+CHAPTERS: List[Tuple[str, str]] = [
+    ("Úvod a rozvržení okna", """\
+EasyMail je poštovní program navržený pro ovládání z klávesnice, s odečítači
+obrazovky (NVDA, JAWS, Předčítání, Orca) a s braillskými řádky.
+
+Hlavní okno má tři části:
+- strom složek vlevo (účty a jejich složky): [view.focus_folders];
+- seznam zpráv otevřené složky: [view.focus_messages];
+- náhled s textem vybrané zprávy: [view.focus_preview].
+
+Mezi částmi se přesouváte uvedenými zkratkami nebo klávesou Tab. Ve stromu
+složek Enter otevře složku a přesune vás rovnou do seznamu zpráv. Šipky vlevo
+a vpravo sbalí a rozbalí účet nebo složku s podsložkami.
+
+Všechny příkazy najdete v nabídkách (Alt). Zkratky, které právě platí, ukáže
+příkaz [help.shortcuts]. Stavový řádek dole oznamuje průběh a výsledek každé
+akce; odečítač ho čte automaticky.
+"""),
+    ("Účty", """\
+Účty spravujete v nabídce Soubor, [tools.accounts].
+
+Seznam.cz a jiné servery: zadáte adresu a heslo; servery se doplní samy.
+Pokud máte u účtu zapnuté dvoufázové ověření, použijte heslo pro aplikace.
+
+Gmail a Microsoft 365 / Outlook.com: přihlášení proběhne ve výchozím
+prohlížeči (OAuth). EasyMail vaše heslo nikdy nevidí. Když přihlášení vyprší,
+aplikace oznámí, že je potřeba se přihlásit znovu (Správa účtů, Přihlásit znovu).
+
+Jméno odesílatele, které zadáte u účtu, vidí jen příjemci vašich zpráv; ve
+stromu složek je účet uveden svou e-mailovou adresou.
+
+Hesla a přihlašovací klíče jsou uložené v úložišti pověření systému
+(ve Windows Správce pověření), nikdy v souborech aplikace.
+"""),
+    ("Čtení pošty", """\
+Vyberte zprávu v seznamu; její text se zobrazí v náhledu. Enter otevře zprávu
+v samostatném okně. Náhled skryjete nebo zobrazíte příkazem [view.toggle_preview].
+
+Stav zprávy je v seznamu vždy vypsaný slovy: Přečteno nebo Nepřečteno,
+případně „s hvězdičkou“ a „s přílohou“.
+
+Zpráva se označí jako přečtená, když na ní chvíli zůstanete (výchozí prodleva
+3 sekundy, nastavitelná v Nastavení, Zobrazení) nebo když ji otevřete Enterem.
+
+Příkazy pro otevřenou nebo vybranou zprávu:
+- [msg.mark_read];
+- [msg.toggle_star];
+- [view.extract_attachments];
+- [view.extract_links] (text odkazu i skutečný cíl);
+- [view.raw_source];
+- [edit.find_in_msg], dále [edit.find_next].
+"""),
+    ("Psaní a odesílání", """\
+Nová zpráva a odpovědi:
+- [msg.new];
+- [msg.reply];
+- [msg.reply_all];
+- [msg.forward].
+
+V okně zprávy:
+- [composer.send];
+- [composer.save_draft];
+- [composer.attach];
+- [composer.toggle_bcc].
+
+Při psaní adresy se nabízejí kontakty z adresáře.
+
+Odeslaná zpráva nejdřív několik sekund čeká ve frontě K odeslání; během té
+doby ji zrušíte příkazem [msg.undo_send]. Zprávy napsané bez připojení počkají
+ve frontě a odešlou se, jakmile budete online; hned je odešle příkaz
+[sync.outbox].
+
+Pokud spojení spadne přesně při odesílání, zpráva dostane stav „Doručení
+neznámé“ a nikdy se neodešle znovu sama: EasyMail nabídne kontrolu ve složce
+Odeslaná pošta, nebo opakované odeslání až po vašem potvrzení.
+"""),
+    ("Složky", """\
+Každý účet má Doručenou poštu, Odeslanou poštu, Koncepty, K odeslání, Koš
+a Nevyžádanou poštu; pod nimi jsou vaše vlastní složky ze serveru.
+
+Práce se složkami (také v místní nabídce stromu, klávesa kontextové nabídky
+nebo Shift+F10):
+- [folder.new];
+- [folder.rename];
+- [folder.delete];
+- [folder.properties].
+
+Speciální složky a složky s podsložkami přejmenovat ani smazat nelze. Před
+smazáním se aplikace zeptá a uvede, kolik zpráv složka na serveru obsahuje.
+
+Práce se zprávami:
+- [msg.move];
+- [msg.copy];
+- [msg.delete];
+- [msg.delete_permanent], vždy po potvrzení;
+- [msg.mark_spam];
+- [msg.not_spam] vrátí omylem označenou zprávu do Doručené pošty.
+
+Koš vysypete v nabídce Nástroje, [tools.empty_trash].
+"""),
+    ("Seznam zpráv: řazení, sloupce, konverzace", """\
+Řazení je v nabídce Zobrazit, Seřadit podle, například [view.sort_date].
+Směr řazení přepne příkaz [view.sort_descending], zprávy jedné konverzace
+seskupí příkaz [view.toggle_threads].
+
+Které sloupce seznam ukazuje a v jakém pořadí je čte odečítač, nastavíte
+v místní nabídce seznamu zpráv (Shift+F10), podnabídka Sloupce, nebo
+v nabídce Zobrazit, [view.list_columns]. Na výběr jsou Stav, Od, Komu,
+Předmět, Datum a Velikost.
+
+Pro braillský řádek zkrátí řádky na jméno odesílatele a krátké datum
+příkaz [view.compact_braille].
+
+Řazení, konverzace, sloupce, náhled, pole hledání, stavový řádek a kompaktní
+zobrazení si aplikace pamatuje i po restartu. Filtr (Jen nepřečtené a podobně)
+se záměrně nepamatuje, aby po spuštění nebyla část pošty skrytá.
+"""),
+    ("Hledání a filtry", """\
+Pole Hledat ve zprávách je nad seznamem zpráv; přejdete do něj příkazem
+[edit.search_messages]. Hledá se při psaní: po krátké pauze se seznam omezí
+na odpovídající zprávy a kurzor zůstává v poli. Enter přejde na výsledky.
+Smazání textu nebo Escape ukáže znovu celou složku. Hledá se v předmětu,
+odesílateli a v uložených textech zpráv; stavový řádek uvede, u kolika zpráv
+text ještě uložený není.
+
+Pole skryjete v nabídce Zobrazit, [view.toggle_search]; zkratka hledání ho
+znovu zobrazí.
+
+Filtry jsou v nabídce Zobrazit, Filtr: všechny zprávy, jen nepřečtené, jen
+s hvězdičkou, jen s přílohami. Rychlé filtrování podle předmětu a odesílatele:
+[edit.quick_filter].
+"""),
+    ("Synchronizace a práce offline", """\
+Příkaz [sync.all] stáhne novou poštu všech účtů a odešle frontu. Na pozadí se
+pošta synchronizuje automaticky podle intervalu v Nastavení, Synchronizace.
+
+Okamžité oznámení nové pošty: Gmail a další servery s IMAP IDLE samy oznámí
+novou zprávu do několika sekund. Servery bez IDLE (například Seznam.cz) se
+aplikace ptá jednou za minutu. Funkci lze vypnout v Nastavení, Synchronizace.
+Po stažení nové pošty se ozve zvuk (Nastavení, Obecné).
+
+Hlídá se Doručená pošta. Zpráva, kterou server rovnou uloží do Nevyžádané
+pošty, se v Doručené neobjeví a zvuk nezazní; rozhoduje o tom filtr nevyžádané
+pošty na serveru, ne EasyMail.
+
+Stahují se Doručená a Odeslaná pošta a složka, kterou otevřete. Volba
+„Synchronizovat všechny složky“ stáhne i ostatní (první synchronizace pak trvá
+déle).
+
+Práce offline (nabídka Soubor, [app.offline_toggle]): stažené zprávy můžete
+číst a psát nové; změny stavu (přečteno, hvězdička) počkají na připojení. Po
+připojení se použijí, jen pokud je mezitím nezměnilo jiné zařízení; zprávy,
+které jinde smazali, aplikace vyjmenuje.
+"""),
+    ("Bezpečnost", """\
+Zprávy se zobrazují jako prostý text. Vzdálené obrázky a jiný obsah
+z internetu se nikdy nenačítají automaticky.
+
+Odkazy: příkaz [view.extract_links] ukazuje text odkazu i skutečný cíl.
+U podezřelých odkazů (jiný cíl, než říká text, adresa IP, podobně vypadající
+doména) se před otevřením zobrazí varování s důvody.
+
+Ověření odesílatele: u stažené zprávy aplikace uvede, zda doména odesílatele
+zprávu potvrdila (SPF, DKIM, DMARC), podle výsledku, který zapsal server vašeho
+poskytovatele. „Odesílatel ověřen“ znamená jen to, že zpráva opravdu pochází
+z dané domény; neznamená, že je zpráva bezpečná, ani kdo ji napsal. Při
+selhání ověření aplikace varuje: adresa odesílatele může být podvržená.
+
+Přílohy se ukládají jen na místo, které zvolíte; spustitelné soubory aplikace
+sama neotevírá.
+
+Místní data (zprávy, kontakty, nastavení) jsou v šifrované databázi; klíč je
+v úložišti pověření systému.
+"""),
+    ("Pravidla zpráv", """\
+Pravidla automaticky zpracují novou poštu v Doručené poště: přesunou zprávu
+do složky, označí ji jako přečtenou nebo jí dají hvězdičku. Spravujete je
+v nabídce Nástroje, [tools.rules]. Pravidlo podle odesílatele vybrané zprávy
+vytvoří příkaz [msg.rule_from_sender].
+
+Pravidla se nespouštějí při prvním stažení schránky, jen na nově příchozí
+poštu. Pokud cílová složka pravidla zmizí, aplikace na to upozorní a pravidlo
+nepoužije.
+"""),
+    ("Kontakty, import a export", """\
+Adresář otevřete v nabídce Nástroje, [tools.contacts]. Odesílatele vybrané
+zprávy do něj přidá příkaz [msg.add_sender_contact].
+
+V nabídce Soubor, [file.import_export]: export zpráv do EML nebo MBOX, import
+z MBOX do zvolené složky na serveru, import a export kontaktů vCard. Uloženou
+zprávu otevřete příkazem [file.open_eml], vybranou zprávu uložíte příkazem
+[file.save_as].
+"""),
+    ("Nastavení a klávesové zkratky", """\
+Nastavení otevřete v nabídce Nástroje, [tools.settings]. Kategorie: Obecné,
+Zobrazení, Přístupnost, Synchronizace, Soukromí a zabezpečení, Vytváření
+zpráv, Úložiště.
+
+Klávesové zkratky změníte v nabídce Nástroje, [tools.shortcuts].
+Jednopísmenné zkratky jsou ve výchozím stavu vypnuté (bezpečný režim
+v Nastavení, Přístupnost), aby nedošlo k nechtěné akci při psaní.
+
+Zkratky platné v aktuálním místě ukáže příkaz [help.shortcuts].
+"""),
+    ("Řešení problémů", """\
+Zpráva chybí v Doručené poště: podívejte se do Nevyžádané pošty; o tom, kam
+zpráva dorazí, rozhoduje filtr serveru. Omylem zařazenou zprávu vrátíte
+příkazem [msg.not_spam] (nabídka Zpráva). Ve webové poště poskytovatele si
+můžete odesílatele přidat mezi důvěryhodné.
+
+Pošta se nestahuje: zkontrolujte, že nepracujete offline (stavový řádek,
+pole vpravo), a spusťte [sync.all]. Chyby přihlášení oznámí stavový řádek
+a Správa účtů.
+
+V nabídce Nápověda:
+- [help.event_log] ukazuje, co aplikace dělala, bez obsahu zpráv a hesel;
+- [help.diagnostics] připraví zprávu pro podporu, před uložením ji uvidíte
+celou;
+- [help.audio_test] vyzkouší odečítač a zvuk.
+"""),
+]
+
+_MARK = re.compile(r"\[([a-z_]+\.[a-z_]+)\]")
+
+
+def resolve(text: str, registry: Optional[Any]) -> str:
+    """Replace ``[id.akce]`` with the action's name and its current shortcut."""
+
+    def one(m: "re.Match[str]") -> str:
+        action = registry.get(m.group(1)) if registry is not None else None
+        if action is None:
+            return m.group(0)
+        name = action.name_cs.rstrip(".").rstrip()
+        key = action.current_shortcut if action.is_enabled else None
+        return f"{name} ({key})" if key else name
+
+    return _MARK.sub(one, text)
+
+
+def reflow(text: str) -> str:
+    """One line per paragraph or list item (no breaks inside a sentence on a
+    Braille display); paragraphs stay separated by an empty line."""
+    out: List[str] = []
+    for line in text.strip().split("\n"):
+        line = line.strip()
+        if not line:
+            out.append("")
+        elif line.startswith("- ") or not out or out[-1] == "":
+            out.append(line)
+        else:
+            out[-1] += " " + line
+    return "\n".join(out)
+
+
+def chapters(registry: Optional[Any]) -> List[Tuple[str, str]]:
+    return [(title, reflow(resolve(text, registry))) for title, text in CHAPTERS]

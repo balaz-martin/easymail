@@ -88,6 +88,10 @@ SETTINGS: List[Setting] = [
     Setting("sync.interval_minutes", "sync", "Automatická synchronizace (minuty)",
             "Jak často se pošta synchronizuje na pozadí. 0 znamená jen při spuštění a ručně (F5).",
             15, kind="int", minimum=0, maximum=240),
+    Setting("sync.idle", "sync", "Okamžitě zjišťovat novou poštu (IMAP IDLE)",
+            "Server sám oznámí novou zprávu, smazání nebo změnu stavu v Doručené poště a aplikace hned "
+            "synchronizuje, bez čekání na automatickou synchronizaci. Pro každý účet zůstane otevřené jedno "
+            "spojení. Servery bez IDLE se synchronizují podle intervalu.", True),
     Setting("sync.prefetch_bodies", "sync", "Přednačítat obsah nových zpráv",
             "Stáhne obsah nově přijatých zpráv hned po synchronizaci, aby byl dostupný offline. "
             "Vypnuto: obsah se stahuje až při otevření zprávy.", False),

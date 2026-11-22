@@ -823,12 +823,19 @@ fn persist_events(db: &mut Database, events: &[easymail_core::EventEnvelope]) ->
             let msg_id = evt.payload.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
             let body_text = evt.payload.get("text_body").and_then(|v| v.as_str()).unwrap_or("");
             if !msg_id.is_empty() && !body_text.trim().is_empty() {
+                // The sender authentication found when the message was fetched
+                // is kept with the body: it is shown again offline (§9.3).
+                let previous = db.messages().get_body(msg_id).ok().flatten().map(|b| b.source_metadata);
+                let source_metadata = match evt.payload.get("authentication") {
+                    Some(auth) if !auth.is_null() => serde_json::json!({ "authentication": auth }).to_string(),
+                    _ => previous.unwrap_or_else(|| "{}".to_string()),
+                };
                 let rec = MessageBodyRecord {
                     message_id: msg_id.to_string(),
                     text_content: Some(body_text.to_string()),
                     parsing_state: "parsed".to_string(),
                     content_hash: "".to_string(),
-                    source_metadata: "{}".to_string(),
+                    source_metadata,
                     created_at: chrono::Utc::now().to_rfc3339(),
                 };
                 let _ = db.messages().save_body(&rec);
@@ -1961,6 +1968,34 @@ impl EasyMailCorePy {
 
     /// Body already stored in the local encrypted cache, or `None`. Never contacts
     /// the server, so it is safe to call from the GUI thread (§3.2, §10.5).
+    /// Watch the account's inbox with IMAP IDLE (§6.2); `mailbox.changed`
+    /// events follow. Returns false when it is already watched.
+    fn start_idle(&self, account_id: String) -> PyResult<bool> {
+        self.inner.read().unwrap().start_idle(&account_id).map_err(|e| core_error_to_pyerr(&e))
+    }
+
+    #[pyo3(signature = (account_id = None))]
+    fn stop_idle(&self, account_id: Option<String>) {
+        match account_id {
+            Some(id) => self.inner.read().unwrap().stop_idle(&id),
+            None => self.inner.read().unwrap().stop_all_idle(),
+        }
+    }
+
+    fn idle_accounts(&self) -> Vec<String> {
+        self.inner.read().unwrap().idle_accounts()
+    }
+
+    /// Sender authentication (SPF / DKIM / DMARC) recorded when the message
+    /// was fetched, as JSON (`verdict`, `short_cs`, `text_cs`, ...), or `None`.
+    fn get_message_authentication(&self, message_id: String) -> Option<String> {
+        let guard = self.database.lock().ok()?;
+        let db = guard.as_ref()?;
+        let body = db.messages().get_body(message_id.trim()).ok().flatten()?;
+        let meta: serde_json::Value = serde_json::from_str(&body.source_metadata).ok()?;
+        meta.get("authentication").filter(|a| a.is_object()).map(|a| a.to_string())
+    }
+
     fn get_cached_message_body(&self, message_id: String) -> Option<String> {
         let guard = self.database.lock().ok()?;
         let db = guard.as_ref()?;
@@ -3439,6 +3474,31 @@ mod sync_persistence_tests {
             "account_id": acct, "folder": "INBOX", "role": "inbox", "uidvalidity": 7,
             "unseen": [1, 2, 3], "flagged": [], "removed": []}));
         assert!(apply_flag_state(&db, &evt2).is_none());
+    }
+
+    #[test]
+    fn sender_authentication_is_kept_with_the_body() {
+        let acct = "acc:jan@seznam.cz";
+        let mut db = db_with_account(acct);
+        persist_sync_batch(
+            &db,
+            acct,
+            &serde_json::json!({"folders": [{"remote_name": "INBOX"}],
+                                                          "messages": [header(1, 7, "inbox", "INBOX")]}),
+        );
+        let id = imap_folders::message_id(acct, imap_folders::ROLE_INBOX, "INBOX", 1);
+        let body = |auth: serde_json::Value| {
+            easymail_core::EventEnvelope::new("message.body_loaded", None)
+                .with_payload(serde_json::json!({"message_id": id, "text_body": "Text", "authentication": auth}))
+        };
+        persist_events(&mut db, &[body(serde_json::json!({"verdict": "pass", "short_cs": "Odesílatel ověřen"}))]);
+        let meta = |db: &Database| -> serde_json::Value {
+            serde_json::from_str(&db.messages().get_body(&id).unwrap().unwrap().source_metadata).unwrap()
+        };
+        assert_eq!(meta(&db)["authentication"]["verdict"], "pass");
+        // Loaded again from the in-memory cache (no result in the event): the stored one stays.
+        persist_events(&mut db, &[body(serde_json::Value::Null)]);
+        assert_eq!(meta(&db)["authentication"]["verdict"], "pass");
     }
 
     #[test]

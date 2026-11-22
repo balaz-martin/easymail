@@ -44,6 +44,18 @@ folder's cache.
    (never INBOX) and report what was removed.
 5. Run rules on new inbox mail of an incremental sync (never on the first download).
 
+IMAP IDLE (§6.2; setting "Okamžitě zjišťovat novou poštu", on by default): one
+watcher thread per signed-in account keeps its own connection on INBOX
+(`EXAMINE`, read-only) in `IDLE`. `EXISTS`, `EXPUNGE`, `VANISHED` or `FETCH`
+lines end the IDLE (`DONE`) and report `mailbox.changed`; the UI then runs the
+usual incremental `sync.account` (one sync per burst, 1.5 s delay). IDLE is
+renewed every 9 minutes (a silently dropped connection is noticed); a lost connection is retried after 5 s doubling to
+5 min (±20 % jitter). Without the IDLE capability (Seznam.cz) the same connection
+sends `NOOP` every 60 s and reports the `EXISTS` / `EXPUNGE` / `FETCH` lines of the
+answer the same way (`idle.started` with `mode: "noop"`). Authentication problems stop the watcher (`idle.stopped`). Work
+offline, account removal, closing the window and shutdown close the
+connections within about 5 s.
+
 Opening a folder fetches its new headers at once in its own connection
 (`sync.folder`), without waiting for a running sync of a large inbox. For
 Sent the UI asks with `role: "sent"`: the core finds the folder in its LIST
@@ -51,7 +63,16 @@ and stores the messages under the Sent role (also when Sent is opened by
 name), so they never appear twice.
 
 Bodies are fetched on open (`BODY.PEEK[]`, so not marked read); prefetch is
-opt-in. Attachments are decoded from the cached message only when saved.
+opt-in.
+
+Sender authentication (§9.3): from the raw message the core takes the topmost
+`Authentication-Results` header whose authentication service id belongs to the
+account's provider (domain of the IMAP server and of the address; Gmail also
+`google.com`, Microsoft `outlook.com` / `office365.com` / `microsoft.com`). Headers of
+other ids are ignored, as a sender can write them. DMARC decides; without DMARC
+an aligned DKIM or SPF pass. The result is stored with the body
+(`message_bodies.source_metadata`) and shown in the preview header and the
+reading window; a failure is announced. No DNS queries of its own. Attachments are decoded from the cached message only when saved.
 
 ## Message operations (§4.3)
 

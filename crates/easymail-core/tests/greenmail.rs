@@ -990,3 +990,47 @@ fn sync_finds_read_star_and_deletions_made_by_another_client() {
     assert_eq!(uids("removed"), vec![u3 as u64]);
     core.shutdown(2000).unwrap();
 }
+
+#[test]
+fn idle_reports_new_mail_at_once_and_stops_when_offline() {
+    let mut core = new_core(None);
+    let acct = add_account(&core, smtps_port(), "Sent");
+    assert!(core.start_idle(&acct).unwrap());
+    assert!(!core.start_idle(&acct).unwrap(), "one watcher per account");
+    let started = wait_for(&core, |t| t == "idle.started" || t == "idle.unsupported", 30_000).expect("idle state");
+    assert_eq!(started.event_type, "idle.started", "GreenMail supports IDLE");
+
+    // Another client delivers a message to the inbox: reported without a sync.
+    let mut raw = Raw::login(JAN);
+    let t = Instant::now();
+    raw.append("INBOX", &message("IDLE", &format!("{}@x", unique("idle"))), "");
+    let changed = wait_for(&core, |t| t == "mailbox.changed", 30_000).expect("mailbox.changed");
+    assert_eq!(changed.payload["folder"], "INBOX");
+    assert!(changed.payload["changes"].as_array().unwrap().iter().any(|c| c == "exists"));
+    assert!(t.elapsed() < Duration::from_secs(15), "at once, not at the next periodic sync");
+
+    // Work offline: the connection is closed within a few seconds.
+    core.set_offline(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !core.idle_accounts().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(core.idle_accounts().is_empty());
+    assert!(core.start_idle(&acct).is_err(), "nothing starts offline");
+    core.shutdown(2000).unwrap();
+}
+
+#[test]
+fn without_idle_noop_polling_reports_new_mail() {
+    let mut core = new_core(None);
+    let acct = add_account(&core, smtps_port(), "Sent");
+    assert!(core.start_idle_noop_for_tests(&acct, Duration::from_secs(2)).unwrap());
+    let started = wait_for(&core, |t| t == "idle.started", 30_000).expect("started");
+    assert_eq!(started.payload["mode"], "noop");
+    let mut raw = Raw::login(JAN);
+    raw.append("INBOX", &message("NOOP", &format!("{}@x", unique("noop"))), "");
+    let changed = wait_for(&core, |t| t == "mailbox.changed", 20_000).expect("mailbox.changed after a NOOP");
+    assert!(changed.payload["changes"].as_array().unwrap().iter().any(|c| c == "exists"));
+    core.stop_idle(&acct);
+    core.shutdown(2000).unwrap();
+}

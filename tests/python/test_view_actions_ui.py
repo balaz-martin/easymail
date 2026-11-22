@@ -733,3 +733,142 @@ def test_sort_order_and_threads_are_remembered_but_not_the_filter(win):
     assert (w._sort_key, w._sort_descending, w._threads) == ("size", True, False)
     assert w.GetMenuBar().items_by_action["view.sort_size"][0].IsChecked()
     assert not core.save_settings.called
+
+
+class _Act:
+    def __init__(self, item):
+        self.item = item
+
+    def GetItem(self):
+        return self.item
+
+
+def test_enter_on_a_folder_opens_it_at_once_and_goes_to_the_messages(win, monkeypatch):
+    w, _core, _ = win
+    opened = []
+    monkeypatch.setattr(w, "on_folder_selected", lambda ev: opened.append(w.tree_folders.GetItemText(ev.GetItem())))
+    monkeypatch.setattr(w.list_messages, "SetFocus", lambda: opened.append("focus:list"))
+    account = w._account_tree_node(ACCT)
+    sent, _cookie = w.tree_folders.GetFirstChild(account)
+    sent = w.tree_folders.GetNextSibling(sent)  # Odeslaná pošta
+    w.tree_folders.SelectItem(sent)  # the selection delay starts
+    w.on_tree_item_activated(_Act(sent))
+    assert opened == ["Odeslaná pošta", "focus:list"], "opened without waiting, then the list"
+    assert not w._folder_select_timer.IsRunning()
+    assert status(w).startswith("Seznam zpráv:")
+    # Enter on the folder already open: just the list.
+    opened.clear()
+    w.on_tree_item_activated(_Act(sent))
+    assert opened == ["focus:list"]
+
+
+FAIL_AUTH = {"verdict": "fail", "short_cs": "POZOR: odesílatel neověřen",
+             "text_cs": "Pozor: doména v adrese odesílatele (firma.cz) tuto zprávu nepotvrdila (DMARC selhal)."}
+PASS_AUTH = {"verdict": "pass", "short_cs": "Odesílatel ověřen",
+             "text_cs": "Odesílatel ověřen: doména firma.cz potvrdila, že zprávu odeslala (DMARC)."}
+
+
+def test_sender_authentication_is_shown_and_a_failure_announced(win):
+    w, core, _ = win
+    row = _row(w, 3)
+    w.list_messages.Select(row)
+    m3 = w.messages[row]
+    # The body arrives with the provider's result: a failure is announced.
+    w.handle_backend_event(type("E", (), {"event_type": "message.body_loaded", "account_id": ACCT, "payload": {
+        "message_id": m3["id"], "text_body": "Text", "attachments": [], "authentication": FAIL_AUTH}})())
+    assert m3["authentication"]["verdict"] == "fail"
+    assert w.txt_preview_headers.GetLabel().endswith("| POZOR: odesílatel neověřen")
+    assert "DMARC selhal" in status(w)
+
+
+def test_cached_messages_show_the_stored_result(win):
+    w, core, _ = win
+    m1 = next(m for m in w.all_messages if m["uid"] == 1)
+    core.get_cached_message_body.return_value = "Uložený text"
+    core.get_message_authentication.return_value = json.dumps(PASS_AUTH)
+    w._request_message_body(m1)
+    assert m1["authentication"]["verdict"] == "pass"
+    w._show_preview_headers(m1)
+    assert w.txt_preview_headers.GetLabel().endswith("| Odesílatel ověřen")
+
+
+def test_reader_window_explains_the_result(wx_app):
+    from easymail.ui.reader_window import MessageReaderWindow
+
+    core = MagicMock()
+    core.get_message_authentication.return_value = json.dumps(PASS_AUTH)
+    core.get_cached_message_body.return_value = "Text"
+    r = MessageReaderWindow(None, {"id": "m1", "subject": "S", "sender": "Eva <eva@firma.cz>", "date": ""}, core=core)
+    try:
+        assert r.lbl_security.GetLabel().startswith("Odesílatel ověřen: doména firma.cz")
+        assert "šifrované spojení" in r.lbl_security.GetLabel()
+        r.message["authentication"] = FAIL_AUTH
+        r.show_authentication()
+        assert r.lbl_security.GetLabel().startswith("Pozor:")
+    finally:
+        r.Destroy()
+
+
+def test_idle_watches_signed_in_accounts_and_a_change_syncs_that_account(win, monkeypatch):
+    w, core, _ = win
+    monkeypatch.setattr(w, "_has_account_credential", lambda acct: True)
+    w.settings.values["sync.idle"] = True
+    w.handle_backend_event(type("E", (), {"event_type": "sync.completed", "payload": {}, "account_id": None})())
+    core.start_idle.assert_called_with(ACCT)
+
+    calls = []
+    monkeypatch.setattr(main_window.wx, "CallLater", lambda ms, fn, *a: calls.append((ms, fn, a)) or MagicMock(
+        IsRunning=lambda: False))
+    w.handle_backend_event(type("E", (), {"event_type": "mailbox.changed", "account_id": ACCT,
+                                          "payload": {"account_id": ACCT, "folder": "INBOX", "changes": ["exists"]}})())
+    assert calls and calls[0][0] == w.IDLE_SYNC_DELAY_MS
+    calls[0][1](*calls[0][2])  # the delay ran out
+    cmd, params = core.execute.call_args[0]
+    assert cmd == "sync.account" and json.loads(params) == {"account_id": ACCT}
+
+    # Switched off in the settings: every watcher stops; off: nothing starts.
+    w.settings.values["sync.idle"] = False
+    w.apply_settings(changed=["sync.idle"])
+    core.stop_idle.assert_called_with()
+    core.start_idle.reset_mock()
+    w.ensure_idle()
+    assert not core.start_idle.called
+
+
+def test_manual_lists_chapters_with_the_current_shortcuts(wx_app):
+    import re as _re
+
+    from easymail.actions.registry import get_default_registry
+    from easymail.help_text import CHAPTERS, chapters
+    from easymail.ui.manual_dialog import ManualDialog
+
+    registry = get_default_registry()
+    text = "\n".join(t for _title, t in chapters(registry))
+    assert "Nová zpráva (Ctrl+N)" in text and "Odeslat a přijmout vše (F5)" in text
+    leftover = _re.findall(r"\[[a-z_]+\.[a-z_]+\]", text)
+    assert not leftover, f"every [action] is a real action: {leftover}"
+    # One line per paragraph: no break inside a sentence on a Braille display.
+    first_chapter = chapters(registry)[0][1]
+    assert "obrazovky (NVDA, JAWS, Předčítání, Orca) a s braillskými řádky." in first_chapter
+    assert all(not p.startswith(" ") for p in first_chapter.split("\n"))
+    # A changed shortcut shows in the manual.
+    registry.get("msg.new").current_shortcut = "Ctrl+Alt+N"
+    try:
+        assert "Nová zpráva (Ctrl+Alt+N)" in "".join(t for _x, t in chapters(registry))
+    finally:
+        registry.get("msg.new").current_shortcut = "Ctrl+N"
+    dlg = ManualDialog(None, registry)
+    try:
+        assert dlg.list.GetCount() == len(CHAPTERS)
+        dlg.list.SetSelection(3)
+        dlg.show(3)
+        assert dlg.text.GetValue().startswith(CHAPTERS[3][0])
+    finally:
+        dlg.Destroy()
+
+
+def test_manual_is_in_the_help_menu(win):
+    w, _core, _ = win
+    item = w.GetMenuBar().items_by_action["help.manual"][0]
+    assert item.GetItemLabelText().startswith("Uživatelská příručka")
+    assert "Shift+F1" in item.GetItemLabel()

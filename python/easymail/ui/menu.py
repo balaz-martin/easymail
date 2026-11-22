@@ -57,7 +57,7 @@ MENU_LAYOUT: List[tuple] = [
         "tools.empty_trash", "tools.db_maintenance", None,
         "tools.settings",
     ]),
-    ("Nápov&ěda", ["help.shortcuts", "help.audio_test", "help.event_log", "help.diagnostics", None, "help.about"]),
+    ("Nápov&ěda", ["help.manual", "help.shortcuts", "help.audio_test", "help.event_log", "help.diagnostics", None, "help.about"]),
 ]
 
 

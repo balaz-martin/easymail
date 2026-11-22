@@ -13,9 +13,11 @@ verified manually with screen readers** (see [accessibility-test-plan.md](access
 | Encrypted database (SQLCipher + FTS5), key in OS store, backups, integrity check | §5, §14 | Done |
 | Accounts: password / app password, OAuth2 PKCE for Gmail and Microsoft 365, manual servers, re-authentication | §5.2, §6 | Done |
 | IMAP sync: INBOX, Sent, open folder; UIDVALIDITY; incremental by UID; folder tree with hierarchy; removal and rename of server folders | §4.2 | Done |
+| IMAP IDLE on every account's inbox: new mail, deletions and read / star changes at once; renewal, backoff, stops offline | §6.2 | Done (no CONDSTORE/QRESYNC yet) |
 | Message operations: move, copy, delete to Trash, permanent delete, empty Trash, new folder / subfolder, not junk | §4.3 | Done (server first) |
 | Read / star, offline pending changes | §4.3, §6.4 | Done |
 | Reading: plain text, headers, security summary, link list with phishing checks, attachments, source (Ctrl+U), save as .eml | §8, §9 | Done |
+| Sender authentication: SPF / DKIM / DMARC from the account provider's `Authentication-Results`, explained in Czech, never presented as proof of safety | §9.3, §28 | Done (no own DNS checks) |
 | Compose, reply, forward, drafts (persistent), contacts autocomplete | §8 | Done |
 | Durable outbox with undo-send, retries, `DELIVERY_UNKNOWN` handling and check in Sent | §7 | Done |
 | Search: full-text, quick filter, unread / starred / attachment filters, local folders (Koncepty, K odeslání) | §14 | Done |
@@ -32,6 +34,5 @@ verified manually with screen readers** (see [accessibility-test-plan.md](access
 * Manual accessibility runs (NVDA, JAWS, Narrator, Orca, Braille).
 * Linux build and tests.
 * Trusted code-signing certificate (installer exists, signing step tested with a test certificate); update channel.
-* SPF / DKIM / DMARC evaluation.
 * HTML rendering (deliberately off; plain text only).
 * Performance measurement on the defined reference PC (§10.5); development-PC results in performance.md.

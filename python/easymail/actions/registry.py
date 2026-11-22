@@ -637,6 +637,14 @@ def create_default_actions() -> List[Action]:
             announcement_template="Přehled klávesových zkratek",
         ),
         Action(
+            action_id="help.manual",
+            name_cs="Uživatelská příručka...",
+            description_cs="Návod k používání aplikace EasyMail po kapitolách",
+            scope=ActionScope.GLOBAL,
+            default_shortcut="Shift+F1",
+            announcement_template="Uživatelská příručka",
+        ),
+        Action(
             action_id="help.audio_test",
             name_cs="Test odečítače a zvuku...",
             description_cs="Otestovat podporu odečítače a zvukový výstup",

@@ -898,6 +898,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.tree_folders.SetHelpText("Strom účtů a složek pošty. Pohyb šipkami.")
         self.tree_root = self.tree_folders.AddRoot("Kořen")
         self.tree_folders.Bind(wx.EVT_TREE_SEL_CHANGED, self._on_tree_selection_changed)
+        # Enter (or double click) on a folder: open it now and go to its messages.
+        self.tree_folders.Bind(wx.EVT_TREE_ITEM_ACTIVATED, self.on_tree_item_activated)
         # Context menu key / Shift+F10 / right click: folder actions.
         self.tree_folders.Bind(wx.EVT_TREE_ITEM_MENU, self.on_tree_context_menu)
         self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy_stop_timers)
@@ -1777,7 +1779,28 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             self.on_new_mail(payload if isinstance(payload, dict) else {})
             return
 
+        if event_type == "mailbox.changed":
+            self.on_mailbox_changed(str(payload.get("account_id") or getattr(evt, "account_id", "") or ""))
+            return
+
+        if event_type in ("idle.unsupported", "idle.stopped"):
+            # Recorded in the event log above; the user is told once why mail
+            # now arrives only with the periodic sync.
+            acct = next((a for a in self.accounts if str(a.get("id")) == str(payload.get("account_id"))), None)
+            who = account_label(acct) if acct else "účtu"
+            if event_type == "idle.unsupported":  # older cores; now the NOOP fallback is used
+                text = (f"Server {who} nepodporuje okamžité oznámení nové pošty (IMAP IDLE); "
+                        "pošta se synchronizuje podle intervalu a klávesou F5.")
+            else:
+                text = (f"Okamžité oznámení nové pošty pro {who} se zastavilo (přihlášení: "
+                        f"{payload.get('code') or 'chyba'}); pošta se synchronizuje podle intervalu a klávesou F5.")
+            self.SetStatusText(text, 0)
+            return
+        if event_type == "idle.started":
+            return
+
         if event_type == "sync.completed":
+            self.ensure_idle()
             if getattr(self, "last_sync_error", None):
                 return  # keep the error visible
             parts = [f"Synchronizace dokončena. {self._view_label()}: {len(self.messages)} zpráv."]
@@ -1863,6 +1886,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                     m["body_loaded"] = True
                     if set_attachment_state(m, attachments):
                         self.list_messages.RefreshItem(idx)
+                    if isinstance(payload.get("authentication"), dict):
+                        self._set_authentication(m, payload["authentication"])
 
             idx = self.list_messages.GetFirstSelected()
             if 0 <= idx < len(self.messages):
@@ -2188,6 +2213,23 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         else:
             self._folder_select_timer = wx.CallLater(self.FOLDER_SELECT_DELAY_MS, self._open_pending_folder)
 
+    def on_tree_item_activated(self, event: Any) -> None:
+        """Enter on a folder: open it without waiting for the selection delay
+        and move to the message list (the list fills in as it loads)."""
+        item = event.GetItem() if event is not None else self.tree_folders.GetSelection()
+        if item is None or not item.IsOk():
+            return
+        if item != self.tree_folders.GetSelection():
+            self.tree_folders.SelectItem(item)
+        timer = getattr(self, "_folder_select_timer", None)
+        if timer is not None and timer.IsRunning():
+            timer.Stop()
+            self._open_pending_folder()  # the selection had not opened it yet
+        self.list_messages.SetFocus()
+        count = len(self.messages)
+        self.SetStatusText(f"Seznam zpráv: {self._view_label()}"
+                           + (f", {czech_count(count, 'zpráva', 'zprávy', 'zpráv')}." if count else "."), 0)
+
     def _on_destroy_stop_timers(self, event: wx.WindowDestroyEvent) -> None:
         """A pending folder-selection timer must not fire into a destroyed window."""
         if event.GetEventObject() is self:
@@ -2276,8 +2318,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 self.SetStatusText(f"Koncept: {clean_subj}, {clean_sender}. Enter koncept otevře.", 0)
                 return
 
-            headers_info = f"Od: {clean_sender} | Předmět: {clean_subj} | Datum: {clean_date}"
-            self.txt_preview_headers.SetLabel(headers_info)
+            self._show_preview_headers(msg)
 
             atts = msg.get("attachments", [])
             self._update_preview_attachments(atts)
@@ -2291,7 +2332,9 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 if self.core:
                     self._request_message_body(msg)
 
-            self.SetStatusText(f"Zpráva: {clean_subj} od {clean_sender}", 0)
+            auth = msg.get("authentication") or {}
+            warning = f" {auth.get('text_cs')}" if auth.get("verdict") == "fail" and auth.get("text_cs") else ""
+            self.SetStatusText(f"Zpráva: {clean_subj} od {clean_sender}.{warning}", 0)
             if self._user_selected_message():
                 self._schedule_mark_read(msg)
             elif self._mark_read_timer is not None:
@@ -2837,6 +2880,13 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             except Exception:
                 cached = None
             if cached:
+                if "authentication" not in msg and hasattr(self.core, "get_message_authentication"):
+                    try:
+                        raw_auth = self.core.get_message_authentication(msg_id)
+                        if raw_auth:
+                            self._set_authentication(msg, json.loads(raw_auth))
+                    except Exception:
+                        pass
                 self._on_body_fetched_direct(msg_id, cached, None)
                 return
 
@@ -2857,6 +2907,28 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         except Exception as ex:
             self._body_requests_in_flight.discard(msg_id)
             self._on_body_fetched_direct(msg_id, f"Chyba při načítání textu zprávy: {ex}", [])
+
+    def _show_preview_headers(self, msg: Dict[str, Any]) -> None:
+        """Header line of the preview, with the sender authentication when known."""
+        info = (f"Od: {clean_header_text(msg.get('sender', ''))} | Předmět: {clean_header_text(msg.get('subject', ''))}"
+                f" | Datum: {clean_header_text(msg.get('date', ''))}")
+        auth = msg.get("authentication") or {}
+        if auth.get("short_cs"):
+            info += f" | {auth['short_cs']}"
+        self.txt_preview_headers.SetLabel(info)
+
+    def _set_authentication(self, msg: Dict[str, Any], auth: Dict[str, Any]) -> None:
+        """SPF / DKIM / DMARC result of a message (§9.3): in the preview header
+        and open reading windows; a failure is also announced."""
+        msg["authentication"] = auth
+        selected = self._get_selected_message()
+        if selected is msg:
+            self._show_preview_headers(msg)
+            if auth.get("verdict") == "fail" and auth.get("text_cs"):
+                self.announce(str(auth["text_cs"]))
+        for reader in list(getattr(self, "open_readers", [])):
+            if getattr(reader, "message", None) is msg and hasattr(reader, "show_authentication"):
+                reader.show_authentication()
 
     def _message_index(self, msg_id: str) -> Optional[int]:
         """Row of a message in the list. The selected row is checked first (it
@@ -3226,6 +3298,11 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 self._populate_message_list()
             if getattr(self, "menu_bar", None) is not None:
                 self.menu_bar.refresh_checks()
+        if changed is not None and "sync.idle" in changed:
+            if st.get("sync.idle"):
+                self.ensure_idle()
+            elif self.core and hasattr(self.core, "stop_idle"):
+                self.core.stop_idle()  # every account
         if changed is None or "display.show_search" in changed:
             if bool(st.get("display.show_search")) != self.search_visible:
                 self.toggle_search_box(bool(st.get("display.show_search")), remember=False)
@@ -3472,6 +3549,45 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             old.Destroy()
         self._setup_shortcuts()
 
+    #: A burst of IDLE notifications (several messages at once) makes one sync.
+    IDLE_SYNC_DELAY_MS = 1500
+
+    def ensure_idle(self) -> None:
+        """Watch every signed-in account's inbox with IMAP IDLE (§6.2) when the
+        setting is on and the application is online; already watched ones
+        are left alone."""
+        if not self.core or not hasattr(self.core, "start_idle") or self._core_offline():
+            return
+        if not self.settings.get("sync.idle"):
+            return
+        for acct in self.accounts:
+            account_id = str(acct.get("id") or "")
+            if account_id and self._has_account_credential(acct):
+                try:
+                    self.core.start_idle(account_id)
+                except Exception:
+                    pass  # e.g. offline meanwhile; the periodic sync still runs
+
+    def on_mailbox_changed(self, account_id: str) -> None:
+        """The server reported a change of the inbox: sync that account soon
+        (one sync for a burst of notifications)."""
+        if not account_id or not self.core:
+            return
+        timers = self.__dict__.setdefault("_idle_sync_timers", {})
+        timer = timers.get(account_id)
+        if timer is not None and timer.IsRunning():
+            timer.Restart(self.IDLE_SYNC_DELAY_MS)
+            return
+        timers[account_id] = wx.CallLater(self.IDLE_SYNC_DELAY_MS, self._sync_changed_account, account_id)
+
+    def _sync_changed_account(self, account_id: str) -> None:
+        if not self.core or self._core_offline():
+            return
+        try:
+            self.core.execute("sync.account", json.dumps({"account_id": account_id}))
+        except Exception:
+            pass  # the next periodic sync catches up
+
     #: Two syncs ending together (all accounts, the open folder): one sound.
     NEW_MAIL_SOUND_GAP_S = 3.0
 
@@ -3481,7 +3597,6 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         count = int(payload.get("count") or 0)
         if count <= 0:
             return
-        self.event_log.record("mail.new", {"count": count})
         if not self.settings.get("general.new_mail_sound"):
             return
         now = time.monotonic()
@@ -3501,6 +3616,13 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             self.event_timer.Stop()
         if hasattr(self, "_coalescing_timer") and self._coalescing_timer and self._coalescing_timer.IsRunning():
             self._coalescing_timer.Stop()
+        for timer in self.__dict__.get("_idle_sync_timers", {}).values():
+            timer.Stop()
+        if self.core and hasattr(self.core, "stop_idle"):
+            try:
+                self.core.stop_idle()  # the IDLE connections are closed now, not at process exit
+            except Exception:
+                pass
         for reader in list(self.open_readers):
             try:
                 reader.Close()

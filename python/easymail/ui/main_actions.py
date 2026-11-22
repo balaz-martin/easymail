@@ -245,6 +245,7 @@ class MainWindowActions:
             "file.print": self.print_current_message,
             "file.open_eml": self.open_eml_file,
             "help.shortcuts": self.show_shortcut_help,
+            "help.manual": self.show_manual,
             "help.audio_test": self.show_audio_test,
             "view.sort_descending": self.toggle_sort_direction,
             "view.toggle_statusbar": self.toggle_status_bar,
@@ -285,6 +286,16 @@ class MainWindowActions:
             "view.toggle_threads": getattr(self, "_threads", False),
             "app.offline_toggle": self._core_offline(),
         }.get(action_id, False)
+
+    def show_manual(self) -> None:
+        """Nápověda, Uživatelská příručka (shortcuts from the current key bindings)."""
+        from easymail.ui.manual_dialog import ManualDialog
+
+        dlg = ManualDialog(self, self.registry)
+        try:
+            dlg.ShowModal()
+        finally:
+            dlg.Destroy()
 
     # --- helpers -----------------------------------------------------------
 

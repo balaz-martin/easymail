@@ -561,6 +561,63 @@ pub fn format_from_header(name: &str, address: &str) -> String {
     format!("{display} <{address}>")
 }
 
+/// One address of `To` / `Cc` as a header value: `Jan Novák <jan@x.cz>`
+/// gets an RFC 2047 encoded name (never raw UTF-8 in a header).
+pub fn format_address(entry: &str) -> String {
+    let entry = entry.trim();
+    match (entry.rfind('<'), entry.rfind('>')) {
+        (Some(a), Some(b)) if a < b => {
+            let name = entry[..a].trim().trim_matches('"').trim();
+            format_from_header(name, entry[a + 1..b].trim())
+        }
+        _ => entry.to_string(),
+    }
+}
+
+/// Domain for a new Message-ID: the sender's own domain (a made-up one such
+/// as `.local` is a spam signal for receiving servers).
+fn message_id_domain(from: &str) -> String {
+    let addr = match (from.rfind('<'), from.rfind('>')) {
+        (Some(a), Some(b)) if a < b => &from[a + 1..b],
+        _ => from,
+    };
+    addr.rsplit_once('@')
+        .map(|(_, d)| d.trim().to_ascii_lowercase())
+        .filter(|d| d.contains('.') && d.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+        .unwrap_or_else(|| "mail.invalid".to_string())
+}
+
+/// Quoted-printable (RFC 2045 §6.7) with CRLF line ends: lines stay below
+/// 76 characters and non-ASCII text survives every server.
+pub fn encode_quoted_printable(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len() + normalized.len() / 8);
+    for (i, line) in normalized.split('\n').enumerate() {
+        if i > 0 {
+            out.push_str("\r\n");
+        }
+        let bytes = line.as_bytes();
+        let mut col = 0usize;
+        for (j, &b) in bytes.iter().enumerate() {
+            let last = j + 1 == bytes.len();
+            let piece = if (b == b' ' || b == b'\t') && last {
+                format!("={b:02X}") // trailing white space would be lost
+            } else if (33..=126).contains(&b) && b != b'=' || b == b' ' || b == b'\t' {
+                (b as char).to_string()
+            } else {
+                format!("={b:02X}")
+            };
+            if col + piece.len() > 75 {
+                out.push_str("=\r\n");
+                col = 0;
+            }
+            col += piece.len();
+            out.push_str(&piece);
+        }
+    }
+    out
+}
+
 /// Build complete RFC 5322 & RFC 2045 compliant message with UTF-8 headers and MIME attachments (§7.1, §9.1, §12).
 pub fn build_outgoing_mime_message(
     from: &str,
@@ -574,13 +631,16 @@ pub fn build_outgoing_mime_message(
     message_id: Option<&str>,
 ) -> Vec<u8> {
     let now = chrono::Utc::now().to_rfc2822();
-    let msg_id = message_id.map(|s| s.to_string()).unwrap_or_else(|| format!("<{}@easymail.local>", Uuid::new_v4()));
+    let msg_id = message_id
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("<{}@{}>", Uuid::new_v4().simple(), message_id_domain(from)));
+    let addresses = |list: &[String]| list.iter().map(|a| format_address(a)).collect::<Vec<_>>().join(", ");
 
     let mut out = String::new();
-    out.push_str(&format!("From: {}\r\n", from));
-    out.push_str(&format!("To: {}\r\n", to.join(", ")));
+    out.push_str(&format!("From: {}\r\n", format_address(from))); // idempotent for an encoded name
+    out.push_str(&format!("To: {}\r\n", addresses(to)));
     if !cc.is_empty() {
-        out.push_str(&format!("Cc: {}\r\n", cc.join(", ")));
+        out.push_str(&format!("Cc: {}\r\n", addresses(cc)));
     }
     out.push_str(&format!("Subject: {}\r\n", encode_rfc2047_header(subject)));
     out.push_str(&format!("Date: {}\r\n", now));
@@ -604,8 +664,8 @@ pub fn build_outgoing_mime_message(
 
     if attachments.is_empty() {
         out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-        out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
-        out.push_str(body);
+        out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+        out.push_str(&encode_quoted_printable(body));
         out.push_str("\r\n");
     } else {
         let boundary = format!("EasyMail_Boundary_{}", Uuid::new_v4().simple());
@@ -614,8 +674,8 @@ pub fn build_outgoing_mime_message(
         // Part 1: Text body
         out.push_str(&format!("--{}\r\n", boundary));
         out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-        out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
-        out.push_str(body);
+        out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+        out.push_str(&encode_quoted_printable(body));
         out.push_str("\r\n\r\n");
 
         // Subsequent parts: Attachments
@@ -664,6 +724,42 @@ pub fn format_rfc5322_message(
     message_id: Option<&str>,
 ) -> Vec<u8> {
     build_outgoing_mime_message(from, to, cc, subject, body, None, None, &[], message_id)
+}
+
+#[cfg(test)]
+mod deliverability_tests {
+    use super::*;
+
+    #[test]
+    fn outgoing_mail_looks_right_to_spam_filters() {
+        let long = "slovo ".repeat(300);
+        let raw = build_outgoing_mime_message(
+            "Jan Novák <jan@seznam.cz>",
+            &["Eva Dvořáková <eva@firma.cz>".to_string(), "petr@x.cz".to_string()],
+            &["\"Ředitel\" <boss@firma.cz>".to_string()],
+            "Předmět",
+            &format!("Dobrý den,\nžluťoučký kůň.\n{long}\nkonec "),
+            None,
+            None,
+            &[],
+            None,
+        );
+        let text = String::from_utf8(raw.clone()).unwrap();
+        let header_end = text.find("\r\n\r\n").unwrap();
+        let headers = &text[..header_end];
+        assert!(headers.is_ascii(), "no raw UTF-8 in headers: {headers}");
+        assert!(headers.contains("@seznam.cz>\r\n"), "Message-ID in the sender's domain");
+        assert!(!headers.contains(".local"));
+        assert!(headers.contains("To: =?") && headers.contains("<eva@firma.cz>, petr@x.cz"));
+        assert!(headers.contains("Content-Transfer-Encoding: quoted-printable"));
+        assert!(text.lines().all(|l| l.len() <= 76), "no line over 76 characters");
+        // The body comes back unchanged.
+        let parsed = mailparse::parse_mail(&raw).unwrap();
+        let body = parsed.get_body().unwrap();
+        assert!(body.starts_with("Dobrý den,\r\nžluťoučký kůň.\r\nslovo slovo"));
+        assert!(body.trim_end_matches(['\r', '\n']).ends_with("konec "), "trailing space kept");
+        assert_eq!(format_address("bad entry"), "bad entry");
+    }
 }
 
 #[cfg(test)]

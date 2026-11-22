@@ -171,12 +171,7 @@ class MessageReaderWindow(wx.Frame):
         main_sizer.Add(header_sizer, 0, wx.EXPAND | wx.ALL, 10)
 
         # 2. Security Summary banner (§10.4, §17)
-        security_text = (
-            "Zabezpečení: zpráva otevřená ze souboru; odesílatel nebyl ověřen. Vzdálený obsah se nenačítá."
-            if self.message.get("local_only")
-            else "Zabezpečení: zpráva stažena přes ověřené šifrované spojení. Vzdálený obsah se nenačítá."
-        )
-        self.lbl_security = wx.StaticText(panel, label=security_text)
+        self.lbl_security = wx.StaticText(panel, label=self.security_text())
         self.lbl_security.SetName("Bezpečnostní informace o zprávě")
         main_sizer.Add(self.lbl_security, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
@@ -535,6 +530,32 @@ class MessageReaderWindow(wx.Frame):
             wx.CallAfter(self._on_read_changed, new_read, status, error)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def security_text(self) -> str:
+        """Banner: how the message arrived and what is known about its sender
+        (SPF / DKIM / DMARC from the account's provider, §9.3)."""
+        if self.message.get("local_only"):
+            return "Zabezpečení: zpráva otevřená ze souboru; odesílatel nebyl ověřen. Vzdálený obsah se nenačítá."
+        auth = self.message.get("authentication")
+        if not isinstance(auth, dict) and self.core and hasattr(self.core, "get_message_authentication"):
+            try:
+                raw = self.core.get_message_authentication(str(self.message.get("id") or ""))
+                auth = json.loads(raw) if raw else None
+                if isinstance(auth, dict):
+                    self.message["authentication"] = auth
+            except Exception:
+                auth = None
+        base = "Zabezpečení: zpráva stažena přes ověřené šifrované spojení. Vzdálený obsah se nenačítá."
+        if isinstance(auth, dict) and auth.get("text_cs"):
+            return f"{auth['text_cs']} {base}"
+        return base
+
+    def show_authentication(self) -> None:
+        """The sender authentication became known (body fetched)."""
+        if self:
+            self.lbl_security.SetLabel(self.security_text())
+            self.lbl_security.Wrap(max(self.GetClientSize().width - 30, 300))
+            self.Layout()
 
     def show_read_state(self) -> None:
         """The shared row changed (here, in the list or on the server)."""

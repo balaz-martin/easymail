@@ -24,7 +24,9 @@ use easymail_crypto::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod auth_results;
 pub mod dto;
+pub mod idle;
 pub mod imap_folders;
 pub mod imap_ops;
 pub mod logging;
@@ -2035,6 +2037,8 @@ pub struct EasyMailCore {
     folder_names: Arc<imap_folders::FolderNames>,
     /// Work offline (§6.4, §26.1): no network operation starts while set.
     offline: Arc<AtomicBool>,
+    /// IMAP IDLE watchers, one per account (§6.2).
+    idle: Arc<idle::IdleWatchers>,
     #[allow(dead_code)]
     config: CoreConfig,
 }
@@ -2066,6 +2070,7 @@ impl EasyMailCore {
             oauth: Arc::new(oauth::OAuthRuntime::default()),
             folder_names: Arc::new(imap_folders::FolderNames::default()),
             offline: Arc::new(AtomicBool::new(false)),
+            idle: Arc::new(idle::IdleWatchers::default()),
             config,
         }
     }
@@ -2200,7 +2205,51 @@ impl EasyMailCore {
 
     /// Alias for delete_account.
     pub fn remove_account(&self, account_id: &str) -> CoreResult<()> {
+        self.idle.stop(account_id);
         self.delete_account(account_id)
+    }
+
+    /// Watch the account's inbox with IMAP IDLE (§6.2): `mailbox.changed`
+    /// when the server reports a change. Returns false when a watcher already
+    /// runs. Offline: an error, nothing starts.
+    pub fn start_idle(&self, account_id: &str) -> CoreResult<bool> {
+        self.start_watcher(account_id, false, idle::NOOP_EVERY)
+    }
+
+    /// The `NOOP` fallback of servers without IDLE, with a short interval
+    /// (tests against a server that offers IDLE).
+    #[cfg(feature = "integration-tests")]
+    pub fn start_idle_noop_for_tests(&self, account_id: &str, every: Duration) -> CoreResult<bool> {
+        self.start_watcher(account_id, true, every)
+    }
+
+    fn start_watcher(&self, account_id: &str, force_noop: bool, noop_every: Duration) -> CoreResult<bool> {
+        self.ensure_online()?;
+        self.account(account_id)?;
+        Ok(idle::start(idle::WatcherContext {
+            force_noop,
+            noop_every,
+            account_id: account_id.to_string(),
+            accounts: self.accounts.clone(),
+            secrets: self.secret_store.clone(),
+            oauth: self.oauth.clone(),
+            offline: self.offline.clone(),
+            queue: self.event_queue.clone(),
+            watchers: self.idle.clone(),
+        }))
+    }
+
+    pub fn stop_idle(&self, account_id: &str) {
+        self.idle.stop(account_id);
+    }
+
+    pub fn stop_all_idle(&self) {
+        self.idle.stop_all();
+    }
+
+    /// Accounts whose inbox is watched now.
+    pub fn idle_accounts(&self) -> Vec<String> {
+        self.idle.running_accounts()
     }
 
     pub fn get_or_fetch_message_body(&self, message_id_or_uid: &str) -> Result<String, CoreError> {
@@ -2965,6 +3014,8 @@ impl EasyMailCore {
 
                 if let Some(acct) = acct_opt {
                     let pwd_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
+                    // Only the account's own provider is trusted for SPF / DKIM / DMARC (§9.3).
+                    let trusted = auth_results::trusted_authserv_domains(&acct.imap_host, &acct.email_address);
                     if let Ok(pwd) = pwd_opt {
                         let folder_str = folder.to_string();
 
@@ -2984,6 +3035,7 @@ impl EasyMailCore {
                         match res {
                             Ok(Ok(raw_mime_str)) => {
                                 let parsed = parse_raw_mime(&raw_mime_str);
+                                let authentication = auth_results::summarize(raw_mime_str.as_bytes(), &trusted);
                                 cached_bodies
                                     .lock()
                                     .unwrap()
@@ -2996,6 +3048,7 @@ impl EasyMailCore {
                                     "html_body_sanitized": parsed.html_body_sanitized,
                                     "attachments": parsed.attachments,
                                     "has_remote_images": parsed.has_remote_images,
+                                    "authentication": authentication,
                                     "is_cached": false,
                                 });
                                 let evt = EventEnvelope::new("message.body_loaded", Some(request_id_task.clone()))
@@ -4037,6 +4090,9 @@ impl EasyMailCore {
     /// undo-send window is over; nothing else starts automatically here.
     pub fn set_offline(&self, offline: bool) -> CoreResult<()> {
         let was = self.offline.swap(offline, Ordering::SeqCst);
+        if offline {
+            self.idle.stop_all(); // no connection stays open while offline
+        }
         self.event_queue.push(
             EventEnvelope::new(if offline { "app.offline" } else { "app.online" }, None)
                 .with_payload(serde_json::json!({ "offline": offline })),
@@ -4330,6 +4386,7 @@ impl EasyMailCore {
 
     pub fn shutdown(&mut self, timeout_ms: u64) -> CoreResult<()> {
         self.shutdown_initiated.store(true, Ordering::SeqCst);
+        self.idle.stop_all();
         self.event_queue.wake_all();
         self.in_flight.wait_idle(timeout_ms);
 
