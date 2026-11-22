@@ -250,6 +250,7 @@ class MainWindowActions:
             "view.toggle_statusbar": self.toggle_status_bar,
             "view.compact_braille": self.toggle_compact_braille,
             "view.list_columns": self.show_columns_dialog,
+            "view.toggle_search": self.toggle_search_box,
             "view.toggle_threads": self.toggle_threads,
             "msg.mark_all_read": self.mark_all_read,
             "msg.mark_spam": self.mark_selected_spam,
@@ -277,6 +278,7 @@ class MainWindowActions:
             return getattr(self, "_filter", "all") == action_id[len("view.filter_"):]
         return {
             "view.toggle_preview": bool(getattr(self, "preview_visible", True)),
+            "view.toggle_search": bool(getattr(self, "search_visible", True)),
             "view.sort_descending": getattr(self, "_sort_descending", True),
             "view.toggle_statusbar": bool(self.GetStatusBar() and self.GetStatusBar().IsShown()),
             "view.compact_braille": getattr(self, "_compact_braille", False),
@@ -522,13 +524,16 @@ class MainWindowActions:
         self.menu_bar.set_checked("view.toggle_threads", self._threads)
         self.apply_view("Seskupování do konverzací zapnuto." if self._threads else "Seskupování do konverzací vypnuto.")
 
-    def toggle_status_bar(self) -> None:
+    def toggle_status_bar(self, remember: bool = True) -> None:
+        """Show or hide the status bar; the choice is remembered
+        (`remember=False` when applying the stored setting itself)."""
         bar = self.GetStatusBar()
         bar.Show(not bar.IsShown())
         self.SendSizeEvent()
         self.menu_bar.set_checked("view.toggle_statusbar", bar.IsShown())
+        saved = self.save_setting("display.show_status_bar", bar.IsShown()) if remember else ""
         if bar.IsShown():
-            self.announce("Stavový řádek zobrazen.")
+            self.announce("Stavový řádek zobrazen." + saved)
 
     def toggle_compact_braille(self) -> None:
         self._compact_braille = not self._compact_braille
@@ -605,22 +610,27 @@ class MainWindowActions:
 
     def set_list_columns(self, keys: Optional[List[str]], text: str = "") -> None:
         """Show and remember the columns (`None`: the default ones)."""
-        from easymail.settings import Settings
         from easymail.ui.columns_dialog import DEFAULT_COLUMNS, columns_text, normalize_columns
 
         keys = normalize_columns(keys if keys is not None else DEFAULT_COLUMNS)
         self.list_messages.set_columns(keys)
-        values = dict(self.settings.values, **{"display.list_columns": keys})
-        updated = Settings(values)
+        saved = self.save_setting("display.list_columns", keys)
+        self.announce(f"{text + ' ' if text else ''}Sloupce seznamu: {columns_text(keys)}.{saved}")
+
+    def save_setting(self, key: str, value: Any) -> str:
+        """Remember one setting changed outside the settings dialog. Returns
+        an empty text, or what to tell the user when it could not be stored."""
+        from easymail.settings import Settings
+
+        updated = Settings(dict(self.settings.values, **{key: value}))
         updated.extra = dict(self.settings.extra)
         self.settings = updated
-        saved = ""
         try:
             if self.core and hasattr(self.core, "save_settings"):
                 updated.save(self.core)
         except Exception as e:
-            saved = f" Nastavení se nepodařilo uložit ({getattr(e, 'code', e)}); platí do ukončení aplikace."
-        self.announce(f"{text + ' ' if text else ''}Sloupce seznamu: {columns_text(keys)}.{saved}")
+            return f" Nastavení se nepodařilo uložit ({getattr(e, 'code', e)}); platí do ukončení aplikace."
+        return ""
 
     # --- message actions -------------------------------------------------------
 

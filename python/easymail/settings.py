@@ -56,6 +56,8 @@ SETTINGS: List[Setting] = [
             choices=(("mail", "Systémový zvuk Nová pošta"), ("notify", "Systémové upozornění"), ("beep", "Krátké pípnutí"))),
     Setting("display.show_preview", "display", "Zobrazit panel náhledu zprávy",
             "Panel náhledu vpravo od seznamu zpráv (F8). Bez náhledu otevře Enter zprávu v samostatném okně.", True),
+    Setting("display.show_search", "display", "Zobrazit pole pro vyhledávání",
+            "Pole Hledat ve zprávách nad seznamem zpráv. Skryté pole znovu zobrazí Úpravy, Hledat ve všech zprávách (Ctrl+Shift+F).", True),
     Setting("display.show_status_bar", "display", "Zobrazit stavový řádek",
             "Stavový řádek dole v okně s hlášeními o průběhu.", True),
     Setting("display.compact_braille", "display", "Kompaktní zobrazení pro braillský řádek",

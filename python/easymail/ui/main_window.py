@@ -643,6 +643,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.registry.safe_single_letter = bool(self.settings.get("accessibility.safe_single_letter"))
         self._sync_timer: Optional[wx.Timer] = None
         self._mark_read_timer: Optional[wx.Timer] = None
+        self._active_search = ""  # search term the list currently shows
         self._programmatic_selection = False
         self._mark_read_target: Optional[Dict[str, Any]] = None
         self.event_log = EventLog()
@@ -901,7 +902,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.tree_folders.Bind(wx.EVT_TREE_ITEM_MENU, self.on_tree_context_menu)
         self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy_stop_timers)
 
-        # Pane 2: Message list container with search bar (Ctrl+2, Ctrl+E)
+        # Pane 2: Message list container with search bar (Ctrl+2, Ctrl+Shift+F)
         self.panel_messages = wx.Panel(self.splitter_vertical)
         messages_sizer = wx.BoxSizer(wx.VERTICAL)
 
@@ -911,13 +912,22 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.lbl_search.SetName("Hledat ve zprávách:")
         self.txt_search = wx.TextCtrl(self.panel_messages, style=wx.TE_PROCESS_ENTER)
         self.txt_search.SetName("Hledat ve zprávách")
-        self.txt_search.SetHelpText("Zadejte text a stiskněte Enter pro vyhledání, nebo Escape pro obnovení všech zpráv.")
+        self.txt_search.SetHelpText(
+            "Hledá při psaní. Enter přejde na výsledky, Escape nebo smazání textu zobrazí celou složku."
+        )
         self.txt_search.Bind(wx.EVT_TEXT_ENTER, self.on_search_enter)
+        # Searching while typing, once the typing pauses; clearing the box
+        # shows the whole folder again.
+        self.txt_search.Bind(wx.EVT_TEXT, self.on_search_text)
+        self._search_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, lambda _e: self._run_search(focus_results=False), self._search_timer)
         self.txt_search.Bind(wx.EVT_KEY_DOWN, self.on_search_key_down)
 
         search_sizer.Add(self.lbl_search, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         search_sizer.Add(self.txt_search, 1, wx.EXPAND)
         messages_sizer.Add(search_sizer, 0, wx.EXPAND | wx.ALL, 6)
+        self._search_sizer = search_sizer
+        self.search_visible = True
 
         # Virtual ListCtrl for instant 50,000+ item performance
         self.list_messages = VirtualMessageListCtrl(self.panel_messages)
@@ -1190,7 +1200,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self._view_folder = folder
         self._current_folder_id = str(folder.get("id") or "")
         self._list_generation += 1
-        self._search_generation += 1
+        self._reset_search()
         self.all_messages = []
         self.messages = []
         self._populate_message_list()
@@ -1232,7 +1242,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         else:
             self._current_folder_id = f"{account_id}:INBOX" if account_id else "INBOX"
         self._list_generation += 1
-        self._search_generation += 1
+        self._reset_search()
         self.all_messages = []
         self.messages = []
         self._populate_message_list()
@@ -1273,7 +1283,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self._current_folder_id = None
         self._current_selected_msg_id = None
         self._list_generation += 1
-        self._search_generation += 1
+        self._reset_search()
         self.all_messages = []
         self.messages = []
         self.list_messages.set_items([])
@@ -1390,7 +1400,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self._current_folder_id = None
         self._current_selected_msg_id = None
         self._list_generation += 1
-        self._search_generation += 1
+        self._reset_search()
         self.all_messages = []
         self.messages = []
         self.list_messages.set_items([])
@@ -2042,6 +2052,9 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         elif prepared["order"] != self._order_state():
             ordered = self.ordered_view(rows)
         self.all_messages = rows
+        if self._active_search:
+            self._refresh_search()  # the search stays; its result follows the new data
+            return
         self.messages = ordered
         self._populate_message_list()
 
@@ -2082,6 +2095,9 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         else:
             combined = sorted(list(self.all_messages) + new_items, key=uid, reverse=True)
         self.all_messages = combined
+        if self._active_search:
+            self._refresh_search()  # new mail is shown only if it matches
+            return len(new_items)
         self.messages = self._ordered_with(new_items, combined)
         self._populate_message_list()
 
@@ -2518,21 +2534,49 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             dlg.Destroy()
 
     def search_messages(self) -> None:
-        """Search all messages (Ctrl+Shift+F or Ctrl+E). Focus the accessible search box."""
+        """Search all messages (Ctrl+Shift+F). Focus the accessible search box."""
         self.focus_search()
 
+    #: Typing pause after which the search runs.
+    SEARCH_TYPING_DELAY_MS = 400
+
+    def on_search_text(self, _event: wx.CommandEvent) -> None:
+        self._search_timer.StartOnce(self.SEARCH_TYPING_DELAY_MS)
+
     def on_search_enter(self, _event: wx.CommandEvent) -> None:
-        """Run a full-text search in the core over the current view (§14).
+        """Enter: search now and move to the results."""
+        self._search_timer.Stop()
+        self._run_search(focus_results=True)
+
+    def _reset_search(self) -> None:
+        """A new view: forget the search and empty the box (no text event)."""
+        self._search_generation += 1
+        self._active_search = ""
+        self.last_search_summary = ""
+        if hasattr(self, "_search_timer"):
+            self._search_timer.Stop()
+        if hasattr(self, "txt_search") and self.txt_search.GetValue():
+            self.txt_search.ChangeValue("")
+
+    def _refresh_search(self) -> None:
+        """The folder's data changed during a search: run it again quietly."""
+        self._search_timer.StartOnce(self.SEARCH_TYPING_DELAY_MS)
+
+    def _run_search(self, focus_results: bool) -> None:
+        """Full-text search in the core over the current view (§14).
 
         The database is read on a worker thread; a newer search, Escape or a
-        folder switch supersedes a running one and its result is dropped.
+        folder switch supersedes a running one and its result is dropped. An
+        empty box shows the whole folder again.
         """
         term = self.txt_search.GetValue().strip()
         if not term:
-            self.restore_current_folder_messages()
+            if self._active_search or focus_results:  # Enter in an empty box: the whole folder
+                self.cancel_search()
             return
+        self._active_search = term
         if self._view_role in ("drafts", "outbox"):
-            self.search_local_items(term)
+            self.search_local_items(term, focus_results)
             return
         if not self.core or not hasattr(self.core, "search_messages"):
             self.SetStatusText("Vyhledávání není k dispozici: jádro aplikace neběží.", 0)
@@ -2559,7 +2603,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                     error = "neočekávaná odpověď jádra"
             except Exception as exc:  # error code only; never the search text
                 error = str(getattr(exc, "code", "") or type(exc).__name__)
-            wx.CallAfter(self._on_search_completed, generation, folder_target, term, scope_label, result, error)
+            wx.CallAfter(self._on_search_completed, generation, folder_target, term, scope_label, result, error,
+                         focus_results)
             if result is None or not result.get("counts_pending") or not hasattr(self.core, "search_counts"):
                 return
             counts: Optional[Dict[str, Any]] = None
@@ -2581,17 +2626,23 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         scope_label: str,
         result: Optional[Dict[str, Any]],
         error: Optional[str],
+        focus_results: bool = True,
     ) -> None:
         """Show a search result on the GUI thread unless it was superseded."""
-        if generation != self._search_generation or folder_target != self._current_folder_id:
+        if (generation != self._search_generation or folder_target != self._current_folder_id
+                or term != self._active_search):
             return
         if result is None:
             self.SetStatusText(f"Vyhledávání se nezdařilo ({error}).", 0)
             return
-        self.messages = list(result.get("messages") or [])
+        # Rows already in the folder keep their dict: a read / star change
+        # in the results is the same change in the folder (and back).
+        known = {self._message_key(m): m for m in self.all_messages}
+        self.messages = [known.get(self._message_key(m), m) for m in result.get("messages") or []]
         self.last_search_summary = search_summary_text(term, scope_label, result)
         self._populate_message_list()
-        self.list_messages.SetFocus()
+        if focus_results and self.messages:
+            self.list_messages.SetFocus()
         self.SetStatusText(self.last_search_summary, 0)
 
     def _on_search_counts(
@@ -2627,10 +2678,12 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
     def cancel_search(self) -> None:
         """Drop any running search and show the current folder again."""
         self._search_generation += 1
+        self._search_timer.Stop()
+        self._active_search = ""
         self.last_search_summary = ""
         self.restore_current_folder_messages()
 
-    def search_local_items(self, term: str) -> None:
+    def search_local_items(self, term: str, focus_results: bool = True) -> None:
         """Drafts and queued messages are local: search their own fields (subject,
         recipients, draft text) instead of the server-message index (§14)."""
         needle = term.lower()
@@ -2648,19 +2701,45 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                                     + czech_count(len(self.messages), "výsledek", "výsledky", "výsledků")
                                     + f" z {len(self.all_messages)}. Escape hledání zruší.")
         self.SetStatusText(self.last_search_summary, 0)
-        if self.messages:
+        if self.messages and focus_results:
             self.list_messages.SetFocus()
 
     def restore_current_folder_messages(self) -> None:
         """Restore full message list for current folder."""
-        self.txt_search.Clear()
+        self._active_search = ""
+        if self.txt_search.GetValue():
+            self.txt_search.ChangeValue("")  # no text event: nothing to search
         local = self._view_role in ("drafts", "outbox")
         self.messages = list(self.all_messages) if local else self.ordered_view(self.all_messages)
         self._populate_message_list()
         self.SetStatusText(f"Nalezeno zpráv: {len(self.messages)}", 0)
 
+    def toggle_search_box(self, show: Optional[bool] = None, remember: bool = True) -> None:
+        """Show or hide the search box over the message list (Zobrazit menu).
+        Hiding it ends a search (the whole folder is shown) and moves focus
+        out of it; the choice is remembered."""
+        show = (not self.search_visible) if show is None else bool(show)
+        if not show:
+            if wx.Window.FindFocus() is self.txt_search:
+                self.list_messages.SetFocus()
+            if self._active_search or self.txt_search.GetValue():
+                self.cancel_search()
+        self.panel_messages.GetSizer().Show(self._search_sizer, show, recursive=True)
+        self.panel_messages.Layout()
+        self.search_visible = show
+        if getattr(self, "menu_bar", None) is not None:
+            self.menu_bar.refresh_checks()
+        saved = self.save_setting("display.show_search", show) if remember else ""
+        action = self.registry.get("edit.search_messages") if self.registry else None
+        key = getattr(action, "current_shortcut", None)
+        again = f"Znovu ho zobrazí {key} nebo Zobrazit, Zobrazit nebo skrýt pole pro vyhledávání." if key else             "Znovu ho zobrazí Zobrazit, Zobrazit nebo skrýt pole pro vyhledávání."
+        text = "Pole pro vyhledávání zobrazeno." if show else f"Pole pro vyhledávání skryto. {again}"
+        self.SetStatusText(text + saved, 0)
+
     def focus_search(self) -> None:
-        """Focus the search box with Ctrl+E or Ctrl+Shift+F."""
+        """Focus the search box (Ctrl+Shift+F; shown first if hidden)."""
+        if not self.search_visible:
+            self.toggle_search_box(True)
         self.txt_search.SetFocus()
         self.txt_search.SelectAll()
         self.SetStatusText("Pole pro vyhledávání zpráv", 0)
@@ -2997,7 +3076,9 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             self.txt_preview.SetFocus()
             self.SetStatusText("Náhled zprávy", 0)
 
-    def toggle_preview(self) -> None:
+    def toggle_preview(self, remember: bool = True) -> None:
+        """F8: show or hide the preview pane; the choice is remembered
+        (`remember=False` when applying the stored setting itself)."""
         if self.preview_visible:
             # Focus inside the hidden pane would be lost: back to the list.
             focus = wx.Window.FindFocus()
@@ -3006,14 +3087,16 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             self.preview_visible = False
             if in_preview:
                 self.list_messages.SetFocus()
-            self.SetStatusText("Náhled zprávy skryt", 0)
+            text = "Náhled zprávy skryt"
         else:
             # The same two panes as at start: the list's panel, not the list itself
             # (the splitter only accepts its own children).
             self.splitter_vertical.SplitHorizontally(self.panel_messages, self.preview_panel, 350)
             self.preview_panel.Show()
             self.preview_visible = True
-            self.SetStatusText("Náhled zprávy zobrazen", 0)
+            text = "Náhled zprávy zobrazen"
+        saved = self.save_setting("display.show_preview", self.preview_visible) if remember else ""
+        self.SetStatusText(text + saved, 0)
         if getattr(self, "menu_bar", None) is not None:
             self.menu_bar.refresh_checks()
 
@@ -3126,13 +3209,16 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         st = self.settings
         if changed is None or "display.show_preview" in changed:
             if bool(st.get("display.show_preview")) != self.preview_visible:
-                self.toggle_preview()
+                self.toggle_preview(remember=False)
         if changed is not None and "display.list_columns" in changed:
             self.list_messages.set_columns(st.get("display.list_columns"))
+        if changed is None or "display.show_search" in changed:
+            if bool(st.get("display.show_search")) != self.search_visible:
+                self.toggle_search_box(bool(st.get("display.show_search")), remember=False)
         if changed is None or "display.show_status_bar" in changed:
             bar = self.GetStatusBar()
             if bar.IsShown() != bool(st.get("display.show_status_bar")):
-                self.toggle_status_bar()
+                self.toggle_status_bar(remember=False)
         if changed is None or "display.compact_braille" in changed:
             if self._compact_braille != bool(st.get("display.compact_braille")):
                 self.toggle_compact_braille()

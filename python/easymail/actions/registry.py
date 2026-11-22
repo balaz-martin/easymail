@@ -375,6 +375,15 @@ def create_default_actions() -> List[Action]:
             announcement_template="Zobrazeny zprávy s přílohami",
         ),
         Action(
+            action_id="view.toggle_search",
+            name_cs="Zobrazit nebo skrýt pole pro vyhledávání",
+            description_cs="Zobrazit nebo skrýt pole Hledat ve zprávách nad seznamem zpráv",
+            scope=ActionScope.GLOBAL,
+            default_shortcut=None,
+            checkable=True,
+            announcement_template="Pole pro vyhledávání přepnuto",
+        ),
+        Action(
             action_id="view.toggle_statusbar",
             name_cs="Stavový řádek",
             description_cs="Zobrazit nebo skrýt stavový řádek",

@@ -182,3 +182,77 @@ def test_empty_term_restores_folder_without_calling_core(win):
     w.on_search_enter(None)
     core.search_messages.assert_not_called()
     assert [m["id"] for m in w.messages] == ["a", "b"]
+
+
+ROWS = [{"id": "acc:INBOX:1", "uid": 1, "subject": "Faktura", "sender": "Eva"},
+        {"id": "acc:INBOX:2", "uid": 2, "subject": "Oběd", "sender": "Jan"}]
+
+
+def test_clearing_the_box_shows_the_whole_folder_again(win, monkeypatch):
+    w, core = win
+    w.all_messages = [dict(r) for r in ROWS]
+    core.search_messages.return_value = result([ROWS[0]])
+    run_search(w, "faktura", monkeypatch)
+    assert [m["subject"] for m in w.messages] == ["Faktura"]
+    assert w.messages[0] is w.all_messages[0], "the result row is the folder's row"
+    w.txt_search.SetValue("")  # the user deletes the text
+    w._run_search(focus_results=False)  # what the typing timer runs
+    assert sorted(m["subject"] for m in w.messages) == ["Faktura", "Oběd"], "the whole folder again"
+    assert w._active_search == ""
+
+
+def test_typing_searches_after_a_pause_without_leaving_the_box(win, monkeypatch):
+    w, core = win
+    w.all_messages = [dict(r) for r in ROWS]
+    core.search_messages.return_value = result([ROWS[1]])
+    monkeypatch.setattr(main_window.threading, "Thread", _InlineThread)
+    monkeypatch.setattr(main_window.wx, "CallAfter", lambda fn, *a, **k: fn(*a, **k))
+    w.txt_search.SetValue("oběd")  # text event: the timer starts
+    assert w._search_timer.IsRunning() and not core.search_messages.called
+    w._search_timer.Stop()
+    w._run_search(focus_results=False)
+    assert [m["subject"] for m in w.messages] == ["Oběd"]
+
+
+def test_a_sync_during_a_search_keeps_the_result(win, monkeypatch):
+    w, core = win
+    w.all_messages = [dict(r) for r in ROWS]
+    core.search_messages.return_value = result([ROWS[0]])
+    run_search(w, "faktura", monkeypatch)
+    # New mail arrives while the search is shown: it is not mixed in, the
+    # search runs again instead.
+    w._merge_incoming_messages([{"uid": 3, "account_id": "acc", "folder_role": "inbox", "subject": "Nové",
+                                 "sender": "X", "date": "", "flags": []}])
+    assert [m["subject"] for m in w.messages] == ["Faktura"]
+    assert w._search_timer.IsRunning(), "the search follows the new data"
+    w._search_timer.Stop()
+
+
+def test_switching_the_folder_ends_the_search(win, monkeypatch):
+    w, core = win
+    w.all_messages = [dict(r) for r in ROWS]
+    core.search_messages.return_value = result([ROWS[0]])
+    run_search(w, "faktura", monkeypatch)
+    w.show_folder_view("sent", "acc")
+    assert w.txt_search.GetValue() == "" and w._active_search == ""
+    assert not w._search_timer.IsRunning(), "emptying the box does not start a search"
+
+
+def test_the_search_box_can_be_hidden_and_comes_back_with_ctrl_e(win, monkeypatch):
+    w, core = win
+    w.all_messages = [dict(r) for r in ROWS]
+    core.search_messages.return_value = result([ROWS[0]])
+    run_search(w, "faktura", monkeypatch)
+    item = w.GetMenuBar().items_by_action["view.toggle_search"][0]
+    assert item.IsCheckable() and item.IsChecked()
+
+    w.on_action("view.toggle_search")
+    assert not w.search_visible and not w.txt_search.IsShown()
+    assert len(w.messages) == 2, "hiding the box ends the search"
+    assert not item.IsChecked()
+    assert json.loads(core.save_settings.call_args[0][0])["display.show_search"] is False
+    assert "Ctrl+Shift+F" in w.GetStatusBar().GetStatusText(0)
+
+    w.focus_search()  # Ctrl+Shift+F
+    assert w.search_visible and w.txt_search.IsShown() and item.IsChecked()
+    assert json.loads(core.save_settings.call_args[0][0])["display.show_search"] is True

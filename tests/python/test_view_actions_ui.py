@@ -506,7 +506,7 @@ def test_menu_ticks_show_offline_preview_sort_and_filter(win):
 
 
 def test_f8_hides_and_shows_the_preview_again_and_again(win):
-    w, _core, _ = win
+    w, core, _ = win
     for _ in range(3):
         w.on_action("view.toggle_preview")
         assert not w.preview_visible and not w.splitter_vertical.IsSplit()
@@ -672,3 +672,30 @@ def test_each_account_has_its_own_inbox_view(win):
     ])
     assert [m["subject"] for m in w.all_messages] == ["Eva"]
     assert "Doručená pošta (eva@gmail.com)" in w._view_label()
+
+
+def test_f8_is_remembered_and_applied_at_start(win):
+    w, core, _ = win
+    w.on_action("view.toggle_preview")
+    assert json.loads(core.save_settings.call_args[0][0])["display.show_preview"] is False
+    w.on_action("view.toggle_preview")
+    assert json.loads(core.save_settings.call_args[0][0])["display.show_preview"] is True
+    # Start-up with the stored "hidden": applied without saving again.
+    core.save_settings.reset_mock()
+    w.settings.values["display.show_preview"] = False
+    w.apply_settings(changed=["display.show_preview"])
+    assert not w.preview_visible and not core.save_settings.called
+
+
+def test_status_bar_choice_is_remembered_and_applied_at_start(win):
+    w, core, _ = win
+    w.on_action("view.toggle_statusbar")
+    assert not w.GetStatusBar().IsShown()
+    assert json.loads(core.save_settings.call_args[0][0])["display.show_status_bar"] is False
+    w.on_action("view.toggle_statusbar")
+    assert json.loads(core.save_settings.call_args[0][0])["display.show_status_bar"] is True
+    core.save_settings.reset_mock()
+    w.settings.values["display.show_status_bar"] = False
+    w.apply_settings(changed=["display.show_status_bar"])
+    assert not w.GetStatusBar().IsShown() and not core.save_settings.called
+    w.toggle_status_bar(remember=False)  # back for the other tests
