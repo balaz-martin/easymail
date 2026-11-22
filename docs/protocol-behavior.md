@@ -56,6 +56,8 @@ opt-in. Attachments are decoded from the cached message only when saved.
 | Delete in Trash / Shift+Delete | `\Deleted` + `UID EXPUNGE` (UIDPLUS) | plain `EXPUNGE` only if `UID SEARCH DELETED` finds no other message; otherwise the flag is removed and an error reported |
 | Read / star | `UID STORE ±FLAGS.SILENT` | offline: kept as pending, applied when online |
 | New folder | `CREATE` (+`SUBSCRIBE`); subfolder name uses the parent's delimiter from `LIST` | `NIL` delimiter or `\Noinferiors` → error |
+| Rename folder | `RENAME` at the same level (parent and delimiter from `LIST`), subscription moved; cache, search index and move rules follow | INBOX, special folders and folders with subfolders are refused |
+| Delete folder | `UNSUBSCRIBE` + `DELETE` after a confirmation that names the server's message count; cache removed, rules that moved mail there are reported | INBOX, special folders and folders with subfolders are refused |
 | Empty Trash | `STORE 1:* +FLAGS (\Deleted)` + `EXPUNGE` in Trash, after confirmation | — |
 
 A connection lost after a command was sent → `IMAP_CONFLICT` / `imap.result_unknown`;

@@ -917,3 +917,35 @@ fn opening_sent_syncs_only_sent_and_keeps_its_role() {
     assert!(got.iter().all(|(_, r)| r == "sent"), "{got:?}");
     core.shutdown(2000).unwrap();
 }
+
+#[test]
+fn folders_are_renamed_at_their_level_and_deleted_on_the_server() {
+    let mut core = new_core(None);
+    let acct = add_account(&core, smtps_port(), "Sent");
+    let mut raw = Raw::login(JAN);
+    // A fresh connection for every check: GreenMail drops other sessions on RENAME.
+    let exists =
+        |name: &str| Raw::login(JAN).ok(&format!("LIST \"\" \"{name}\"")).iter().any(|l| l.starts_with("* LIST"));
+    let parent = unique("IT-Rodic");
+    let child = format!("{parent}.Stara");
+    raw.create(&parent);
+    raw.create(&child);
+    let mid = format!("{}@x", unique("r"));
+    raw.append(&child, &message("Zůstane", &mid), "");
+
+    // Rename keeps the folder under its parent; Czech names are encoded.
+    let renamed = core.rename_remote_folder(&acct, &child, "Nová").unwrap();
+    assert_eq!(renamed, format!("{parent}.Nov&AOE-"));
+    assert!(exists(&renamed) && !exists(&child));
+    assert_eq!(
+        Raw::login(JAN).search(&renamed, &format!("HEADER Message-ID \"{mid}\"")).len(),
+        1,
+        "messages move with it"
+    );
+
+    // Delete removes it on the server; the inbox is refused.
+    core.delete_remote_folder(&acct, &renamed).unwrap();
+    assert!(!exists(&renamed));
+    assert_eq!(core.delete_remote_folder(&acct, "INBOX").unwrap_err().message_key, "folder.cannot_delete");
+    core.shutdown(2000).unwrap();
+}

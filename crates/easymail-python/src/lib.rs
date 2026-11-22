@@ -468,36 +468,59 @@ fn apply_folder_renames(db: &Database, evt: &easymail_core::EventEnvelope) -> Op
         .iter()
         .filter_map(|p| Some((p.get("from")?.as_str()?.to_string(), p.get("to")?.as_str()?.to_string())))
         .collect();
-    let mut report = Vec::new();
-    for (from, to) in pairs {
-        let moved = db.rename_folder_cache(&account_id, &from, &to, |rec| {
+    let report: Vec<serde_json::Value> =
+        pairs.iter().filter_map(|(from, to)| rename_cached_folder(db, &account_id, from, to)).collect();
+    (!report.is_empty()).then(|| serde_json::json!({ "account_id": account_id, "renamed": report }))
+}
+
+/// Move the cache of a renamed folder (messages, bodies, search index) and
+/// the move rules that target it to the new name. Both folder rows must exist.
+fn rename_cached_folder(db: &Database, account_id: &str, from: &str, to: &str) -> Option<serde_json::Value> {
+    let moved = db
+        .rename_folder_cache(account_id, from, to, |rec| {
             let r = imap_folders::parse_message_ref(&rec.id);
             if r.role == imap_folders::ROLE_FOLDER {
-                imap_folders::message_id(&account_id, imap_folders::ROLE_FOLDER, &to, rec.uid)
+                imap_folders::message_id(account_id, imap_folders::ROLE_FOLDER, to, rec.uid)
             } else {
                 rec.id.clone() // INBOX / SENT ids name the role, not the folder
             }
-        });
-        let Ok(moved) = moved else { continue };
-        let mut rules_updated = 0;
-        for mut rule in load_rules(db) {
-            if rule.account_id.as_deref() == Some(account_id.as_str())
-                && let rules::RuleAction::Move { folder } = &mut rule.action
-                && *folder == from
-            {
-                *folder = to.clone();
-                if db.save_rule(&rule_record(&rule)).is_ok() {
-                    rules_updated += 1;
-                }
+        })
+        .ok()?;
+    let mut rules_updated = 0;
+    for mut rule in load_rules(db) {
+        if rule.account_id.as_deref() == Some(account_id)
+            && let rules::RuleAction::Move { folder } = &mut rule.action
+            && folder == from
+        {
+            *folder = to.to_string();
+            if db.save_rule(&rule_record(&rule)).is_ok() {
+                rules_updated += 1;
             }
         }
-        report.push(serde_json::json!({
-            "from": from, "to": to,
-            "from_display": imap_folders::decode_imap_utf7(&from), "to_display": imap_folders::decode_imap_utf7(&to),
-            "messages": moved, "rules": rules_updated,
-        }));
     }
-    (!report.is_empty()).then(|| serde_json::json!({ "account_id": account_id, "renamed": report }))
+    Some(serde_json::json!({
+        "from": from, "to": to,
+        "from_display": imap_folders::decode_imap_utf7(from), "to_display": imap_folders::decode_imap_utf7(to),
+        "messages": moved, "rules": rules_updated,
+    }))
+}
+
+/// A folder of the account that the user may rename or delete: a stored,
+/// ordinary folder (not Inbox / Sent / Trash / Junk / Drafts) without subfolders.
+fn editable_folder(db: &Database, account_id: &str, remote_name: &str) -> CoreResult<FolderRecord> {
+    let folders = db.folders().list_by_account(account_id)?;
+    let folder = folders
+        .iter()
+        .find(|f| f.remote_name == remote_name)
+        .cloned()
+        .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "folder.unknown_mailbox"))?;
+    if remote_name.eq_ignore_ascii_case("INBOX") || folder.special_use.as_deref().is_some_and(|s| !s.is_empty()) {
+        return Err(CoreError::new_code(ErrorCode::ImapConflict, "folder.special"));
+    }
+    if folders.iter().any(|f| f.parent_id.as_deref() == Some(folder.id.as_str())) {
+        return Err(CoreError::new_code(ErrorCode::ImapConflict, "folder.has_subfolders"));
+    }
+    Ok(folder)
 }
 
 /// After a complete folder list: remove folders the server no longer has and
@@ -2055,6 +2078,88 @@ impl EasyMailCorePy {
         Ok(folder_json(&rec).to_string())
     }
 
+    /// Delete an ordinary folder on the server (the user confirmed it), then
+    /// its cached messages. JSON `{remote_name, display_name, cached_messages, rules}`;
+    /// `rules`: move rules that targeted it (they no longer run).
+    fn delete_folder(&self, py: Python<'_>, account_id: String, remote_name: String) -> PyResult<String> {
+        {
+            let guard = self.database.lock().unwrap();
+            if let Some(db) = guard.as_ref() {
+                editable_folder(db, &account_id, &remote_name).map_err(|e| core_error_to_pyerr(&e))?;
+            }
+        }
+        let inner = self.inner.clone();
+        let (acc, name) = (account_id.clone(), remote_name.clone());
+        py.detach(move || inner.read().unwrap().delete_remote_folder(&acc, &name))
+            .map_err(|e| core_error_to_pyerr(&e))?;
+        let guard = self.database.lock().unwrap();
+        let Some(db) = guard.as_ref() else { return Ok("{}".to_string()) };
+        let listed: HashSet<String> = db
+            .folders()
+            .list_by_account(&account_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.remote_name)
+            .filter(|n| n != &remote_name)
+            .chain(std::iter::once("INBOX".to_string()))
+            .collect();
+        let removed = db.prune_folders(&account_id, &listed).map_err(|e| core_error_to_pyerr(&e))?;
+        let cached: i64 = removed.iter().filter(|r| r.remote_name == remote_name).map(|r| r.cached_messages).sum();
+        let rules = load_rules(db)
+            .iter()
+            .filter(|r| {
+                r.account_id.as_deref() == Some(account_id.as_str())
+                    && matches!(&r.action, rules::RuleAction::Move { folder } if folder == &remote_name)
+            })
+            .count();
+        Ok(serde_json::json!({
+            "remote_name": remote_name,
+            "display_name": imap_folders::decode_imap_utf7(&remote_name),
+            "cached_messages": cached,
+            "rules": rules,
+        })
+        .to_string())
+    }
+
+    /// Rename an ordinary folder on the server; its cached messages and the
+    /// rules that move mail there follow. JSON as one `folders.renamed` entry.
+    fn rename_folder(
+        &self,
+        py: Python<'_>,
+        account_id: String,
+        remote_name: String,
+        new_name: String,
+    ) -> PyResult<String> {
+        let old = {
+            let guard = self.database.lock().unwrap();
+            match guard.as_ref() {
+                Some(db) => Some(editable_folder(db, &account_id, &remote_name).map_err(|e| core_error_to_pyerr(&e))?),
+                None => None,
+            }
+        };
+        let inner = self.inner.clone();
+        let (acc, from) = (account_id.clone(), remote_name.clone());
+        let to = py
+            .detach(move || inner.read().unwrap().rename_remote_folder(&acc, &from, &new_name))
+            .map_err(|e| core_error_to_pyerr(&e))?;
+        let unchanged = serde_json::json!({ "from": remote_name, "to": to, "messages": 0, "rules": 0,
+            "from_display": imap_folders::decode_imap_utf7(&remote_name), "to_display": imap_folders::decode_imap_utf7(&to) });
+        let (Some(old), true) = (old, to != remote_name) else { return Ok(unchanged.to_string()) };
+        let guard = self.database.lock().unwrap();
+        let Some(db) = guard.as_ref() else { return Ok(unchanged.to_string()) };
+        let now = chrono::Utc::now().to_rfc3339();
+        let new_folder = FolderRecord {
+            id: deterministic_folder_id(&account_id, &to),
+            remote_name: to.clone(),
+            created_at: now.clone(),
+            updated_at: now,
+            ..old
+        };
+        db.folders().upsert(&new_folder).map_err(|e| core_error_to_pyerr(&e))?;
+        let report = rename_cached_folder(db, &account_id, &remote_name, &to).unwrap_or(unchanged);
+        Ok(report.to_string())
+    }
+
     /// Server-side counts of a folder (JSON `{messages, unseen, uidvalidity}`).
     fn folder_status(&self, py: Python<'_>, account_id: String, remote_name: String) -> PyResult<String> {
         let inner = self.inner.clone();
@@ -3355,6 +3460,42 @@ mod sync_persistence_tests {
         assert!(!report.contains("Faktury") && !report.contains("Novák"), "folder name leaked:\n{report}");
         let none = build_diagnostic_report(None, "", false, &[]);
         assert!(none.contains("Databáze: není otevřená"));
+    }
+
+    #[test]
+    fn only_ordinary_folders_without_subfolders_can_be_renamed_or_deleted() {
+        let acct = "acc:jan@seznam.cz";
+        let db = db_with_account(acct);
+        persist_sync_batch(
+            &db,
+            acct,
+            &serde_json::json!({
+                "folders": [{"remote_name": "INBOX"}, {"remote_name": "Ko&AWE-", "special_use": "\\Trash"},
+                            {"remote_name": "Archiv", "delimiter": "/"}, {"remote_name": "Archiv/2025", "delimiter": "/"},
+                            {"remote_name": "Projekty", "delimiter": "/"}],
+                "messages": [header(4, 9, "folder", "Projekty")]}),
+        );
+        let code = |name: &str| editable_folder(&db, acct, name).map(|_| ()).unwrap_err().message_key;
+        assert_eq!(code("INBOX"), "folder.special");
+        assert_eq!(code("Ko&AWE-"), "folder.special");
+        assert_eq!(code("Archiv"), "folder.has_subfolders");
+        assert_eq!(code("Neni"), "folder.unknown_mailbox");
+        assert!(editable_folder(&db, acct, "Archiv/2025").is_ok() && editable_folder(&db, acct, "Projekty").is_ok());
+
+        // Rename: the cache moves to the new folder row.
+        let old = editable_folder(&db, acct, "Projekty").unwrap();
+        db.folders()
+            .upsert(&FolderRecord {
+                id: deterministic_folder_id(acct, "Zakazky"),
+                remote_name: "Zakazky".into(),
+                ..old
+            })
+            .unwrap();
+        let report = rename_cached_folder(&db, acct, "Projekty", "Zakazky").unwrap();
+        assert_eq!(report["messages"], 1);
+        assert!(db.folders().get_by_name(acct, "Projekty").unwrap().is_none());
+        let moved = db.messages().list_by_folder(&deterministic_folder_id(acct, "Zakazky"), 0).unwrap();
+        assert_eq!(moved[0].id, imap_folders::message_id(acct, imap_folders::ROLE_FOLDER, "Zakazky", 4));
     }
 
     #[test]

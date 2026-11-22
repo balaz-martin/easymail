@@ -277,6 +277,49 @@ pub fn create_mailbox(runner: &mut dyn ImapCommandRunner, name: &str) -> Result<
     Ok(())
 }
 
+/// Delete a mailbox on the server (confirmed by the user; its messages go
+/// with it). The inbox can never be deleted.
+pub fn delete_mailbox(runner: &mut dyn ImapCommandRunner, name: &str) -> Result<(), CoreError> {
+    if name.trim().is_empty() || name.eq_ignore_ascii_case("INBOX") {
+        return Err(conflict("folder.cannot_delete"));
+    }
+    let _ = runner.run(&format!("UNSUBSCRIBE {}", quote_mailbox(name)));
+    require_ok(runner.run(&format!("DELETE {}", quote_mailbox(name)))?, "imap.delete_folder_failed")?;
+    Ok(())
+}
+
+/// Remote name for renaming `from` to `leaf` (encoded) at the same level of
+/// the hierarchy, using the server's delimiter.
+pub fn sibling_mailbox_name(runner: &mut dyn ImapCommandRunner, from: &str, leaf: &str) -> Result<String, CoreError> {
+    if leaf.trim().is_empty() {
+        return Err(conflict("folder.invalid_name"));
+    }
+    let entry = list_mailbox(runner, from)?
+        .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "folder.unknown_mailbox"))?;
+    let Some(delimiter) = entry.delimiter else { return Ok(leaf.to_string()) };
+    if leaf.contains(delimiter) {
+        return Err(conflict("folder.name_contains_delimiter"));
+    }
+    Ok(match from.rfind(delimiter) {
+        Some(i) => format!("{}{delimiter}{leaf}", &from[..i]),
+        None => leaf.to_string(),
+    })
+}
+
+/// Rename a mailbox on the server and move the subscription along.
+pub fn rename_mailbox(runner: &mut dyn ImapCommandRunner, from: &str, to: &str) -> Result<(), CoreError> {
+    if from.eq_ignore_ascii_case("INBOX") || to.trim().is_empty() {
+        return Err(conflict("folder.cannot_rename"));
+    }
+    require_ok(
+        runner.run(&format!("RENAME {} {}", quote_mailbox(from), quote_mailbox(to)))?,
+        "imap.rename_folder_failed",
+    )?;
+    let _ = runner.run(&format!("UNSUBSCRIBE {}", quote_mailbox(from)));
+    let _ = runner.run(&format!("SUBSCRIBE {}", quote_mailbox(to)));
+    Ok(())
+}
+
 /// Message count, unseen count and UIDVALIDITY of a mailbox (folder properties).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct MailboxStatus {
@@ -484,6 +527,40 @@ pub(crate) mod tests {
 
     fn sent(s: &FakeServer) -> Vec<&str> {
         s.log.iter().map(String::as_str).filter(|c| *c != "CAPABILITY").collect()
+    }
+
+    #[test]
+    fn delete_and_rename_folders_never_touch_the_inbox_and_keep_the_level() {
+        let mut s = FakeServer::new("");
+        delete_mailbox(&mut s, "Projekty.Stare").unwrap();
+        assert_eq!(sent(&s), vec!["UNSUBSCRIBE \"Projekty.Stare\"", "DELETE \"Projekty.Stare\""]);
+        assert_eq!(delete_mailbox(&mut s, "inbox").unwrap_err().message_key, "folder.cannot_delete");
+
+        let mut s = FakeServer::new("");
+        assert_eq!(sibling_mailbox_name(&mut s, "Projekty.Stare", "Nove").unwrap(), "Projekty.Nove");
+        assert_eq!(sibling_mailbox_name(&mut s, "Top", "Jiny").unwrap(), "Jiny");
+        assert_eq!(sibling_mailbox_name(&mut s, "Flat", "Novy").unwrap(), "Novy", "no hierarchy");
+        assert_eq!(
+            sibling_mailbox_name(&mut s, "Top", "a.b").unwrap_err().message_key,
+            "folder.name_contains_delimiter"
+        );
+        assert_eq!(sibling_mailbox_name(&mut s, "Missing", "x").unwrap_err().message_key, "folder.unknown_mailbox");
+
+        let mut s = FakeServer::new("");
+        rename_mailbox(&mut s, "Projekty.Stare", "Projekty.Nove").unwrap();
+        assert_eq!(
+            sent(&s),
+            vec![
+                "RENAME \"Projekty.Stare\" \"Projekty.Nove\"",
+                "UNSUBSCRIBE \"Projekty.Stare\"",
+                "SUBSCRIBE \"Projekty.Nove\""
+            ]
+        );
+        assert_eq!(rename_mailbox(&mut s, "INBOX", "X").unwrap_err().message_key, "folder.cannot_rename");
+
+        let mut s = FakeServer::new("");
+        s.fail_on = Some("DELETE");
+        assert_eq!(delete_mailbox(&mut s, "Projekty").unwrap_err().message_key, "imap.delete_folder_failed");
     }
 
     #[test]

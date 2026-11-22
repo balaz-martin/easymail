@@ -232,6 +232,22 @@ def create_default_actions() -> List[Action]:
             announcement_template="Zpráva trvale smazána",
         ),
         Action(
+            action_id="folder.rename",
+            name_cs="Přejmenovat složku...",
+            description_cs="Přejmenovat vybranou složku na serveru",
+            scope=ActionScope.FOLDER,
+            default_shortcut="F2",
+            announcement_template="Přejmenovat složku",
+        ),
+        Action(
+            action_id="folder.delete",
+            name_cs="Smazat složku...",
+            description_cs="Smazat vybranou složku i se zprávami na serveru",
+            scope=ActionScope.FOLDER,
+            default_shortcut=None,
+            announcement_template="Smazat složku",
+        ),
+        Action(
             action_id="folder.properties",
             name_cs="Vlastnosti složky...",
             description_cs="Zobrazit vlastnosti složky",

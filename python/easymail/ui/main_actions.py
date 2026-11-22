@@ -73,6 +73,13 @@ def normalized_subject(subject: str) -> str:
     return _REPLY_PREFIX.sub("", subject or "").strip().lower()
 
 
+def account_label(acct: Dict[str, Any]) -> str:
+    """How an account is named in the application (folder tree, account
+    choice, confirmations): its e-mail address. The sender name entered in the
+    account settings belongs to sent mail only (the From header)."""
+    return str(acct.get("email_address") or acct.get("display_name") or "Účet")
+
+
 def message_timestamp(msg: Dict[str, Any]) -> float:
     """Sort time of a message; parsed once per date text and cached on the row
     (`_ts`), because parsing dominated sorting large folders (§10.5)."""
@@ -187,6 +194,8 @@ class MainWindowActions:
             "msg.rule_from_sender": self.create_rule_from_sender,
             "folder.new": self.create_folder,
             "folder.properties": self.show_folder_properties,
+            "folder.rename": self.rename_folder,
+            "folder.delete": self.delete_folder,
             "tools.empty_trash": self.empty_trash,
             "tools.db_maintenance": self.run_db_maintenance,
             "app.offline_toggle": self.toggle_offline,
@@ -573,7 +582,7 @@ class MainWindowActions:
             return None
         if len(self.accounts) == 1:
             return self.accounts[0]
-        names = [str(a.get("display_name") or a.get("email_address")) for a in self.accounts]
+        names = [account_label(a) for a in self.accounts]
         dlg = wx.SingleChoiceDialog(self, "Vyberte účet:", title, names)
         try:
             return self.accounts[dlg.GetSelection()] if dlg.ShowModal() == wx.ID_OK else None
@@ -632,6 +641,155 @@ class MainWindowActions:
         parent_remote = str(parent["remote_name"]) if parent else None
         self._in_background(lambda: self.core.create_folder(account_id, name, parent_remote), done)
 
+    # --- renaming and deleting folders (§10.2) ---------------------------------
+
+    FOLDER_MENU_ACTIONS = ("folder.new", "folder.rename", "folder.delete", "folder.properties")
+
+    def on_tree_context_menu(self, event: Any) -> None:
+        """Folder actions for the folder under the context menu (keyboard: the
+        context menu key or Shift+F10), with the same names and shortcuts as in
+        the main menu."""
+        item = event.GetItem()
+        if item.IsOk():
+            self.tree_folders.SelectItem(item)
+        menu = wx.Menu()
+        editable = self.editable_selected_folder() is not None
+        for action_id in self.FOLDER_MENU_ACTIONS:
+            action = self.registry.get(action_id) if self.registry else None
+            if action is None:
+                continue
+            label = action.name_cs + (f"\t{action.current_shortcut}" if getattr(action, "current_shortcut", None) else "")
+            entry = menu.Append(wx.ID_ANY, label)
+            entry.Enable(editable or action_id in ("folder.new", "folder.properties"))
+            self.Bind(wx.EVT_MENU, lambda _e, a=action_id: self.on_action(a), entry)
+        self.tree_folders.PopupMenu(menu)
+        menu.Destroy()
+
+    def editable_selected_folder(self) -> Optional[Dict[str, Any]]:
+        """The selected server folder if it can be renamed or deleted: an
+        ordinary folder (no special role), without subfolders."""
+        item = self.tree_folders.GetSelection()
+        if not item.IsOk():
+            return None
+        data = self.tree_folders.GetItemData(item) or {}
+        if not isinstance(data, dict) or not data.get("remote_name") or data.get("role") not in (None, "folder"):
+            return None
+        account_id = str(data.get("account_id") or "")
+        folder = self.server_folder_for_node(account_id, data)
+        if not folder or is_fixed_folder(folder) or self.tree_folders.ItemHasChildren(item):
+            return None
+        return dict(folder, account_id=account_id)
+
+    def _folder_not_editable_reason(self) -> str:
+        item = self.tree_folders.GetSelection()
+        data = (self.tree_folders.GetItemData(item) or {}) if item.IsOk() else {}
+        if isinstance(data, dict) and data.get("remote_name") and item.IsOk() and self.tree_folders.ItemHasChildren(item):
+            return "Složka obsahuje podsložky. Nejdříve je přesuňte nebo smažte."
+        if isinstance(data, dict) and (data.get("role") or not data.get("remote_name")):
+            return ("Tuto složku nelze přejmenovat ani smazat: speciální a místní složky (Doručená, Odeslaná, "
+                    "Koncepty, K odeslání, Koš, Nevyžádaná pošta) patří k účtu.")
+        return "Vyberte ve stromu složek (Ctrl+1) vlastní složku, kterou chcete přejmenovat nebo smazat."
+
+    def rename_folder(self) -> None:
+        folder = self.editable_selected_folder()
+        if folder is None or not self.core:
+            self.announce(self._folder_not_editable_reason())
+            return
+        account_id, old_remote = folder["account_id"], str(folder.get("remote_name"))
+        # The name as shown in the tree: the folder's own name, without its parents.
+        current = self.tree_folders.GetItemText(self.tree_folders.GetSelection())
+        dlg = wx.TextEntryDialog(self, f"Nový název složky {folder_label(folder)}:", "Přejmenovat složku", current)
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            name = dlg.GetValue().strip()
+        finally:
+            dlg.Destroy()
+        if not name or name == current:
+            self.announce("Název složky se nezměnil.")
+            return
+
+        def done(raw: Any, error: Optional[Exception]) -> None:
+            if error is not None:
+                text = self._error_text(error)
+                wx.MessageBox(text, "Přejmenovat složku", wx.OK | wx.ICON_WARNING, self)
+                self.announce(text)
+                return
+            renamed = json.loads(raw)
+            self._replace_folder_node(account_id, old_remote, renamed)
+            text = f"Složka {renamed.get('from_display')} byla přejmenována na {renamed.get('to_display')}"
+            if renamed.get("rules"):
+                text += f"; upraveno pravidel: {renamed['rules']}"
+            self.announce(text + ".")
+
+        self._in_background(lambda: self.core.rename_folder(account_id, old_remote, name), done)
+
+    def _replace_folder_node(self, account_id: str, old_remote: str, renamed: Dict[str, Any]) -> None:
+        """Tree and open view after a rename by the user."""
+        account_node = self._account_tree_node(account_id)
+        if account_node is not None:
+            node = self._find_tree_node(account_node, lambda d: d.get("remote_name") == old_remote)
+            if node is not None:
+                self.tree_folders.Delete(node)
+        self.add_server_folders_to_tree(account_id)
+        new_remote = renamed.get("to")
+        folder = next((f for f in self._list_account_folders(account_id) if f.get("remote_name") == new_remote), None)
+        if account_node is not None and folder:
+            node = self._find_tree_node(account_node, lambda d: d.get("remote_name") == new_remote)
+            if node is not None:
+                self.tree_folders.SelectItem(node)
+        open_folder = (self._view_folder or {}) if self._view_role == "folder" else {}
+        if folder and open_folder.get("remote_name") == old_remote and str(self._view_account_id) == account_id:
+            self.show_server_folder_view(account_id, folder)
+
+    def delete_folder(self) -> None:
+        folder = self.editable_selected_folder()
+        if folder is None or not self.core:
+            self.announce(self._folder_not_editable_reason())
+            return
+        account_id, remote = folder["account_id"], str(folder.get("remote_name"))
+        label = folder_label(folder)
+
+        def counted(raw: Any, error: Optional[Exception]) -> None:
+            if error is not None:
+                text = self._error_text(error)
+                wx.MessageBox(text, "Smazat složku", wx.OK | wx.ICON_WARNING, self)
+                self.announce(text)
+                return
+            messages = int((json.loads(raw) or {}).get("messages") or 0)
+            contents = (f"Obsahuje {messages} zpráv, které budou nevratně smazány i ze serveru."
+                        if messages else "Složka je na serveru prázdná.")
+            if wx.MessageBox(f"Opravdu smazat složku {label} na serveru?\n\n{contents}",
+                             "Smazat složku", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self) != wx.YES:
+                self.announce("Složka nebyla smazána.")
+                return
+            self._in_background(lambda: self.core.delete_folder(account_id, remote), deleted)
+
+        def deleted(raw: Any, error: Optional[Exception]) -> None:
+            if error is not None:
+                text = self._error_text(error)
+                wx.MessageBox(text, "Smazat složku", wx.OK | wx.ICON_WARNING, self)
+                self.announce(text)
+                return
+            report = json.loads(raw) or {}
+            account_node = self._account_tree_node(account_id)
+            if account_node is not None:
+                node = self._find_tree_node(account_node, lambda d: d.get("remote_name") == remote)
+                if node is not None:
+                    self.tree_folders.Delete(node)
+            open_folder = (self._view_folder or {}) if self._view_role == "folder" else {}
+            if open_folder.get("remote_name") == remote and str(self._view_account_id) == account_id:
+                self._show_empty_view(f"Složka {label} byla smazána. Vyberte jinou složku ve stromu (Ctrl+1).")
+            text = f"Složka {label} byla smazána na serveru"
+            if report.get("cached_messages"):
+                text += f"; z místní mezipaměti bylo odebráno {report['cached_messages']} zpráv"
+            if report.get("rules"):
+                text += (f"; pravidel, která do ní přesouvala zprávy, je {report['rules']}: "
+                         "neprovádějí se, upravte je v Nástroje, Pravidla a filtry")
+            self.announce(text + ".")
+
+        self._in_background(lambda: self.core.folder_status(account_id, remote), counted)
+
     def show_folder_properties(self) -> None:
         info = self._selected_tree_folder()
         account_id = str(info.get("account_id") or "")
@@ -646,7 +804,7 @@ class MainWindowActions:
             remote = folder.get("remote_name") if folder else None
         lines = [
             f"Složka: {info.get('label', '')}",
-            f"Účet: {acct.get('display_name') or ''} <{acct.get('email_address')}>",
+            f"Účet: {account_label(acct)}",
             f"Název na serveru: {remote or 'není známý (spusťte synchronizaci)'}",
         ]
         showing_this = (self._view_role == info.get("role") and info.get("role") in ("inbox", "sent")) or (
@@ -683,7 +841,7 @@ class MainWindowActions:
         if not acct or not self.core:
             return
         account_id = str(acct.get("id") or "")
-        label = f"{acct.get('display_name') or ''} <{acct.get('email_address')}>".strip()
+        label = account_label(acct)
 
         def counted(raw: Any, error: Optional[Exception]) -> None:
             if error is not None:

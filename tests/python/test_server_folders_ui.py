@@ -506,3 +506,84 @@ def test_opening_sent_fetches_it_at_once_without_waiting_for_the_inbox(win):
     core.is_offline.return_value = False
     w.show_folder_view("inbox", ACCT)
     assert folder_syncs(core) == [], "the inbox is covered by every sync"
+
+
+class _Entry:
+    """wx.TextEntryDialog stand-in answering with a fixed text."""
+    answer = ""
+
+    def __init__(self, *_a, **_k):
+        pass
+
+    def ShowModal(self):
+        return wx.ID_OK
+
+    def GetValue(self):
+        return self.answer
+
+    def Destroy(self):
+        pass
+
+
+def _select(w, label):
+    item = tree_item(w, label)
+    w.tree_folders.SelectItem(item)
+    return item
+
+
+def _labels(w):
+    node = w._account_tree_node(ACCT)
+    out, (child, cookie) = [], w.tree_folders.GetFirstChild(node)
+    while child.IsOk():
+        out.append(w.tree_folders.GetItemText(child))
+        child, cookie = w.tree_folders.GetNextChild(node, cookie)
+    return out
+
+
+def test_renaming_a_folder_updates_the_server_tree_and_open_view(win, monkeypatch):
+    w, core, stored, _ = win
+    renamed = {"id": "f-zak", "remote_name": "Zak&AOE-zky", "display_name": "Zakázky", "special_use": None}
+    monkeypatch.setattr(_Entry, "answer", "Zakázky")
+    monkeypatch.setattr(main_actions.wx, "TextEntryDialog", _Entry)
+    def rename_on_server(*_a):
+        core.list_folders.return_value = json.dumps([TRASH, JUNK, renamed])  # as after the rename
+        return json.dumps({"from": "Projekty", "to": "Zak&AOE-zky", "from_display": "Projekty",
+                           "to_display": "Zakázky", "messages": 4, "rules": 1})
+
+    core.rename_folder.side_effect = rename_on_server
+    w.on_folder_selected(_ev(w, "Projekty"))
+    _select(w, "Projekty")
+    w.on_action("folder.rename")
+    core.rename_folder.assert_called_once_with(ACCT, "Projekty", "Zakázky")
+    assert "Zakázky" in _labels(w) and "Projekty" not in _labels(w)
+    assert w._current_folder_id == "f-zak", "the open folder stays open under its new name"
+    assert "přejmenována na Zakázky" in w.GetStatusBar().GetStatusText(0) and "pravidel: 1" in w.GetStatusBar().GetStatusText(0)
+
+
+def test_deleting_a_folder_asks_with_the_message_count_and_removes_it(win):
+    w, core, stored, boxes = win
+    core.folder_status.return_value = json.dumps({"messages": 5, "unseen": 1, "uidvalidity": 3})
+    core.delete_folder.return_value = json.dumps({"remote_name": "Projekty", "cached_messages": 2, "rules": 1})
+    _select(w, "Projekty")
+    w.on_action("folder.delete")
+    assert "Opravdu smazat složku Projekty" in boxes[-1] and "5 zpráv" in boxes[-1]
+    core.delete_folder.assert_called_once_with(ACCT, "Projekty")
+    assert "Projekty" not in _labels(w)
+    status = w.GetStatusBar().GetStatusText(0)
+    assert "smazána na serveru" in status and "odebráno 2 zpráv" in status and "Pravidla a filtry" in status
+
+
+def test_declined_delete_and_special_folders_change_nothing(win, monkeypatch):
+    w, core, stored, boxes = win
+    core.folder_status.return_value = json.dumps({"messages": 0})
+    monkeypatch.setattr(wx, "MessageBox", lambda *a, **k: boxes.append(a[0]) or wx.NO)
+    _select(w, "Projekty")
+    w.on_action("folder.delete")
+    core.delete_folder.assert_not_called()
+    assert "Projekty" in _labels(w) and "nebyla smazána" in w.GetStatusBar().GetStatusText(0)
+
+    _select(w, "Koš")
+    w.on_action("folder.rename")
+    w.on_action("folder.delete")
+    core.rename_folder.assert_not_called()
+    assert "nelze přejmenovat ani smazat" in w.GetStatusBar().GetStatusText(0)

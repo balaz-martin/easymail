@@ -33,7 +33,7 @@ MENU_LAYOUT: List[tuple] = [
         "edit.cut", "edit.copy", "edit.paste", "edit.select_all", None,
         "edit.find_in_msg", "edit.find_next", "edit.search_messages", "edit.quick_filter", None,
         "msg.delete", "msg.delete_permanent", None,
-        "folder.properties",
+        "folder.rename", "folder.delete", "folder.properties",
     ]),
     ("&Zobrazit", [
         "view.toggle_preview", "view.toggle_statusbar", "view.compact_braille", None,

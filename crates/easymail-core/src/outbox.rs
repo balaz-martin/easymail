@@ -540,6 +540,27 @@ pub fn encode_rfc2047_header(text: &str) -> String {
     format!("=?UTF-8?B?{}?=", b64)
 }
 
+/// The From header of sent mail: `Name <address>` with the sender name of the
+/// account, or the bare address when no name was entered (the account then
+/// stores the address as its name). Control characters are removed (no
+/// header injection); a name with non-ASCII letters is encoded (RFC 2047), an
+/// ASCII name with special characters is quoted (RFC 5322).
+pub fn format_from_header(name: &str, address: &str) -> String {
+    let address = address.trim();
+    let name: String = name.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
+    if name.is_empty() || name.eq_ignore_ascii_case(address) {
+        return address.to_string();
+    }
+    let display = if !name.is_ascii() {
+        encode_rfc2047_header(&name)
+    } else if name.chars().any(|c| "()<>[]:;@\\,.\"".contains(c)) {
+        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        name
+    };
+    format!("{display} <{address}>")
+}
+
 /// Build complete RFC 5322 & RFC 2045 compliant message with UTF-8 headers and MIME attachments (§7.1, §9.1, §12).
 pub fn build_outgoing_mime_message(
     from: &str,
@@ -648,6 +669,21 @@ pub fn format_rfc5322_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_header_carries_the_sender_name_safely() {
+        assert_eq!(format_from_header("", "jan@seznam.cz"), "jan@seznam.cz");
+        assert_eq!(format_from_header("jan@seznam.cz", "jan@seznam.cz"), "jan@seznam.cz", "no name entered");
+        assert_eq!(format_from_header("Jan Novak", "jan@seznam.cz"), "Jan Novak <jan@seznam.cz>");
+        assert_eq!(format_from_header("Novak, Jan", "jan@seznam.cz"), "\"Novak, Jan\" <jan@seznam.cz>");
+        assert_eq!(format_from_header("Jan \"J\" Novak", "j@x.cz"), "\"Jan \\\"J\\\" Novak\" <j@x.cz>");
+        let czech = format_from_header("Martin Baláž", "m@x.cz");
+        assert!(czech.starts_with("=?UTF-8?B?") && czech.ends_with("?= <m@x.cz>"), "{czech}");
+        assert_eq!(crate::mime::decode_rfc2047(czech.split(" <").next().unwrap()), "Martin Baláž");
+        // A name can never add a header line.
+        let injected = format_from_header("Eva\r\nBcc: tajny@x.cz", "eva@x.cz");
+        assert!(!injected.contains('\r') && !injected.contains('\n'), "{injected}");
+    }
 
     #[test]
     fn state_machine_prevents_auto_retry_from_delivery_unknown() {

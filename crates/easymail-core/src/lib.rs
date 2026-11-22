@@ -2321,8 +2321,10 @@ impl EasyMailCore {
         }
 
         let subject = text("subject");
+        // Sender name in the From header only; the SMTP envelope uses the address.
+        let from_header = outbox::format_from_header(&acct.display_name, &acct.email_address);
         let bytes = build_outgoing_mime_message(
-            &acct.email_address,
+            &from_header,
             &to,
             &cc,
             &subject,
@@ -3980,6 +3982,35 @@ impl EasyMailCore {
         })
     }
 
+    /// Delete a folder on the server (confirmed by the user).
+    pub fn delete_remote_folder(&self, account_id: &str, remote_name: &str) -> CoreResult<()> {
+        let acct = self.account(account_id)?;
+        self.with_imap(&acct, |imap| imap_ops::delete_mailbox(imap, remote_name))
+    }
+
+    /// Rename a folder on the server, keeping it at its level of the
+    /// hierarchy. Returns the folder's new encoded remote name.
+    pub fn rename_remote_folder(
+        &self,
+        account_id: &str,
+        remote_name: &str,
+        new_display_name: &str,
+    ) -> CoreResult<String> {
+        let name = new_display_name.trim();
+        if name.is_empty() || name.chars().any(|c| c.is_control()) {
+            return Err(CoreError::new_code(ErrorCode::ImapConflict, "folder.invalid_name"));
+        }
+        let leaf = imap_folders::encode_imap_utf7(name);
+        let acct = self.account(account_id)?;
+        self.with_imap(&acct, |imap| {
+            let to = imap_ops::sibling_mailbox_name(imap, remote_name, &leaf)?;
+            if to != remote_name {
+                imap_ops::rename_mailbox(imap, remote_name, &to)?;
+            }
+            Ok(to)
+        })
+    }
+
     /// Look for a DELIVERY_UNKNOWN message in the account's Sent folder by its
     /// Message-ID. Found: the server accepted it, so it becomes SENT. Not
     /// found proves nothing (not every server files sent mail) and changes
@@ -4925,6 +4956,30 @@ References: <a@x.cz>\r\n <b@x.cz>\r\nIn-Reply-To: <b@x.cz>\r\nContent-Type: mult
         let listed = core.query(QueryDto::with_params("outbox.list", serde_json::json!({}))).unwrap();
         assert_eq!(listed[0]["status"], "QUEUED");
         assert!(listed[0].get("serialized_message").is_none(), "the UI never gets raw bytes");
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn sent_mail_carries_the_account_sender_name_and_the_envelope_only_the_address() {
+        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(Arc::new(easymail_crypto::InMemorySecretStore::new()));
+        core.start().unwrap();
+        core.execute(CommandDto::with_params(
+            "account.create",
+            serde_json::json!({
+                "id": "acc:jan@seznam.cz", "email_address": "jan@seznam.cz", "display_name": "Jan Novák",
+                "register_only": true, "imap_host": "127.0.0.1", "imap_port": 1, "smtp_host": "127.0.0.1", "smtp_port": 1,
+            }),
+        ))
+        .unwrap();
+        wait_for_event(&core, "account.registered", 3000).expect("registered");
+        let item = core.enqueue_outbox(&outgoing("acc:jan@seznam.cz", 30), None).unwrap();
+        let raw = String::from_utf8_lossy(&item.serialized_message);
+        let from = raw.lines().find(|l| l.starts_with("From: ")).unwrap();
+        assert!(from.ends_with(" <jan@seznam.cz>") && from.contains("=?UTF-8?B?"), "{from}");
+        let name = from.trim_start_matches("From: ").split(" <").next().unwrap();
+        assert_eq!(crate::mime::decode_rfc2047(name), "Jan Novák");
+        assert_eq!(item.sender, "jan@seznam.cz", "SMTP envelope: address only");
         core.shutdown(1000).unwrap();
     }
 

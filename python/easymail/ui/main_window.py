@@ -32,7 +32,7 @@ from easymail.ui.composer_window import (
 )
 from easymail.ui.event_log_dialog import EventLog, EventLogDialog
 from easymail.ui.import_export_dialog import ImportExportDialog
-from easymail.ui.main_actions import MainWindowActions, is_unread, message_timestamp
+from easymail.ui.main_actions import MainWindowActions, account_label, is_unread, message_timestamp
 from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
 from easymail.ui.move_dialog import MoveMessageDialog, folder_label
 from easymail.ui.reader_window import MessageReaderWindow, clean_display_text, clean_header_text
@@ -105,6 +105,12 @@ REMOTE_ERROR_TEXTS = {
     "folder.no_subfolders": "Do této složky nelze na serveru vkládat podsložky.",
     "folder.name_contains_delimiter": "Název obsahuje znak, kterým server odděluje složky. Zvolte jiný název.",
     "imap.create_failed": "Server složku nevytvořil (složka se stejným názvem možná už existuje).",
+    "imap.delete_folder_failed": "Server složku nesmazal. Zkuste to znovu, nebo zkontrolujte, zda složka ještě existuje.",
+    "imap.rename_folder_failed": "Server složku nepřejmenoval (složka s tímto názvem možná už existuje).",
+    "folder.special": "Speciální složky (Doručená, Odeslaná, Koš, Nevyžádaná pošta, Koncepty) nelze přejmenovat ani smazat.",
+    "folder.has_subfolders": "Složka obsahuje podsložky. Nejdříve je přesuňte nebo smažte.",
+    "folder.cannot_delete": "Tuto složku nelze smazat.",
+    "folder.cannot_rename": "Tuto složku nelze přejmenovat.",
     "account.not_found": "Účet zprávy není nastaven.",
     "message.invalid_uid": "Zpráva nemá na serveru platný identifikátor; nejdříve spusťte synchronizaci (F5).",
     "folder.unknown_mailbox": "Složka zprávy na serveru není známá; nejdříve spusťte synchronizaci (F5).",
@@ -823,6 +829,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.tree_folders.SetHelpText("Strom účtů a složek pošty. Pohyb šipkami.")
         self.tree_root = self.tree_folders.AddRoot("Kořen")
         self.tree_folders.Bind(wx.EVT_TREE_SEL_CHANGED, self._on_tree_selection_changed)
+        # Context menu key / Shift+F10 / right click: folder actions.
+        self.tree_folders.Bind(wx.EVT_TREE_ITEM_MENU, self.on_tree_context_menu)
         self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy_stop_timers)
 
         # Pane 2: Message list container with search bar (Ctrl+2, Ctrl+E)
@@ -1829,8 +1837,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 return self.tree_root
 
         self.accounts.append(account_data)
-        display = account_data.get("display_name") or account_data.get("email_address", "Účet")
-        acct_node = self.tree_folders.AppendItem(self.tree_root, display)
+        acct_node = self.tree_folders.AppendItem(self.tree_root, account_label(account_data))
 
         acct_key = str(account_data.get("id") or "")
         self.tree_folders.SetItemData(acct_node, {"account_id": acct_key, "role": "inbox"})
