@@ -1,0 +1,37 @@
+# Product requirements and status
+
+The requirements are the specification
+([EasyMail_Aider_AI_Implementation_Specification.md](../EasyMail_Aider_AI_Implementation_Specification.md)).
+This page records **what the code does today** (version 1.0, not released yet). "Done" means implemented with
+backend, persistence, UI, accessibility texts and automated tests, but **not yet
+verified manually with screen readers** (see [accessibility-test-plan.md](accessibility-test-plan.md)).
+
+## Implemented
+
+| Area | Spec | State |
+|---|---|---|
+| Encrypted database (SQLCipher + FTS5), key in OS store, backups, integrity check | §5, §14 | Done |
+| Accounts: password / app password, OAuth2 PKCE for Gmail and Microsoft 365, manual servers, re-authentication | §5.2, §6 | Done |
+| IMAP sync: INBOX, Sent, open folder; UIDVALIDITY; incremental by UID; folder tree with hierarchy; removal and rename of server folders | §4.2 | Done |
+| Message operations: move, copy, delete to Trash, permanent delete, empty Trash, new folder / subfolder, not junk | §4.3 | Done (server first) |
+| Read / star, offline pending changes | §4.3, §6.4 | Done |
+| Reading: plain text, headers, security summary, link list with phishing checks, attachments, source (Ctrl+U), save as .eml | §8, §9 | Done |
+| Compose, reply, forward, drafts (persistent), contacts autocomplete | §8 | Done |
+| Durable outbox with undo-send, retries, `DELIVERY_UNKNOWN` handling and check in Sent | §7 | Done |
+| Search: full-text, quick filter, unread / starred / attachment filters, local folders (Koncepty, K odeslání) | §14 | Done |
+| Rules (on new inbox mail; broken targets are reported) | §13 | Done |
+| Import / export: EML, MBOX (mboxrd / mboxo), vCard | §15 | Done |
+| Action Registry, shortcut manager, safe single-letter mode, settings | §11, §12 | Done |
+| Event log without sensitive data | §16 | Done |
+| Structured log files with rotation and size limit; diagnostic report with full preview before saving | §2.2, §16 | Done |
+| Windows installer (Inno Setup, per-user, uninstall asks about local data and removes secrets) | §19 | Done; unsigned until a certificate exists |
+| Pinned dependencies (Cargo.lock, requirements-dev.lock with hashes), rustfmt, clippy, ruff, one check script | §19 | Done (no CI service yet) |
+
+## Not implemented or not verified
+
+* Manual accessibility runs (NVDA, JAWS, Narrator, Orca, Braille).
+* Linux build and tests.
+* Trusted code-signing certificate (installer exists, signing step tested with a test certificate); update channel.
+* SPF / DKIM / DMARC evaluation.
+* HTML rendering (deliberately off; plain text only).
+* Performance measurement on the defined reference PC (§10.5); development-PC results in performance.md.
