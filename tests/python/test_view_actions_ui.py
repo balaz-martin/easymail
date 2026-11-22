@@ -699,3 +699,37 @@ def test_status_bar_choice_is_remembered_and_applied_at_start(win):
     w.apply_settings(changed=["display.show_status_bar"])
     assert not w.GetStatusBar().IsShown() and not core.save_settings.called
     w.toggle_status_bar(remember=False)  # back for the other tests
+
+
+def test_compact_braille_choice_is_remembered_and_applied_at_start(win):
+    w, core, _ = win
+    w.on_action("view.compact_braille")
+    assert w.list_messages.compact
+    assert json.loads(core.save_settings.call_args[0][0])["display.compact_braille"] is True
+    w.on_action("view.compact_braille")
+    assert json.loads(core.save_settings.call_args[0][0])["display.compact_braille"] is False
+    core.save_settings.reset_mock()
+    w.settings.values["display.compact_braille"] = True
+    w.apply_settings(changed=["display.compact_braille"])
+    assert w.list_messages.compact and not core.save_settings.called
+
+
+def test_sort_order_and_threads_are_remembered_but_not_the_filter(win):
+    w, core, _ = win
+    saved = lambda: json.loads(core.save_settings.call_args[0][0])  # noqa: E731
+    w.on_action("view.sort_subject")
+    assert saved()["display.sort_key"] == "subject"
+    w.on_action("view.sort_descending")
+    assert saved()["display.sort_descending"] is False
+    w.on_action("view.toggle_threads")
+    assert saved()["display.threads"] is True
+    core.save_settings.reset_mock()
+    w.on_action("view.filter_unread")
+    assert not core.save_settings.called, "a filter is never remembered: it would hide mail after a restart"
+
+    # Start-up with stored values: applied, ticks follow, nothing saved again.
+    w.settings.values.update({"display.sort_key": "size", "display.sort_descending": True, "display.threads": False})
+    w.apply_settings(changed=["display.sort_key", "display.sort_descending", "display.threads"])
+    assert (w._sort_key, w._sort_descending, w._threads) == ("size", True, False)
+    assert w.GetMenuBar().items_by_action["view.sort_size"][0].IsChecked()
+    assert not core.save_settings.called

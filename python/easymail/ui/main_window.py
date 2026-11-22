@@ -3212,6 +3212,20 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 self.toggle_preview(remember=False)
         if changed is not None and "display.list_columns" in changed:
             self.list_messages.set_columns(st.get("display.list_columns"))
+        order_keys = ("display.sort_key", "display.sort_descending", "display.threads")
+        if changed is None or any(k in changed for k in order_keys):
+            # Remembered order of the list; applied without saving it again.
+            if not hasattr(self, "_sort_key"):
+                self._init_view_state()
+            before = self._order_state()
+            self._sort_key = str(st.get("display.sort_key"))
+            self._sort_descending = bool(st.get("display.sort_descending"))
+            self._threads = bool(st.get("display.threads"))
+            if self._order_state() != before and self.all_messages:
+                self.messages = self.ordered_view(self.all_messages)
+                self._populate_message_list()
+            if getattr(self, "menu_bar", None) is not None:
+                self.menu_bar.refresh_checks()
         if changed is None or "display.show_search" in changed:
             if bool(st.get("display.show_search")) != self.search_visible:
                 self.toggle_search_box(bool(st.get("display.show_search")), remember=False)
@@ -3221,7 +3235,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 self.toggle_status_bar(remember=False)
         if changed is None or "display.compact_braille" in changed:
             if self._compact_braille != bool(st.get("display.compact_braille")):
-                self.toggle_compact_braille()
+                self.toggle_compact_braille(remember=False)
         self.registry.safe_single_letter = bool(st.get("accessibility.safe_single_letter"))
         if changed is None or "sync.interval_minutes" in changed:
             minutes = int(st.get("sync.interval_minutes"))

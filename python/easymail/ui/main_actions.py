@@ -508,11 +508,13 @@ class MainWindowActions:
     def set_sort(self, key: str) -> None:
         self._sort_key = key
         direction = "sestupně" if self._sort_descending else "vzestupně"
-        self.apply_view(f"Seřazeno podle {SORT_LABELS[key]}, {direction}.")
+        saved = self.save_setting("display.sort_key", key)
+        self.apply_view(f"Seřazeno podle {SORT_LABELS[key]}, {direction}.{saved}")
 
     def toggle_sort_direction(self) -> None:
         self._sort_descending = not self._sort_descending
         self.menu_bar.set_checked("view.sort_descending", self._sort_descending)
+        self.save_setting("display.sort_descending", self._sort_descending)
         self.set_sort(self._sort_key)
 
     def set_filter(self, key: str) -> None:
@@ -522,7 +524,9 @@ class MainWindowActions:
     def toggle_threads(self) -> None:
         self._threads = not self._threads
         self.menu_bar.set_checked("view.toggle_threads", self._threads)
-        self.apply_view("Seskupování do konverzací zapnuto." if self._threads else "Seskupování do konverzací vypnuto.")
+        saved = self.save_setting("display.threads", self._threads)
+        self.apply_view(("Seskupování do konverzací zapnuto." if self._threads else "Seskupování do konverzací vypnuto.")
+                        + saved)
 
     def toggle_status_bar(self, remember: bool = True) -> None:
         """Show or hide the status bar; the choice is remembered
@@ -535,12 +539,16 @@ class MainWindowActions:
         if bar.IsShown():
             self.announce("Stavový řádek zobrazen." + saved)
 
-    def toggle_compact_braille(self) -> None:
+    def toggle_compact_braille(self, remember: bool = True) -> None:
+        """Compact rows for Braille displays; the choice is remembered
+        (`remember=False` when applying the stored setting itself)."""
         self._compact_braille = not self._compact_braille
         self.list_messages.compact = self._compact_braille
         self.list_messages.Refresh()
         self.menu_bar.set_checked("view.compact_braille", self._compact_braille)
-        self.announce("Kompaktní zobrazení zapnuto." if self._compact_braille else "Kompaktní zobrazení vypnuto.")
+        saved = self.save_setting("display.compact_braille", self._compact_braille) if remember else ""
+        self.announce(("Kompaktní zobrazení zapnuto." if self._compact_braille else "Kompaktní zobrazení vypnuto.")
+                      + saved)
 
     # --- message list columns and context menu (§11.1) ------------------------
 
