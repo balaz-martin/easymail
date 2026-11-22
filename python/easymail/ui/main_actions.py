@@ -1,0 +1,889 @@
+"""Main-window actions for reading, viewing, folders and maintenance (§10, §14, §26).
+
+Mixed into :class:`EasyMailMainWindow`. Every handler here is listed in
+:meth:`MainWindowActions.view_action_handlers`, which the main window merges
+into its action table; long work runs off the GUI thread and reports through
+the status bar (and a dialog for results the user must read).
+"""
+
+import email.utils
+import json
+import os
+import re
+import threading
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import wx
+
+from easymail.ui.message_tools import (
+    AudioTestDialog,
+    LinkListDialog,
+    ReadOnlyTextDialog,
+    TextFinder,
+    extract_links,
+    print_message,
+    shortcut_help_text,
+)
+from easymail.ui.move_dialog import folder_label
+
+SORT_LABELS = {
+    "date": "data",
+    "sender": "odesílatele",
+    "subject": "předmětu",
+    "size": "velikosti",
+    "read": "stavu přečtení",
+}
+FILTER_LABELS = {
+    "all": "všechny zprávy",
+    "unread": "jen nepřečtené",
+    "starred": "jen s hvězdičkou",
+    "attachments": "jen s přílohami",
+}
+# Special folders shown as fixed tree nodes, with the role of that node.
+FIXED_ROLE_FOR_SPECIAL = {"\\inbox": "inbox", "\\sent": "sent", "\\trash": "trash", "\\junk": "junk"}
+_FIXED_SPECIAL = {"\\inbox", "\\sent", "\\drafts", "\\trash", "\\junk"}
+
+
+def is_fixed_folder(folder: Dict[str, Any]) -> bool:
+    return str(folder.get("special_use") or "").lower() in _FIXED_SPECIAL or str(folder.get("remote_name")).upper() == "INBOX"
+
+
+def folder_depth(folder: Dict[str, Any], by_id: Dict[str, Dict[str, Any]]) -> int:
+    depth, seen, cur = 0, set(), folder
+    while cur.get("parent_id") and str(cur["parent_id"]) in by_id and cur["parent_id"] not in seen:
+        seen.add(cur["parent_id"])
+        cur = by_id[str(cur["parent_id"])]
+        depth += 1
+    return depth
+
+
+def folder_leaf_label(folder: Dict[str, Any], parent: Optional[Dict[str, Any]]) -> str:
+    """Name of the folder without its parent's path (shown in the hierarchy)."""
+    name = str(folder.get("display_name") or folder.get("remote_name") or "")
+    parent_name = str((parent or {}).get("display_name") or (parent or {}).get("remote_name") or "")
+    if parent_name and name.startswith(parent_name) and len(name) > len(parent_name) + 1:
+        return name[len(parent_name) + 1:]
+    return name
+
+
+_REPLY_PREFIX = re.compile(r"^\s*((re|fw|fwd|odp|vs|aw|wg)\s*(\[\d+\])?\s*:\s*)+", re.IGNORECASE)
+
+
+def normalized_subject(subject: str) -> str:
+    return _REPLY_PREFIX.sub("", subject or "").strip().lower()
+
+
+def message_timestamp(msg: Dict[str, Any]) -> float:
+    """Sort time of a message; parsed once per date text and cached on the row
+    (`_ts`), because parsing dominated sorting large folders (§10.5)."""
+    ts_core = msg.get("timestamp")
+    if isinstance(ts_core, (int, float)) and not isinstance(ts_core, bool):
+        return float(ts_core)  # parsed by the core
+    date = str(msg.get("date") or "")
+    cached = msg.get("_ts")
+    if cached is not None and cached[0] == date:
+        return cached[1]
+    try:
+        ts = email.utils.parsedate_to_datetime(date).timestamp()
+    except (TypeError, ValueError, IndexError):
+        ts = float(msg.get("uid") or 0)
+    msg["_ts"] = (date, ts)
+    return ts
+
+
+def is_unread(msg: Dict[str, Any]) -> bool:
+    if "is_read" in msg:
+        return not msg["is_read"]
+    return str(msg.get("status") or "Nová") not in ("Přečteno", "Viděno")
+
+
+def sender_address(raw: str) -> Tuple[str, str]:
+    name, addr = email.utils.parseaddr(raw or "")
+    return name.strip(), addr.strip()
+
+
+def thread_groups(messages: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """Conversations from Message-ID / In-Reply-To / References (§14).
+
+    Safe fallback when headers are missing or duplicated: messages without any
+    thread header join the conversation of the same normalised subject; a
+    duplicated Message-ID never merges unrelated subjects.
+    """
+    parent: Dict[str, str] = {}
+
+    def find(x: str) -> str:
+        while parent.get(x, x) != x:
+            parent[x] = parent.get(parent[x], parent[x])
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    keys = []
+    mid_subject: Dict[str, str] = {}
+    for m in messages:
+        own = str(m.get("message_id") or "").strip()
+        subject = normalized_subject(str(m.get("subject") or ""))
+        refs = re.findall(r"<[^<>\s]+>", f"{m.get('references') or ''} {m.get('in_reply_to') or ''}")
+        node = f"id:{m.get('id')}"
+        parent.setdefault(node, node)
+        if own:
+            # A Message-ID reused for an unrelated subject is not trusted to join threads.
+            claimed = mid_subject.setdefault(own, subject)
+            key = f"mid:{own}" if claimed == subject else f"dup:{own}:{m.get('id')}"
+            parent.setdefault(key, key)
+            union(key, node)
+        for r in refs:
+            parent.setdefault(f"mid:{r}", f"mid:{r}")
+            union(f"mid:{r}", node)
+        if not own and not refs:
+            subj = f"subj:{normalized_subject(str(m.get('subject') or ''))}"
+            parent.setdefault(subj, subj)
+            union(subj, node)
+        keys.append(node)
+
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for m, node in zip(messages, keys):
+        groups.setdefault(find(node), []).append(m)
+    out = [sorted(g, key=message_timestamp) for g in groups.values()]
+    out.sort(key=lambda g: max(message_timestamp(m) for m in g), reverse=True)
+    return out
+
+
+class MainWindowActions:
+    """Reading, view, folder and maintenance actions of the main window."""
+
+    def _init_view_state(self) -> None:
+        self._sort_key = "date"
+        self._sort_descending = True
+        self._filter = "all"
+        self._threads = False
+        self._compact_braille = False
+        self._finder = TextFinder()
+
+    def view_action_handlers(self) -> Dict[str, Callable[[], None]]:
+        handlers: Dict[str, Callable[[], None]] = {
+            "edit.find_in_msg": lambda: self._finder.find(self, self.txt_preview, self.announce),
+            "edit.find_next": lambda: self._finder.find_next(self.txt_preview, self.announce),
+            "view.extract_links": self.show_message_links,
+            "view.extract_attachments": self.focus_preview_attachments,
+            "view.raw_source": self.show_message_source,
+            "file.save_as": self.save_message_as,
+            "file.print": self.print_current_message,
+            "file.open_eml": self.open_eml_file,
+            "help.shortcuts": self.show_shortcut_help,
+            "help.audio_test": self.show_audio_test,
+            "view.sort_descending": self.toggle_sort_direction,
+            "view.toggle_statusbar": self.toggle_status_bar,
+            "view.compact_braille": self.toggle_compact_braille,
+            "view.toggle_threads": self.toggle_threads,
+            "msg.mark_all_read": self.mark_all_read,
+            "msg.mark_spam": self.mark_selected_spam,
+            "msg.not_spam": self.mark_selected_not_spam,
+            "msg.add_sender_contact": self.add_sender_to_contacts,
+            "msg.rule_from_sender": self.create_rule_from_sender,
+            "folder.new": self.create_folder,
+            "folder.properties": self.show_folder_properties,
+            "tools.empty_trash": self.empty_trash,
+            "tools.db_maintenance": self.run_db_maintenance,
+            "app.offline_toggle": self.toggle_offline,
+        }
+        for key in SORT_LABELS:
+            handlers[f"view.sort_{key}"] = lambda k=key: self.set_sort(k)
+        for key in FILTER_LABELS:
+            handlers[f"view.filter_{key}"] = lambda k=key: self.set_filter(k)
+        return handlers
+
+    def is_action_checked(self, action_id: str) -> bool:
+        return {
+            "view.sort_descending": getattr(self, "_sort_descending", True),
+            "view.toggle_statusbar": bool(self.GetStatusBar() and self.GetStatusBar().IsShown()),
+            "view.compact_braille": getattr(self, "_compact_braille", False),
+            "view.toggle_threads": getattr(self, "_threads", False),
+            "app.offline_toggle": self._core_offline(),
+        }.get(action_id, False)
+
+    # --- helpers -----------------------------------------------------------
+
+    def announce(self, text: str) -> None:
+        """Short status announcement; the status bar is exposed to assistive technology."""
+        self.SetStatusText(text, 0)
+
+    def _in_background(self, work: Callable[[], Any], done: Callable[[Any, Optional[Exception]], None]) -> None:
+        def _worker() -> None:
+            try:
+                result, error = work(), None
+            except Exception as e:  # stable code / message_key on core errors
+                result, error = None, e
+            wx.CallAfter(done, result, error)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _server_message(self) -> Optional[Dict[str, Any]]:
+        """Selected message that exists on a server (not a draft or queued item)."""
+        msg = self._get_selected_message()
+        if not msg:
+            self.announce("Není vybrána žádná zpráva.")
+            return None
+        if "draft" in msg or "outbox" in msg or msg.get("local_only"):
+            self.announce("Tato akce je dostupná jen pro zprávy na serveru.")
+            return None
+        return msg
+
+    def _core_offline(self) -> bool:
+        try:
+            return bool(self.core and hasattr(self.core, "is_offline") and self.core.is_offline())
+        except Exception:
+            return False
+
+    def _error_text(self, error: Exception) -> str:
+        from easymail.ui.main_window import remote_error_text  # avoid an import cycle
+
+        if getattr(error, "message_key", "") == "app.offline":
+            return "Aplikace pracuje offline. Vypněte Soubor, Pracovat offline."
+        return remote_error_text(error)
+
+    # --- reading -------------------------------------------------------------
+
+    def show_message_links(self) -> None:
+        links = extract_links(self.txt_preview.GetValue())
+        if not links:
+            self.announce("Ve zprávě nejsou žádné odkazy.")
+            return
+        dlg = LinkListDialog(self, links, core=self.core)
+        try:
+            dlg.ShowModal()
+            if dlg.copied:
+                self.announce(f"Zkopírován skutečný cíl odkazu: {dlg.copied}")
+        finally:
+            dlg.Destroy()
+
+    def focus_preview_attachments(self) -> None:
+        if self.list_preview_att.GetCount() > 0 and self.list_preview_att.IsShownOnScreen():
+            self.list_preview_att.SetFocus()
+            if self.list_preview_att.GetSelection() == wx.NOT_FOUND:
+                self.list_preview_att.SetSelection(0)
+            self.announce(f"Přílohy zprávy: {self.list_preview_att.GetCount()}.")
+        else:
+            self.announce("Vybraná zpráva nemá žádné přílohy.")
+
+    def show_message_source(self) -> None:
+        msg = self._server_message()
+        if not msg or not self.core:
+            return
+        msg_id = str(msg.get("id") or "")
+        self.announce("Načítám zdroj zprávy…")
+
+        def done(text: Any, error: Optional[Exception]) -> None:
+            if error is not None:
+                self.announce(self._error_text(error))
+                return
+            dlg = ReadOnlyTextDialog(self, "Zdroj zprávy a hlavičky", str(text), "Zdrojový text zprávy")
+            try:
+                dlg.ShowModal()
+            finally:
+                dlg.Destroy()
+
+        self._in_background(lambda: self.core.get_message_source(msg_id), done)
+
+    def save_message_as(self) -> None:
+        msg = self._server_message()
+        if not msg or not self.core:
+            return
+        subject = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", str(msg.get("subject") or "zprava")).strip(" ._") or "zprava"
+        dlg = wx.FileDialog(
+            self, "Uložit zprávu jako", defaultFile=f"{subject[:80]}.eml",
+            wildcard="Zpráva e-mailu (*.eml)|*.eml", style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
+        )
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            path = dlg.GetPath()
+        finally:
+            dlg.Destroy()
+        msg_id = str(msg.get("id") or "")
+        self.announce("Ukládám zprávu…")
+
+        def done(size: Any, error: Optional[Exception]) -> None:
+            self.announce(self._error_text(error) if error else f"Zpráva byla uložena do souboru {path}.")
+
+        self._in_background(lambda: self.core.save_message_source(msg_id, path), done)
+
+    def print_current_message(self) -> None:
+        msg = self._get_selected_message()
+        if not msg:
+            self.announce("Není vybrána žádná zpráva k tisku.")
+            return
+        headers = {
+            "Od": str(msg.get("sender") or ""),
+            "Komu": str(msg.get("recipients") or ""),
+            "Datum": str(msg.get("date") or ""),
+            "Předmět": str(msg.get("subject") or ""),
+        }
+        if not print_message(self, headers, self.txt_preview.GetValue()):
+            self.announce("Tisk byl zrušen nebo se nezdařil.")
+
+    def open_eml_file(self) -> None:
+        dlg = wx.FileDialog(self, "Otevřít uloženou zprávu", wildcard="Zpráva e-mailu (*.eml)|*.eml|Všechny soubory|*.*",
+                            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST)
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            path = dlg.GetPath()
+        finally:
+            dlg.Destroy()
+        if not self.core or not hasattr(self.core, "open_eml_file"):
+            self.announce("Soubor nelze otevřít: jádro aplikace neběží.")
+            return
+
+        def done(raw: Any, error: Optional[Exception]) -> None:
+            if error is not None:
+                key = getattr(error, "message_key", "")
+                text = {"eml.too_large": "Soubor je příliš velký (limit 50 MB).",
+                        "eml.not_found": "Soubor nebyl nalezen."}.get(key, f"Soubor nelze přečíst ({key or error}).")
+                wx.MessageBox(text, "Otevřít zprávu", wx.OK | wx.ICON_WARNING, self)
+                return
+            view = json.loads(raw)
+            view.update(local_only=True, eml_path=path, id=f"eml:{path}")
+            self.open_message_reader(view)
+            self.announce(f"Otevřena uložená zpráva {os.path.basename(path)}.")
+
+        self._in_background(lambda: self.core.open_eml_file(path), done)
+
+    def show_shortcut_help(self) -> None:
+        dlg = ReadOnlyTextDialog(self, "Aktivní klávesové zkratky", shortcut_help_text(self.registry),
+                                 "Přehled klávesových zkratek")
+        try:
+            dlg.ShowModal()
+        finally:
+            dlg.Destroy()
+
+    def show_audio_test(self) -> None:
+        dlg = AudioTestDialog(self)
+        try:
+            dlg.ShowModal()
+        finally:
+            dlg.Destroy()
+
+    # --- view: sort, filter, threads, layout -------------------------------
+
+    @staticmethod
+    def order_key(sort_key: str, descending: bool) -> Tuple[Callable[[Dict[str, Any]], Any], bool]:
+        """Sort function and direction of the message list for a sort key."""
+        keyfuncs: Dict[str, Callable[[Dict[str, Any]], Any]] = {
+            "date": message_timestamp,
+            "sender": lambda m: sender_address(str(m.get("sender") or ""))[0].lower()
+            or str(m.get("sender") or "").lower(),
+            "subject": lambda m: normalized_subject(str(m.get("subject") or "")),
+            "size": lambda m: int(m.get("size") or 0),
+            "read": lambda m: 0 if is_unread(m) else 1,
+        }
+        return keyfuncs[sort_key], (descending if sort_key != "read" else False)
+
+    def ordered_view(self, items: List[Dict[str, Any]], order_state: Optional[tuple] = None) -> List[Dict[str, Any]]:
+        """Filter, sort and (optionally) group the folder's messages.
+
+        `order_state` = (sort key, descending, filter, threads) lets a worker
+        thread order rows with the settings captured when it started."""
+        if not hasattr(self, "_sort_key"):
+            self._init_view_state()
+        sort_key, descending, f, threads = order_state or (self._sort_key, self._sort_descending, self._filter,
+                                                           self._threads)
+        rows = [
+            m for m in items
+            if f == "all"
+            or (f == "unread" and is_unread(m))
+            or (f == "starred" and (m.get("is_flagged") or m.get("flagged")))
+            or (f == "attachments" and m.get("has_attachments") is True)
+        ]
+        key, reverse = self.order_key(sort_key, descending)
+        rows.sort(key=key, reverse=reverse)
+        # The same message dicts are returned (not copies), so a state change
+        # (read, star) made through the list is the same everywhere.
+        if threads:
+            out: List[Dict[str, Any]] = []
+            for group in thread_groups(rows):
+                for i, m in enumerate(group):
+                    m["thread_position"] = (i + 1, len(group))
+                    out.append(m)
+            return out
+        for m in rows:
+            m.pop("thread_position", None)
+        return rows
+
+    def apply_view(self, announce: str) -> None:
+        if self._view_role in ("drafts", "outbox"):
+            self.announce("Řazení a filtry platí pro složky se zprávami ze serveru.")
+            return
+        self.messages = self.ordered_view(self.all_messages)
+        self._populate_message_list()
+        extra = ""
+        if self._filter == "attachments":
+            extra = " U starších zpráv se údaj o přílohách doplňuje postupně při synchronizaci (F5)."
+        self.announce(f"{announce} Zobrazeno {len(self.messages)} z {len(self.all_messages)} zpráv.{extra}")
+
+    def set_sort(self, key: str) -> None:
+        self._sort_key = key
+        direction = "sestupně" if self._sort_descending else "vzestupně"
+        self.apply_view(f"Seřazeno podle {SORT_LABELS[key]}, {direction}.")
+
+    def toggle_sort_direction(self) -> None:
+        self._sort_descending = not self._sort_descending
+        self.menu_bar.set_checked("view.sort_descending", self._sort_descending)
+        self.set_sort(self._sort_key)
+
+    def set_filter(self, key: str) -> None:
+        self._filter = key
+        self.apply_view(f"Filtr: {FILTER_LABELS[key]}.")
+
+    def toggle_threads(self) -> None:
+        self._threads = not self._threads
+        self.menu_bar.set_checked("view.toggle_threads", self._threads)
+        self.apply_view("Seskupování do konverzací zapnuto." if self._threads else "Seskupování do konverzací vypnuto.")
+
+    def toggle_status_bar(self) -> None:
+        bar = self.GetStatusBar()
+        bar.Show(not bar.IsShown())
+        self.SendSizeEvent()
+        self.menu_bar.set_checked("view.toggle_statusbar", bar.IsShown())
+        if bar.IsShown():
+            self.announce("Stavový řádek zobrazen.")
+
+    def toggle_compact_braille(self) -> None:
+        self._compact_braille = not self._compact_braille
+        self.list_messages.compact = self._compact_braille
+        self.list_messages.Refresh()
+        self.menu_bar.set_checked("view.compact_braille", self._compact_braille)
+        self.announce("Kompaktní zobrazení zapnuto." if self._compact_braille else "Kompaktní zobrazení vypnuto.")
+
+    # --- message actions -------------------------------------------------------
+
+    def mark_all_read(self) -> None:
+        if self._view_role in ("drafts", "outbox"):
+            self.announce("Tato akce je dostupná jen pro zprávy na serveru.")
+            return
+        unread = [m for m in self.all_messages if is_unread(m)]
+        if not unread:
+            self.announce("Ve složce nejsou žádné nepřečtené zprávy.")
+            return
+        ids = [str(m.get("id") or "") for m in unread]
+
+        def work() -> List[str]:
+            failed = []
+            for mid in ids:
+                try:
+                    self.core.change_message_flag(mid, "seen", True)  # server first; offline: pending
+                except Exception:
+                    failed.append(mid)
+            return failed
+
+        def done(failed: Any, error: Optional[Exception]) -> None:
+            failed = set(failed or [])
+            for m in unread:
+                if str(m.get("id")) not in failed:
+                    m["status"], m["is_read"] = "Přečteno", True
+            self.messages = self.ordered_view(self.all_messages)
+            self._populate_message_list()
+            ok = len(ids) - len(failed)
+            self.announce(f"Označeno jako přečtené: {ok} zpráv." + (f" Nepodařilo se: {len(failed)}." if failed else ""))
+
+        if not self.core:
+            self.announce("Jádro aplikace neběží.")
+            return
+        self._in_background(work, done)
+
+    def _special_folder(self, account_id: str, special_use: str) -> Optional[Dict[str, Any]]:
+        for f in self._list_account_folders(account_id):
+            if str(f.get("special_use") or "").lower() == special_use.lower():
+                return f
+        return None
+
+    def mark_selected_spam(self) -> None:
+        msg = self._server_message()
+        if not msg or not self.core:
+            return
+        if self.view_folder_special_use() == "\\junk":
+            self.announce("Zpráva už je v nevyžádané poště.")
+            return
+        junk = self._special_folder(str(msg.get("account_id") or ""), "\\Junk")
+        if not junk:
+            self.announce("Na serveru nebyla nalezena složka nevyžádané pošty; zpráva zůstala na místě.")
+            return
+        msg_id, target = str(msg.get("id") or ""), str(junk["remote_name"])
+        self._run_remote_message_op(msg, lambda: self.core.move_message(msg_id, target, False),
+                                    "Přesouvám zprávu do nevyžádané pošty…",
+                                    "Zpráva byla přesunuta do nevyžádané pošty.", removes_from_list=True)
+
+    def mark_selected_not_spam(self) -> None:
+        msg = self._server_message()
+        if not msg or not self.core:
+            return
+        if self.view_folder_special_use() != "\\junk":
+            self.announce("Vybraná zpráva není ve složce nevyžádané pošty; nic se nezměnilo.")
+            return
+        msg_id = str(msg.get("id") or "")
+        self._run_remote_message_op(msg, lambda: self.core.move_message(msg_id, "INBOX", False),
+                                    "Vracím zprávu do Doručené pošty…",
+                                    "Zpráva byla vrácena do Doručené pošty.", removes_from_list=True)
+
+    def add_sender_to_contacts(self) -> None:
+        msg = self._server_message()
+        if not msg or not self.core:
+            return
+        name, addr = sender_address(str(msg.get("sender") or ""))
+        if "@" not in addr:
+            self.announce("Odesílatel nemá platnou e-mailovou adresu.")
+            return
+        try:
+            self.core.execute("contact.create", json.dumps({"email_address": addr, "display_name": name or addr}))
+        except Exception as e:
+            self.announce(f"Kontakt se nepodařilo uložit ({getattr(e, 'code', e)}).")
+            return
+        self.announce(f"{name or addr} <{addr}> byl přidán do adresáře.")
+
+    def create_rule_from_sender(self) -> None:
+        msg = self._server_message()
+        if not msg:
+            return
+        _name, addr = sender_address(str(msg.get("sender") or ""))
+        self.show_rules_dialog(prefill_sender=addr or None)
+
+    # --- folders -------------------------------------------------------------
+
+    def _selected_tree_folder(self) -> Dict[str, Any]:
+        item = self.tree_folders.GetSelection()
+        data = self.tree_folders.GetItemData(item) if item.IsOk() else None
+        info = dict(data) if isinstance(data, dict) else {}
+        if item.IsOk():
+            info["label"] = self.tree_folders.GetItemText(item)
+        if not info.get("account_id") and len(self.accounts) == 1:
+            info["account_id"] = str(self.accounts[0].get("id") or "")
+        return info
+
+    def _choose_account(self, title: str) -> Optional[Dict[str, Any]]:
+        info = self._selected_tree_folder()
+        for a in self.accounts:
+            if str(a.get("id")) == str(info.get("account_id")):
+                return a
+        if not self.accounts:
+            self.announce("Nejdříve přidejte e-mailový účet.")
+            return None
+        if len(self.accounts) == 1:
+            return self.accounts[0]
+        names = [str(a.get("display_name") or a.get("email_address")) for a in self.accounts]
+        dlg = wx.SingleChoiceDialog(self, "Vyberte účet:", title, names)
+        try:
+            return self.accounts[dlg.GetSelection()] if dlg.ShowModal() == wx.ID_OK else None
+        finally:
+            dlg.Destroy()
+
+    def parent_for_new_folder(self, account_id: str) -> Optional[Dict[str, Any]]:
+        """Server folder selected in the tree, as the parent of a new folder;
+        None for the account itself or local folders (Koncepty, K odeslání)."""
+        item = self.tree_folders.GetSelection()
+        if not item.IsOk() or self.tree_folders.GetItemParent(item) == self.tree_root:
+            return None
+        data = self.tree_folders.GetItemData(item) or {}
+        if not isinstance(data, dict) or str(data.get("account_id")) != str(account_id):
+            return None
+        if data.get("remote_name"):
+            return self.server_folder_for_node(account_id, data) or {"remote_name": data["remote_name"],
+                                                                     "display_name": data["remote_name"]}
+        role = data.get("role")
+        if role == "inbox":
+            return {"remote_name": "INBOX", "display_name": "Doručená pošta"}
+        special = {"sent": "\\Sent", "trash": "\\Trash", "junk": "\\Junk"}.get(str(role))
+        return self._special_folder(account_id, special) if special else None
+
+    def create_folder(self) -> None:
+        acct = self._choose_account("Nová složka")
+        if not acct or not self.core:
+            return
+        parent = self.parent_for_new_folder(str(acct.get("id") or ""))
+        prompt = (f"Název nové podsložky ve složce {folder_label(parent)}:" if parent
+                  else f"Název nové složky na nejvyšší úrovni účtu {acct.get('email_address')}:")
+        dlg = wx.TextEntryDialog(self, prompt, "Nová složka")
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            name = dlg.GetValue().strip()
+        finally:
+            dlg.Destroy()
+        if not name:
+            self.announce("Název složky je prázdný; nic nebylo vytvořeno.")
+            return
+        account_id = str(acct.get("id") or "")
+
+        def done(raw: Any, error: Optional[Exception]) -> None:
+            if error is not None:
+                text = self._error_text(error)
+                wx.MessageBox(text, "Nová složka", wx.OK | wx.ICON_WARNING, self)
+                self.announce(text)
+                return
+            folder = json.loads(raw)
+            by_id = {str(f.get("id")): f for f in self._list_account_folders(account_id) if f.get("id")}
+            self.add_custom_folder_node(account_id, folder, by_id)
+            where = f" ve složce {folder_label(parent)}" if parent else ""
+            self.announce(f"Složka {name} byla vytvořena na serveru{where}.")
+
+        parent_remote = str(parent["remote_name"]) if parent else None
+        self._in_background(lambda: self.core.create_folder(account_id, name, parent_remote), done)
+
+    def show_folder_properties(self) -> None:
+        info = self._selected_tree_folder()
+        account_id = str(info.get("account_id") or "")
+        acct = next((a for a in self.accounts if str(a.get("id")) == account_id), None)
+        if not acct:
+            self.announce("Vyberte složku ve stromu složek (Ctrl+1).")
+            return
+        remote = info.get("remote_name")
+        role_to_special = {"inbox": "\\Inbox", "sent": "\\Sent", "drafts": "\\Drafts", "trash": "\\Trash", "junk": "\\Junk"}
+        if not remote and info.get("role") in role_to_special:
+            folder = self._special_folder(account_id, role_to_special[str(info["role"])])
+            remote = folder.get("remote_name") if folder else None
+        lines = [
+            f"Složka: {info.get('label', '')}",
+            f"Účet: {acct.get('display_name') or ''} <{acct.get('email_address')}>",
+            f"Název na serveru: {remote or 'není známý (spusťte synchronizaci)'}",
+        ]
+        showing_this = (self._view_role == info.get("role") and info.get("role") in ("inbox", "sent")) or (
+            self._view_role == "folder" and remote and (self._view_folder or {}).get("remote_name") == remote)
+        if showing_this:
+            lines.append(f"Zpráv v místní mezipaměti: {len(self.all_messages)}")
+        if info.get("role") in ("drafts", "outbox"):
+            lines.append("Místní složka; zprávy jsou uložené jen v šifrované databázi.")
+
+        def show(extra: List[str]) -> None:
+            dlg = ReadOnlyTextDialog(self, "Vlastnosti složky", "\n".join(lines + extra), "Vlastnosti složky", size=(520, 320))
+            try:
+                dlg.ShowModal()
+            finally:
+                dlg.Destroy()
+
+        if not remote or not self.core or info.get("role") in ("drafts", "outbox"):
+            show([])
+            return
+
+        def done(raw: Any, error: Optional[Exception]) -> None:
+            if error is not None:
+                show([f"Stav na serveru: nepodařilo se zjistit ({self._error_text(error)})"])
+            else:
+                st = json.loads(raw)
+                show([f"Zpráv na serveru: {st.get('messages')}", f"Nepřečtených na serveru: {st.get('unseen')}",
+                      f"UIDVALIDITY: {st.get('uidvalidity')}"])
+
+        self.announce("Zjišťuji stav složky na serveru…")
+        self._in_background(lambda: self.core.folder_status(account_id, str(remote)), done)
+
+    def empty_trash(self) -> None:
+        acct = self._choose_account("Vysypat koš")
+        if not acct or not self.core:
+            return
+        account_id = str(acct.get("id") or "")
+        label = f"{acct.get('display_name') or ''} <{acct.get('email_address')}>".strip()
+
+        def counted(raw: Any, error: Optional[Exception]) -> None:
+            if error is not None:
+                text = ("Na serveru nebyl nalezen koš tohoto účtu." if getattr(error, "message_key", "") ==
+                        "folder.trash_not_found" else self._error_text(error))
+                wx.MessageBox(text, "Vysypat koš", wx.OK | wx.ICON_WARNING, self)
+                return
+            info = json.loads(raw)
+            count = int(info.get("messages") or 0)
+            if count == 0:
+                self.announce(f"Koš účtu {label} je prázdný.")
+                return
+            confirm = wx.MessageBox(
+                f"Trvale smazat všech {count} zpráv z koše účtu {label}? Tuto akci nelze vrátit.",
+                "Vysypat koš", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self)
+            if confirm != wx.YES:
+                return
+            self.announce("Vysypávám koš…")
+            self._in_background(
+                lambda: self.core.empty_trash(account_id),
+                lambda n, err: self.announce(self._error_text(err) if err else f"Z koše účtu {label} bylo trvale smazáno {n} zpráv."),
+            )
+
+        self.announce("Zjišťuji počet zpráv v koši…")
+        self._in_background(lambda: self.core.trash_status(account_id), counted)
+
+    # --- maintenance and offline -------------------------------------------------
+
+    def run_db_maintenance(self) -> None:
+        if not self.core or not hasattr(self.core, "maintain_database"):
+            self.announce("Údržba není dostupná: jádro aplikace neběží.")
+            return
+        confirm = wx.MessageBox(
+            "Údržba nejdříve vytvoří šifrovanou zálohu databáze a ověří ji. Teprve potom databázi zkontroluje "
+            "a zkompaktní. Během údržby může být aplikace krátce pomalejší. Pokračovat?",
+            "Údržba databáze", wx.YES_NO | wx.ICON_QUESTION, self)
+        if confirm != wx.YES:
+            return
+        self.announce("Probíhá záloha a údržba databáze…")
+
+        def done(raw: Any, error: Optional[Exception]) -> None:
+            if error is not None:
+                text = (f"Údržba se nezdařila a databáze nebyla změněna ({getattr(error, 'message_key', error)}).")
+                wx.MessageBox(text, "Údržba databáze", wx.OK | wx.ICON_ERROR, self)
+                self.announce(text)
+                return
+            report = json.loads(raw)
+            text = (f"Údržba dokončena. Ověřená šifrovaná záloha: {report.get('backup_path')}. "
+                    "Kontrola integrity databáze proběhla bez chyb.")
+            wx.MessageBox(text, "Údržba databáze", wx.OK | wx.ICON_INFORMATION, self)
+            self.announce(text)
+
+        self._in_background(self.core.maintain_database, done)
+
+    def toggle_offline(self) -> None:
+        if not self.core or not hasattr(self.core, "set_offline"):
+            self.announce("Režim offline nelze přepnout: jádro aplikace neběží.")
+            return
+        offline = not self._core_offline()
+        try:
+            self.core.set_offline(offline)
+        except Exception as e:
+            self.announce(f"Režim offline se nepodařilo přepnout ({getattr(e, 'code', e)}).")
+            return
+        self.menu_bar.set_checked("app.offline_toggle", offline)
+        self.SetStatusText("Offline" if offline else "Online", 1)
+        if offline:
+            self.announce("Pracujete offline. Uložené zprávy lze číst; odchozí zprávy počkají ve frontě.")
+        else:
+            self.announce("Pracujete online. Zprávy z fronty se odesílají a spouští se synchronizace.")
+            self.sync_all_accounts()
+
+    # --- custom folders in the tree (§10.2) ------------------------------------------
+
+    def _find_tree_node(self, start: wx.TreeItemId, match: Callable[[Dict[str, Any]], bool]) -> Optional[wx.TreeItemId]:
+        """Depth-first search below `start` for a node whose data matches."""
+        child, cookie = self.tree_folders.GetFirstChild(start)
+        while child.IsOk():
+            data = self.tree_folders.GetItemData(child) or {}
+            if isinstance(data, dict) and match(data):
+                return child
+            found = self._find_tree_node(child, match)
+            if found is not None:
+                return found
+            child, cookie = self.tree_folders.GetNextChild(start, cookie)
+        return None
+
+    def _parent_tree_node(self, account_id: str, account_node: wx.TreeItemId,
+                          parent: Optional[Dict[str, Any]]) -> wx.TreeItemId:
+        """Node under which a folder belongs: its parent folder's node, the fixed
+        node of a special parent (e.g. INBOX.Archiv under Doručená pošta), or the account."""
+        if not parent:
+            return account_node
+        role = FIXED_ROLE_FOR_SPECIAL.get(str(parent.get("special_use") or "").lower())
+        if str(parent.get("remote_name") or "").upper() == "INBOX":
+            role = "inbox"
+        if role:
+            node = self._find_tree_node(account_node, lambda d: d.get("role") == role and not d.get("remote_name"))
+            if node is not None:
+                return node
+        node = self._find_tree_node(account_node, lambda d: d.get("remote_name") == parent.get("remote_name"))
+        return node if node is not None else account_node
+
+    def add_custom_folder_node(self, account_id: str, folder: Dict[str, Any],
+                               by_id: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
+        """Show a server folder that is not one of the fixed special folders, under its parent."""
+        node = self._account_tree_node(account_id)
+        if node is None or not node.IsOk():
+            return
+        remote = folder.get("remote_name")
+        if self._find_tree_node(node, lambda d: d.get("remote_name") == remote) is not None:
+            return
+        parent = (by_id or {}).get(str(folder.get("parent_id") or ""))
+        label = folder_leaf_label(folder, parent)
+        if folder.get("selectable") is False:
+            label += " (obsahuje jen podsložky)"
+        item = self.tree_folders.AppendItem(self._parent_tree_node(account_id, node, parent), label)
+        self.tree_folders.SetItemData(item, {"account_id": account_id, "role": None,
+                                             "remote_name": remote, "folder": folder})
+
+    def _account_tree_node(self, account_id: str) -> Optional[wx.TreeItemId]:
+        child, cookie = self.tree_folders.GetFirstChild(self.tree_root)
+        while child.IsOk():
+            data = self.tree_folders.GetItemData(child) or {}
+            if isinstance(data, dict) and str(data.get("account_id")) == str(account_id):
+                return child
+            child, cookie = self.tree_folders.GetNextChild(self.tree_root, cookie)
+        return None
+
+    def on_folders_renamed(self, payload: Dict[str, Any]) -> None:
+        """Folders renamed on the server: the cache moved with them, nothing is
+        downloaded again; an open renamed folder stays open under its new name."""
+        account_id = str(payload.get("account_id") or "")
+        renamed = [r for r in payload.get("renamed") or [] if isinstance(r, dict)]
+        if not account_id or not renamed:
+            return
+        account_node = self._account_tree_node(account_id)
+        parts = []
+        for r in renamed:
+            if account_node is not None:
+                node = self._find_tree_node(account_node, lambda d, old=r.get("from"): d.get("remote_name") == old)
+                if node is not None:
+                    self.tree_folders.Delete(node)
+            text = f"Složka {r.get('from_display')} byla na serveru přejmenována na {r.get('to_display')}"
+            text += f"; {int(r.get('messages') or 0)} uložených zpráv zůstalo k dispozici"
+            if r.get("rules"):
+                text += f"; upraveno pravidel: {r['rules']}"
+            parts.append(text + ".")
+        self.add_server_folders_to_tree(account_id)
+        open_folder = (self._view_folder or {}) if self._view_role == "folder" else {}
+        for r in renamed:
+            if open_folder and str(self._view_account_id) == account_id and open_folder.get("remote_name") == r.get("from"):
+                folder = next((f for f in self._list_account_folders(account_id) if f.get("remote_name") == r.get("to")), None)
+                if folder:
+                    self.show_server_folder_view(account_id, folder)
+        self.SetStatusText(" ".join(parts), 0)
+        self.event_log.record("folders.renamed", {"count": len(renamed)}, account_id)
+
+    def on_folders_removed(self, payload: Dict[str, Any]) -> None:
+        """Folders the server no longer lists were removed from the cache (§10.2).
+
+        The user is told what went: the folder, how many stored messages left
+        the local cache (the server copy was already gone) and which rules
+        still point there. An open removed folder is closed with an explanation.
+        """
+        account_id = str(payload.get("account_id") or "")
+        folders = [f for f in payload.get("folders") or [] if isinstance(f, dict)]
+        if not account_id or not folders:
+            return
+        account_node = self._account_tree_node(account_id)
+        names = {str(f.get("remote_name")) for f in folders}
+        if account_node is not None:
+            while True:
+                node = self._find_tree_node(account_node, lambda d: d.get("remote_name") in names)
+                if node is None:
+                    break
+                self.tree_folders.Delete(node)
+        parts = []
+        for f in folders:
+            text = f"Složka {f.get('display_name') or f.get('remote_name')} už na serveru neexistuje"
+            cached = int(f.get("cached_messages") or 0)
+            text += f"; z místní mezipaměti bylo odebráno {cached} uložených zpráv" if cached else ""
+            rules = int(f.get("rules") or 0)
+            text += f"; pravidla, která do ní přesouvají zprávy, je třeba upravit: {rules}" if rules else ""
+            parts.append(text + ".")
+        summary = " ".join(parts) + " Na serveru se nic nezměnilo."
+        open_folder = (self._view_folder or {}) if self._view_role == "folder" else {}
+        if open_folder and str(self._view_account_id) == account_id and open_folder.get("remote_name") in names:
+            self._show_empty_view(
+                f"Otevřená složka {folder_label(open_folder)} byla na serveru smazána nebo přejmenována. "
+                "Vyberte jinou složku ve stromu (Ctrl+1)."
+            )
+            wx.MessageBox(summary, "Složka už neexistuje", wx.OK | wx.ICON_INFORMATION, self)
+        self.SetStatusText(summary, 0)
+        self.event_log.record("folders.removed", {"count": len(folders)}, account_id)
+
+    def add_server_folders_to_tree(self, account_id: str) -> None:
+        """Custom server folders of the account as a hierarchy (§10.2), parents first."""
+        folders = self._list_account_folders(account_id)
+        by_id = {str(f.get("id")): f for f in folders if f.get("id")}
+        custom = [f for f in folders if not is_fixed_folder(f)]
+        for f in sorted(custom, key=lambda f: folder_depth(f, by_id)):
+            self.add_custom_folder_node(account_id, f, by_id)

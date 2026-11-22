@@ -192,7 +192,7 @@ def deterministic_account_id(email: str) -> str:
 
 
 class AddAccountDialog(wx.Dialog):
-    """Accessible Add/Edit Account Dialog for EasyMail 3.0."""
+    """Accessible Add/Edit Account Dialog for EasyMail."""
 
     def __init__(
         self,

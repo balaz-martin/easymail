@@ -1,7 +1,7 @@
 //! Repository for folders table per specification sections 4.1, 4.2 and 6.
 
 use easymail_core::{CoreError, CoreResult, ErrorCode};
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,6 +35,7 @@ impl<'a> FolderRepository<'a> {
                     uidvalidity, sync_state, created_at, updated_at
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                 ON CONFLICT(account_id, remote_name) DO UPDATE SET
+                    parent_id = excluded.parent_id,
                     special_use = excluded.special_use,
                     uidvalidity = excluded.uidvalidity,
                     sync_state = excluded.sync_state,
@@ -70,9 +71,9 @@ impl<'a> FolderRepository<'a> {
             .query(params![account_id, remote_name])
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "folder.query_failed"))?;
 
-        if let Some(row) = rows.next().map_err(|_| {
-            CoreError::new_code(ErrorCode::StorageCorrupt, "folder.read_failed")
-        })? {
+        if let Some(row) =
+            rows.next().map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "folder.read_failed"))?
+        {
             Ok(Some(FolderRecord {
                 id: row.get(0).unwrap(),
                 account_id: row.get(1).unwrap(),
@@ -118,9 +119,7 @@ impl<'a> FolderRepository<'a> {
 
         let mut folders = Vec::new();
         for f in rows {
-            folders.push(
-                f.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "folder.read_failed"))?,
-            );
+            folders.push(f.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "folder.read_failed"))?);
         }
         Ok(folders)
     }

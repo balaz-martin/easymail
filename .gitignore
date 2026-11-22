@@ -26,3 +26,7 @@ Thumbs.db
 *.pdb 
 .aider.conf.yml
 ag.bat
+.venv-linux/
+
+# Local Claude Code worktrees and settings
+.claude/

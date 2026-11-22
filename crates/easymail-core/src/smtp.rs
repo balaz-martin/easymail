@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use native_tls::{TlsConnector, TlsStream};
+use native_tls::TlsStream;
 
 use crate::outbox::{encode_base64_mime, extract_pure_email_address, split_and_extract_email_addresses};
 use crate::{CoreError, ErrorCode, MailAuth};
@@ -59,9 +59,7 @@ fn smtp_command(stream: &mut SmtpStream, cmd: &str) -> Result<(u16, String), Cor
     stream
         .write_all(cmd.as_bytes())
         .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "smtp.send_failed"))?;
-    stream
-        .flush()
-        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "smtp.flush_failed"))?;
+    stream.flush().map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "smtp.flush_failed"))?;
 
     read_smtp_response(stream)
 }
@@ -81,31 +79,42 @@ fn read_smtp_response(stream: &mut SmtpStream) -> Result<(u16, String), CoreErro
         })?;
 
         if bytes_read == 0 {
-            return Err(CoreError::new_code(
-                ErrorCode::NetworkUnavailable,
-                "smtp.connection_closed_prematurely",
-            ));
+            return Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "smtp.connection_closed_prematurely"));
         }
 
         full_response.push_str(&line);
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.len() >= 3 {
-            if let Ok(c) = trimmed[..3].parse::<u16>() {
-                // If character at index 3 is '-', it's a multiline response continuation
-                if trimmed.len() == 3 || trimmed.as_bytes().get(3) != Some(&b'-') {
-                    return Ok((c, full_response));
-                }
+        if trimmed.len() >= 3
+            && let Ok(c) = trimmed[..3].parse::<u16>()
+        {
+            // If character at index 3 is '-', it's a multiline response continuation
+            if trimmed.len() == 3 || trimmed.as_bytes().get(3) != Some(&b'-') {
+                return Ok((c, full_response));
             }
         }
     }
 }
 
 /// Resolve host and port to a concrete SocketAddr.
-fn resolve_socket_addr(host: &str, port: u16) -> Option<SocketAddr> {
-    format!("{}:{}", host, port)
-        .to_socket_addrs()
-        .ok()?
-        .next()
+/// Why no TCP connection could be opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectFailure {
+    /// The host name did not resolve to any address.
+    Resolve,
+    /// Every resolved address refused or timed out.
+    Connect,
+}
+
+/// Open a TCP connection to `host:port`, trying every resolved address in
+/// order (e.g. IPv6 then IPv4 for `localhost` or a dual-stack server), each
+/// with `timeout`. Only the first address used to be tried, so a server
+/// reachable over just one address family could not be reached.
+pub(crate) fn connect_any(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, ConnectFailure> {
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().map_err(|_| ConnectFailure::Resolve)?.collect();
+    if addrs.is_empty() {
+        return Err(ConnectFailure::Resolve);
+    }
+    addrs.iter().find_map(|addr| TcpStream::connect_timeout(addr, timeout).ok()).ok_or(ConnectFailure::Connect)
 }
 
 /// Transport security for IMAP and SMTP. There is deliberately no plaintext
@@ -163,25 +172,22 @@ fn open_authenticated(
     use SmtpDeliveryResult::{Permanent, Retryable};
     let net = ErrorCode::NetworkUnavailable;
 
-    let socket_addr = resolve_socket_addr(host, port).ok_or_else(|| {
-        open_fail(
+    let tcp = connect_any(host, port, Duration::from_secs(15)).map_err(|failure| match failure {
+        ConnectFailure::Resolve => open_fail(
             Retryable(format!("Nepodařilo se přeložit adresu serveru SMTP: {}:{}", host, port)),
             net,
             "smtp.resolve_failed",
-        )
-    })?;
-
-    let tcp = TcpStream::connect_timeout(&socket_addr, Duration::from_secs(15)).map_err(|_| {
-        open_fail(
+        ),
+        ConnectFailure::Connect => open_fail(
             Retryable("Nepodařilo se navázat spojení se serverem SMTP".to_string()),
             net,
             "smtp.connect_failed",
-        )
+        ),
     })?;
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(20)));
 
-    let connector = TlsConnector::builder().build().map_err(|_| {
+    let connector = crate::mail_tls_connector().map_err(|_| {
         open_fail(
             Permanent("Inicializace TLS knihovny selhala".to_string()),
             ErrorCode::TlsValidationFailed,
@@ -218,15 +224,12 @@ fn open_authenticated(
         ));
     }
 
-    let retry = |e: CoreError| open_fail(Retryable(e.message_key), ErrorCode::NetworkUnavailable, "smtp.command_failed");
+    let retry =
+        |e: CoreError| open_fail(Retryable(e.message_key), ErrorCode::NetworkUnavailable, "smtp.command_failed");
 
     let (code, ehlo_resp) = smtp_command(&mut stream, "EHLO localhost\r\n").map_err(retry)?;
     if code != 250 {
-        return Err(open_fail(
-            Retryable("Server odmítl příkaz EHLO".to_string()),
-            net,
-            "smtp.ehlo_rejected",
-        ));
+        return Err(open_fail(Retryable("Server odmítl příkaz EHLO".to_string()), net, "smtp.ehlo_rejected"));
     }
 
     if security == MailSecurity::StartTls {
@@ -262,11 +265,7 @@ fn open_authenticated(
         // Repeat EHLO after TLS negotiation (RFC 3207)
         let (post_ehlo_code, _) = smtp_command(&mut stream, "EHLO localhost\r\n").map_err(retry)?;
         if post_ehlo_code != 250 {
-            return Err(open_fail(
-                Retryable("Server odmítl EHLO po STARTTLS".to_string()),
-                net,
-                "smtp.ehlo_rejected",
-            ));
+            return Err(open_fail(Retryable("Server odmítl EHLO po STARTTLS".to_string()), net, "smtp.ehlo_rejected"));
         }
     }
 
@@ -364,11 +363,10 @@ pub fn send_smtp_message(
 
     // MAIL FROM
     let clean_sender = extract_pure_email_address(sender);
-    let (mf_code, mf_resp) =
-        match smtp_command(&mut stream, &format!("MAIL FROM:<{}>\r\n", clean_sender)) {
-            Ok(res) => res,
-            Err(e) => return SmtpDeliveryResult::Retryable(e.message_key),
-        };
+    let (mf_code, mf_resp) = match smtp_command(&mut stream, &format!("MAIL FROM:<{}>\r\n", clean_sender)) {
+        Ok(res) => res,
+        Err(e) => return SmtpDeliveryResult::Retryable(e.message_key),
+    };
     if mf_code >= 500 {
         return SmtpDeliveryResult::Permanent(format!("Server odmítl odesílatele: {}", mf_resp.trim()));
     } else if mf_code != 250 {
@@ -382,11 +380,10 @@ pub fn send_smtp_message(
     }
 
     for rcpt in pure_recipients {
-        let (rcpt_code, rcpt_resp) =
-            match smtp_command(&mut stream, &format!("RCPT TO:<{}>\r\n", rcpt)) {
-                Ok(res) => res,
-                Err(e) => return SmtpDeliveryResult::Retryable(e.message_key),
-            };
+        let (rcpt_code, rcpt_resp) = match smtp_command(&mut stream, &format!("RCPT TO:<{}>\r\n", rcpt)) {
+            Ok(res) => res,
+            Err(e) => return SmtpDeliveryResult::Retryable(e.message_key),
+        };
         if rcpt_code >= 500 {
             return SmtpDeliveryResult::Permanent(format!(
                 "Příjemce <{}> byl serverem trvale odmítnut: {}",
@@ -394,11 +391,7 @@ pub fn send_smtp_message(
                 rcpt_resp.trim()
             ));
         } else if rcpt_code != 250 && rcpt_code != 251 {
-            return SmtpDeliveryResult::Retryable(format!(
-                "Dočasná chyba u příjemce <{}>: {}",
-                rcpt,
-                rcpt_resp.trim()
-            ));
+            return SmtpDeliveryResult::Retryable(format!("Dočasná chyba u příjemce <{}>: {}", rcpt, rcpt_resp.trim()));
         }
     }
 
@@ -413,17 +406,13 @@ pub fn send_smtp_message(
 
     // Send payload + CRLF.CRLF
     if stream.write_all(rfc5322_bytes).is_err() {
-        return SmtpDeliveryResult::DeliveryUnknown(
-            "Přerušení spojení během odesílání těla zprávy".to_string(),
-        );
+        return SmtpDeliveryResult::DeliveryUnknown("Přerušení spojení během odesílání těla zprávy".to_string());
     }
     if !rfc5322_bytes.ends_with(b"\r\n") {
         let _ = stream.write_all(b"\r\n");
     }
     if stream.write_all(b".\r\n").is_err() || stream.flush().is_err() {
-        return SmtpDeliveryResult::DeliveryUnknown(
-            "Chyba při odesílání zakončení zprávy CRLF.CRLF".to_string(),
-        );
+        return SmtpDeliveryResult::DeliveryUnknown("Chyba při odesílání zakončení zprávy CRLF.CRLF".to_string());
     }
 
     // Reading confirmation after DATA:
@@ -452,7 +441,22 @@ pub fn send_smtp_message(
 
 #[cfg(test)]
 mod security_tests {
-    use super::MailSecurity;
+    use super::{ConnectFailure, MailSecurity, connect_any};
+    use std::time::Duration;
+
+    #[test]
+    fn connect_tries_every_resolved_address() {
+        // "localhost" resolves to ::1 and 127.0.0.1; listen on IPv4 only.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(connect_any("localhost", port, Duration::from_secs(2)).is_ok());
+        drop(listener);
+        assert_eq!(connect_any("localhost", port, Duration::from_millis(500)).unwrap_err(), ConnectFailure::Connect);
+        assert_eq!(
+            connect_any("neexistuje.invalid", 1, Duration::from_millis(500)).unwrap_err(),
+            ConnectFailure::Resolve
+        );
+    }
 
     #[test]
     fn tls_mode_parsing_honours_explicit_choice_and_has_no_plaintext() {

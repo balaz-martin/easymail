@@ -1,0 +1,386 @@
+"""Reading, view, folder and maintenance actions (§9.3, §10.3, §14, §26)."""
+
+import json
+from unittest.mock import MagicMock
+
+import pytest
+import wx
+
+import easymail.ui.main_actions as main_actions
+import easymail.ui.main_window as main_window
+import easymail.ui.reader_window as reader_window
+from easymail.actions.registry import ActionRegistry
+from easymail.ui.main_actions import normalized_subject, thread_groups
+from easymail.ui.main_window import EasyMailMainWindow
+from easymail.ui.message_tools import TextFinder, extract_links, message_print_html, shortcut_help_text
+from easymail.ui.reader_window import MessageReaderWindow
+
+ACCT = "acc:jan@seznam.cz"
+
+
+class InlineThread:
+    def __init__(self, target=None, args=(), daemon=None, **_):
+        self._target, self._args = target, args
+
+    def start(self):
+        self._target(*self._args)
+
+
+class CoreError(RuntimeError):
+    def __init__(self, code, key):
+        super().__init__(f"{code}: {key}")
+        self.code, self.message_key = code, key
+
+
+class FakeDialog:
+    """Stands in for modal dialogs; records what would have been shown."""
+    shown = []
+
+    def __init__(self, *args, **kwargs):
+        FakeDialog.shown.append((args, kwargs))
+
+    def ShowModal(self):
+        return wx.ID_OK
+
+    def Destroy(self):
+        pass
+
+    def GetPath(self):
+        return "C:/tmp/zprava.eml"
+
+    def GetValue(self):
+        return "Projekty"
+
+    def GetSelection(self):
+        return 0
+
+
+@pytest.fixture(scope="module")
+def wx_app():
+    # Destroy the app this module created, like the other modules: queued
+    # CallAfter work of destroyed windows must not leak into later modules.
+    app = wx.App.Get()
+    created = app is None
+    if created:
+        app = wx.App()
+    yield app
+    if created:
+        app.Destroy()
+
+
+def msg(uid, **extra):
+    base = {"id": f"{ACCT}:INBOX:{uid}", "uid": uid, "account_id": ACCT, "subject": f"S{uid}",
+            "sender": f"Eva {uid} <eva{uid}@firma.cz>", "date": f"Thu, {10 + uid} Nov 2026 10:00:00 +0100",
+            "size": uid * 100, "status": "Nová", "is_read": False}
+    base.update(extra)
+    return base
+
+
+@pytest.fixture
+def win(wx_app, monkeypatch):
+    core = MagicMock()
+    core.poll_events.return_value = []
+    core.query.return_value = "[]"
+    core.list_messages.return_value = "[]"
+    core.list_folders.return_value = json.dumps([])
+    core.is_offline.return_value = False
+    w = EasyMailMainWindow(core=core)
+    w._trigger_background_list_messages = lambda force=False: None
+    monkeypatch.setattr(main_window.threading, "Thread", InlineThread)
+    monkeypatch.setattr(main_actions.threading, "Thread", InlineThread)
+    monkeypatch.setattr(wx, "CallAfter", lambda fn, *a, **k: fn(*a, **k))
+    boxes = []
+    monkeypatch.setattr(wx, "MessageBox", lambda *a, **k: boxes.append(a[0]) or wx.YES)
+    FakeDialog.shown = []
+    w.show_folder_view("inbox")
+    w._merge_incoming_messages([
+        msg(1, is_flagged=True), msg(2, is_read=True, status="Přečteno", has_attachments=True), msg(3),
+    ])
+    w._add_account_to_tree({"id": ACCT, "email_address": "jan@seznam.cz", "display_name": "Jan"})
+    yield w, core, boxes
+    w.Destroy()
+
+
+def status(w):
+    return w.GetStatusBar().GetStatusText(0)
+
+
+def subjects(w):
+    return [m["subject"] for m in w.messages]
+
+
+# --- pure helpers ------------------------------------------------------------
+
+def test_links_are_unique_and_without_trailing_punctuation():
+    text = "Viz https://firma.cz/a. A znovu https://firma.cz/a, plus www.banka.cz a mailto:eva@firma.cz!"
+    assert extract_links(text) == ["https://firma.cz/a", "https://www.banka.cz", "mailto:eva@firma.cz"]
+
+
+def test_print_html_escapes_everything():
+    out = message_print_html({"Předmět": "<script>x</script>"}, "<b>tělo</b>")
+    assert "<script>" not in out and "&lt;script&gt;" in out and "&lt;b&gt;" in out
+
+
+def test_threads_use_ids_with_safe_fallbacks():
+    a = {"id": "1", "subject": "Plán", "message_id": "<a@x>", "date": "Thu, 1 Jan 2026 10:00:00 +0000"}
+    b = {"id": "2", "subject": "Re: Plán", "in_reply_to": "<a@x>", "message_id": "<b@x>",
+         "date": "Thu, 1 Jan 2026 11:00:00 +0000"}
+    c = {"id": "3", "subject": "Odp: Plán", "references": "<a@x> <b@x>", "date": "Thu, 1 Jan 2026 12:00:00 +0000"}
+    d = {"id": "4", "subject": "Jiné", "message_id": "<a@x>", "date": "Thu, 1 Jan 2026 13:00:00 +0000"}
+    e = {"id": "5", "subject": "Bez hlaviček"}
+    f = {"id": "6", "subject": "RE: bez hlaviček"}
+    groups = [[m["id"] for m in g] for g in thread_groups([a, b, c, d, e, f])]
+    assert ["1", "2", "3"] in groups
+    assert ["4"] in groups, "a duplicated Message-ID never pulls in an unrelated subject"
+    assert sorted(["5", "6"]) == sorted(next(g for g in groups if "5" in g))
+    assert normalized_subject("Re: Fwd: RE[2]: Ahoj") == "ahoj"
+
+
+def test_text_finder_finds_wraps_and_reports(wx_app):
+    frame = wx.Frame(None)
+    ctrl = wx.TextCtrl(frame, value="první řádek\ndruhý Řádek s textem\ntřetí", style=wx.TE_MULTILINE)
+    said = []
+    finder = TextFinder()
+    finder.term = "řádek"
+    assert finder.find_next(ctrl, said.append, from_start=True) and said[-1] == "Nalezeno na řádku 1."
+    assert finder.find_next(ctrl, said.append) and said[-1] == "Nalezeno na řádku 2."
+    assert finder.find_next(ctrl, said.append) and "od začátku" in said[-1]
+    finder.term = "nic"
+    assert not finder.find_next(ctrl, said.append) and "nebyl nalezen" in said[-1]
+    frame.Destroy()
+
+
+def test_shortcut_help_lists_active_shortcuts_only():
+    reg = ActionRegistry()
+    text = shortcut_help_text(reg)
+    assert "Ctrl+N — Nová zpráva" in text and "F5" in text
+    assert "G —" not in text, "single letters are off by default"
+    reg.get("view.toggle_threads").single_letter_enabled = True
+    reg.safe_single_letter = False
+    assert "G — Seskupovat do konverzací" in shortcut_help_text(reg)
+
+
+# --- main window ----------------------------------------------------------------
+
+def test_sort_filter_and_direction(win):
+    w, _core, _ = win
+    assert subjects(w) == ["S3", "S2", "S1"], "newest first by default"
+    w.on_action("view.sort_size")
+    assert subjects(w) == ["S3", "S2", "S1"] and "velikosti, sestupně" in status(w)
+    w.on_action("view.sort_descending")
+    assert subjects(w) == ["S1", "S2", "S3"]
+    w.on_action("view.filter_unread")
+    assert subjects(w) == ["S1", "S3"] and "Zobrazeno 2 z 3" in status(w)
+    w.on_action("view.filter_starred")
+    assert subjects(w) == ["S1"]
+    w.on_action("view.filter_attachments")
+    assert subjects(w) == ["S2"] and "doplňuje postupně při synchronizaci" in status(w)
+    w.on_action("view.filter_all")
+    assert len(w.messages) == 3
+    # New mail keeps the chosen order and filter.
+    w.on_action("view.filter_unread")
+    w._merge_incoming_messages([msg(4)])
+    assert subjects(w) == ["S1", "S3", "S4"]
+
+
+def test_threads_and_compact_rows_keep_meaning(win):
+    w, _core, _ = win
+    w.all_messages[0]["message_id"] = "<s3@x>"
+    w.all_messages[1]["in_reply_to"] = "<s3@x>"
+    w.on_action("view.toggle_threads")
+    assert any("(konverzace 1 z 2)" in w.list_messages.OnGetItemText(i, 2) for i in range(len(w.messages)))
+    w.on_action("view.compact_braille")
+    row = w.messages.index(next(m for m in w.messages if m["subject"] == "S1"))
+    assert w.list_messages.OnGetItemText(row, 1) == "Eva 1", "compact: name only"
+    assert w.list_messages.OnGetItemText(row, 0) == "Nová, s hvězdičkou", "states are unchanged and spelled out"
+    assert w.GetMenuBar().items_by_action["view.compact_braille"][0].IsChecked()
+
+
+def test_status_bar_toggle(win):
+    w, _core, _ = win
+    w.on_action("view.toggle_statusbar")
+    assert not w.GetStatusBar().IsShown()
+    w.on_action("view.toggle_statusbar")
+    assert w.GetStatusBar().IsShown()
+
+
+def test_find_in_preview_and_links(win, monkeypatch):
+    w, core, _ = win
+    w.txt_preview.SetValue("Dobrý den, faktura je na https://firma.cz/f.")
+    monkeypatch.setattr(main_actions.TextFinder, "find",
+                        lambda self, parent, ctrl, announce: (setattr(self, "term", "faktura"), self.find_next(ctrl, announce, True)))
+    w.on_action("edit.find_in_msg")
+    assert status(w) == "Nalezeno na řádku 1."
+    shown = []
+
+    class Links(FakeDialog):
+        copied = None
+
+        def __init__(self, parent, links, core=None):
+            shown.append(links)
+
+    monkeypatch.setattr(main_actions, "LinkListDialog", Links)
+    w.on_action("view.extract_links")
+    assert shown == [["https://firma.cz/f"]]
+    w.txt_preview.SetValue("bez odkazů")
+    w.on_action("view.extract_links")
+    assert "žádné odkazy" in status(w)
+
+
+def test_source_and_save_as_use_the_server_copy(win, monkeypatch):
+    w, core, _ = win
+    w.list_messages.Select(0)
+    core.get_message_source.return_value = "Subject: S3\r\n\r\ntext"
+    monkeypatch.setattr(main_actions, "ReadOnlyTextDialog", FakeDialog)
+    w.on_action("view.raw_source")
+    core.get_message_source.assert_called_once_with(f"{ACCT}:INBOX:3")
+    assert FakeDialog.shown[-1][0][2] == "Subject: S3\r\n\r\ntext"
+
+    monkeypatch.setattr(wx, "FileDialog", FakeDialog)
+    w.on_action("file.save_as")
+    core.save_message_source.assert_called_once_with(f"{ACCT}:INBOX:3", "C:/tmp/zprava.eml")
+    assert "uložena do souboru" in status(w)
+
+    core.get_message_source.side_effect = CoreError("NETWORK_UNAVAILABLE", "app.offline")
+    w.on_action("view.raw_source")
+    assert "offline" in status(w)
+
+
+def test_open_eml_opens_a_local_reader(win, monkeypatch):
+    w, core, _ = win
+    monkeypatch.setattr(wx, "FileDialog", FakeDialog)
+    core.open_eml_file.return_value = json.dumps({"subject": "Ze souboru", "sender": "Eva", "body": "text",
+                                                   "attachments": []})
+    opened = []
+    monkeypatch.setattr(w, "open_message_reader", lambda m: opened.append(m))
+    w.on_action("file.open_eml")
+    assert opened[0]["local_only"] is True and opened[0]["eml_path"] == "C:/tmp/zprava.eml"
+    core.open_eml_file.side_effect = CoreError("ATTACHMENT_BLOCKED", "eml.too_large")
+    boxes = []
+    monkeypatch.setattr(wx, "MessageBox", lambda *a, **k: boxes.append(a[0]))
+    w.on_action("file.open_eml")
+    assert "příliš velký" in boxes[-1]
+
+
+def test_mark_all_read_reports_partial_failure(win):
+    w, core, _ = win
+    core.change_message_flag.side_effect = lambda mid, flag, value: (_ for _ in ()).throw(RuntimeError()) if mid.endswith(":3") else "done"
+    w.on_action("msg.mark_all_read")
+    assert "Označeno jako přečtené: 1" in status(w) and "Nepodařilo se: 1" in status(w)
+    assert next(m for m in w.all_messages if m["uid"] == 1)["status"] == "Přečteno"
+    assert next(m for m in w.all_messages if m["uid"] == 3)["status"] == "Nová"
+
+
+def test_spam_needs_a_real_junk_folder(win):
+    w, core, _ = win
+    w.list_messages.Select(0)
+    w.on_action("msg.mark_spam")
+    assert "nebyla nalezena složka nevyžádané pošty" in status(w)
+    core.move_message.assert_not_called()
+    core.list_folders.return_value = json.dumps([{"remote_name": "Spam", "special_use": "\\Junk"}])
+    core.move_message.return_value = json.dumps({"outcome": "done"})
+    w.on_action("msg.mark_spam")
+    core.move_message.assert_called_once_with(f"{ACCT}:INBOX:3", "Spam", False)
+    w.on_action("msg.not_spam")
+    assert "není ve složce nevyžádané pošty" in status(w)
+
+
+def test_add_sender_to_contacts(win):
+    w, core, _ = win
+    w.list_messages.Select(0)
+    w.on_action("msg.add_sender_contact")
+    core.execute.assert_called_with("contact.create", json.dumps({"email_address": "eva3@firma.cz", "display_name": "Eva 3"}))
+
+
+def test_new_folder_is_created_on_the_server_and_shown(win, monkeypatch):
+    w, core, _ = win
+    monkeypatch.setattr(wx, "TextEntryDialog", FakeDialog)
+    core.create_folder.return_value = json.dumps({"remote_name": "Projekty", "display_name": "Projekty"})
+    w.on_action("folder.new")
+    core.create_folder.assert_called_once_with(ACCT, "Projekty", None)
+    node = w._account_tree_node(ACCT)
+    labels = []
+    child, cookie = w.tree_folders.GetFirstChild(node)
+    while child.IsOk():
+        labels.append(w.tree_folders.GetItemText(child))
+        child, cookie = w.tree_folders.GetNextChild(node, cookie)
+    assert "Projekty" in labels
+
+
+def test_empty_trash_confirms_with_count_and_account(win, monkeypatch):
+    w, core, _ = win
+    asked = []
+    monkeypatch.setattr(wx, "MessageBox", lambda *a, **k: asked.append(a[0]) or wx.NO)
+    core.trash_status.return_value = json.dumps({"messages": 12, "remote_name": "Trash"})
+    w.on_action("tools.empty_trash")
+    assert "12 zpráv" in asked[-1] and "jan@seznam.cz" in asked[-1]
+    core.empty_trash.assert_not_called()
+    monkeypatch.setattr(wx, "MessageBox", lambda *a, **k: wx.YES)
+    core.empty_trash.return_value = 12
+    w.on_action("tools.empty_trash")
+    core.empty_trash.assert_called_once_with(ACCT)
+    assert "trvale smazáno 12 zpráv" in status(w)
+
+
+def test_db_maintenance_reports_verified_backup(win):
+    w, core, boxes = win
+    core.maintain_database.return_value = json.dumps({"backup_path": "C:/data/backups/easymail-1.db", "counts": {}})
+    w.on_action("tools.db_maintenance")
+    assert "Ověřená šifrovaná záloha: C:/data/backups/easymail-1.db" in boxes[-1]
+    core.maintain_database.side_effect = CoreError("STORAGE_CORRUPT", "backup.verification_failed")
+    w.on_action("tools.db_maintenance")
+    assert "nebyla změněna" in boxes[-1]
+
+
+def test_offline_toggle(win):
+    w, core, _ = win
+    w.on_action("app.offline_toggle")
+    core.set_offline.assert_called_with(True)
+    assert w.GetStatusBar().GetStatusText(1) == "Offline"
+    core.is_offline.return_value = True
+    w.on_action("app.offline_toggle")
+    core.set_offline.assert_called_with(False)
+    core.execute.assert_called_with("sync.all")
+
+
+def test_help_dialogs(win, monkeypatch):
+    w, _core, _ = win
+    monkeypatch.setattr(main_actions, "ReadOnlyTextDialog", FakeDialog)
+    monkeypatch.setattr(main_actions, "AudioTestDialog", FakeDialog)
+    w.on_action("help.shortcuts")
+    assert "Ctrl+N" in FakeDialog.shown[-1][0][2]
+    w.on_action("help.audio_test")
+    assert len(FakeDialog.shown) == 2
+
+
+# --- reader window ---------------------------------------------------------------
+
+def test_reader_shortcuts_come_from_the_registry(wx_app):
+    r = MessageReaderWindow(None, msg(1, body="Text https://firma.cz"), core=MagicMock())
+    try:
+        handlers = r.reader_action_handlers()
+        assert {"edit.find_in_msg", "msg.forward", "view.raw_source", "file.save_as", "file.print"} <= set(handlers)
+    finally:
+        r.Destroy()
+
+
+def test_eml_reader_never_contacts_the_server(wx_app, monkeypatch):
+    core = MagicMock()
+    m = {"id": "eml:C:/x.eml", "local_only": True, "eml_path": "C:/x.eml", "subject": "Ze souboru",
+         "body": "Obsah", "attachments": [{"index": 0, "filename": "a.pdf", "size": 4}]}
+    r = MessageReaderWindow(None, m, core=core)
+    try:
+        core.execute.assert_not_called()
+        assert "ze souboru" in r.lbl_security.GetLabel()
+        r.toggle_read_state()
+        core.execute.assert_not_called()
+        monkeypatch.setattr(reader_window.threading, "Thread", InlineThread)
+        monkeypatch.setattr(reader_window.wx, "CallAfter", lambda fn, *a, **k: fn(*a, **k))
+        monkeypatch.setattr(reader_window.wx, "FileDialog", FakeDialog)
+        core.save_eml_attachment.return_value = "C:/tmp/a.pdf"
+        r.list_attachments.SetSelection(0)
+        r.on_save_attachment(None)
+        core.save_eml_attachment.assert_called_once_with("C:/x.eml", 0, "C:/tmp/zprava.eml")
+        core.save_message_attachment.assert_not_called()
+    finally:
+        r.Destroy()

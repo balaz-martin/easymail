@@ -11,19 +11,20 @@ pub mod folder_repository;
 pub mod message_repository;
 pub mod migrations;
 pub mod outbox_repository;
+pub mod search;
 
 pub use account_repository::{AccountRecord, AccountRepository};
 pub use draft_repository::{DraftRecord, DraftRepository};
 pub use folder_repository::{FolderRecord, FolderRepository};
 pub use message_repository::{MessageBodyRecord, MessageRecord, MessageRepository};
 pub use outbox_repository::{OutboxRecord, OutboxRepository};
+pub use search::{SearchCounts, SearchFolderScope, SearchOutcome, SearchQuery};
 
 use easymail_core::{CoreError, CoreResult, ErrorCode};
 use migrations::{
-    plan_migrations, Migration, INSERT_MIGRATION_RECORD_SQL,
-    SCHEMA_MIGRATIONS_DDL, SELECT_APPLIED_VERSIONS_SQL,
+    INSERT_MIGRATION_RECORD_SQL, Migration, SCHEMA_MIGRATIONS_DDL, SELECT_APPLIED_VERSIONS_SQL, plan_migrations,
 };
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
@@ -57,6 +58,40 @@ impl std::fmt::Debug for LegacyAccountPassword {
     }
 }
 
+/// One user shortcut override (§4.1, §27.3). `key_combination` is the
+/// shortcut text (`Ctrl+Shift+N`, or a single letter for single-letter mode).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KeybindingRecord {
+    pub action_id: String,
+    pub scope: String,
+    pub key_combination: String,
+    pub is_enabled: bool,
+    pub is_override: bool,
+}
+
+/// A folder removed by [`Database::prune_folders`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedFolder {
+    pub folder_id: String,
+    pub remote_name: String,
+    pub cached_messages: i64,
+}
+
+/// One stored rule: `conditions` holds the rule document (name, account,
+/// conditions), `actions` the action, both as JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleRecord {
+    pub id: String,
+    pub conditions: String,
+    pub actions: String,
+    pub execution_order: i64,
+    pub is_enabled: bool,
+}
+
+/// Tables whose row counts must match between a database and its backup.
+pub const BACKUP_VERIFIED_TABLES: &[&str] =
+    &["accounts", "folders", "messages", "message_bodies", "drafts", "outbox", "contacts", "rules"];
+
 /// A wrapper around an encrypted SQLCipher SQLite connection.
 pub struct Database {
     conn: Connection,
@@ -69,9 +104,7 @@ impl Database {
     pub fn open(path: &Path, key: &[u8; DATABASE_KEY_LEN]) -> CoreResult<Self> {
         let conn = Connection::open_with_flags(
             path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.open_failed"))?;
 
@@ -123,16 +156,12 @@ impl Database {
 
     /// Verify encryption and that FTS5 extension is enabled and working (§1, §5.1).
     pub fn verify_encryption_and_fts5(&self) -> CoreResult<()> {
-        let cipher_version: Result<String, _> =
-            self.conn.query_row("PRAGMA cipher_version;", [], |row| row.get(0));
+        let cipher_version: Result<String, _> = self.conn.query_row("PRAGMA cipher_version;", [], |row| row.get(0));
 
         match cipher_version {
             Ok(v) if !v.trim().is_empty() => (),
             _ => {
-                return Err(CoreError::new_code(
-                    ErrorCode::StorageCorrupt,
-                    "storage.sqlcipher_required",
-                ));
+                return Err(CoreError::new_code(ErrorCode::StorageCorrupt, "storage.sqlcipher_required"));
             }
         }
 
@@ -142,10 +171,7 @@ impl Database {
         );
 
         if fts5_check.is_err() {
-            return Err(CoreError::new_code(
-                ErrorCode::StorageCorrupt,
-                "storage.fts5_unavailable",
-            ));
+            return Err(CoreError::new_code(ErrorCode::StorageCorrupt, "storage.fts5_unavailable"));
         }
 
         Ok(())
@@ -193,6 +219,26 @@ impl Database {
     }
 
     /// Save or update a contact in the database.
+    /// Add the sender of a received message as a contact, unless the address
+    /// is already known: a contact the user edited (name, notes) is never
+    /// overwritten by incoming mail.
+    pub fn harvest_contact(&self, name: &str, email: &str) -> CoreResult<()> {
+        let clean_email = email.trim();
+        if clean_email.is_empty() {
+            return Err(CoreError::new_code(ErrorCode::InternalError, "contact.email_required"));
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        self.conn
+            .execute(
+                "INSERT INTO contacts (id, email_address, display_name, source, user_notes, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'local', '', ?4, ?4)
+                 ON CONFLICT(email_address) DO NOTHING;",
+                params![uuid::Uuid::new_v4().to_string(), clean_email, name.trim(), now],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.save_failed"))?;
+        Ok(())
+    }
+
     pub fn save_contact(&self, id: &str, name: &str, email: &str, notes: &str) -> CoreResult<()> {
         let clean_id = id.trim();
         let clean_name = name.trim();
@@ -212,13 +258,7 @@ impl Database {
                      display_name = excluded.display_name,
                      user_notes = excluded.user_notes,
                      updated_at = excluded.updated_at;",
-                params![
-                    clean_id,
-                    clean_email,
-                    clean_name,
-                    clean_notes,
-                    chrono::Utc::now().to_rfc3339()
-                ],
+                params![clean_id, clean_email, clean_name, clean_notes, chrono::Utc::now().to_rfc3339()],
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.save_failed"))?;
 
@@ -232,10 +272,7 @@ impl Database {
 
         let count = self
             .conn
-            .execute(
-                "DELETE FROM contacts WHERE id = ?1 OR lower(email_address) = ?2;",
-                params![trimmed, lower],
-            )
+            .execute("DELETE FROM contacts WHERE id = ?1 OR lower(email_address) = ?2;", params![trimmed, lower])
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.delete_failed"))?;
 
         Ok(count > 0)
@@ -263,10 +300,8 @@ impl Database {
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.list_failed"))?;
 
         let mut list = Vec::new();
-        for r in rows {
-            if let Ok(c) = r {
-                list.push(c);
-            }
+        for c in rows.flatten() {
+            list.push(c);
         }
         Ok(list)
     }
@@ -310,24 +345,16 @@ impl Database {
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.query_failed"))?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
             })
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.query_failed"))?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (account_id, email_address, pwd) = row
-                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.query_failed"))?;
+            let (account_id, email_address, pwd) =
+                row.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.query_failed"))?;
             if let Some(password) = pwd.filter(|p| !p.trim().is_empty()) {
-                out.push(LegacyAccountPassword {
-                    account_id,
-                    email_address,
-                    password: password.trim().to_string(),
-                });
+                out.push(LegacyAccountPassword { account_id, email_address, password: password.trim().to_string() });
             }
         }
         Ok(out)
@@ -339,6 +366,343 @@ impl Database {
         self.conn
             .execute_batch("VACUUM;")
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.vacuum_failed"))
+    }
+
+    /// Move the cached messages (with bodies, attachments and the search index)
+    /// of a folder renamed on the server to its new folder row, giving each a
+    /// new id from `new_id`. The old folder row is removed; its children are
+    /// detached first. Runs in one transaction; returns the number moved.
+    pub fn rename_folder_cache(
+        &self,
+        account_id: &str,
+        old_remote: &str,
+        new_remote: &str,
+        new_id: impl Fn(&MessageRecord) -> String,
+    ) -> CoreResult<usize> {
+        let fail = || CoreError::new_code(ErrorCode::StorageCorrupt, "folder.rename_failed");
+        let old_folder = self.folders().get_by_name(account_id, old_remote)?.ok_or_else(fail)?;
+        let new_folder = self.folders().get_by_name(account_id, new_remote)?.ok_or_else(fail)?;
+        let records = self.messages().list_by_folder(&old_folder.id, usize::MAX >> 1)?;
+        self.conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;").map_err(|_| fail())?;
+        let result = (|| {
+            for rec in &records {
+                let id = new_id(rec);
+                // Children first (the FK is checked at commit), then the message:
+                // its update trigger re-indexes it with the moved body.
+                for table in ["message_bodies", "attachments"] {
+                    self.conn
+                        .execute(
+                            &format!("UPDATE {table} SET message_id = ?1 WHERE message_id = ?2;"),
+                            params![id, rec.id],
+                        )
+                        .map_err(|_| fail())?;
+                }
+                self.conn
+                    .execute(
+                        "UPDATE messages SET id = ?1, folder_id = ?2,
+                             envelope = CASE WHEN json_valid(envelope) THEN json_set(envelope, '$.mailbox', ?3) ELSE envelope END
+                         WHERE id = ?4;",
+                        params![id, new_folder.id, new_remote, rec.id],
+                    )
+                    .map_err(|_| fail())?;
+            }
+            self.conn
+                .execute("UPDATE folders SET parent_id = NULL WHERE parent_id = ?1;", params![old_folder.id])
+                .map_err(|_| fail())?;
+            self.conn.execute("DELETE FROM folders WHERE id = ?1;", params![old_folder.id]).map_err(|_| fail())?;
+            Ok(records.len())
+        })();
+        match result {
+            Ok(n) => {
+                self.conn.execute_batch("COMMIT;").map_err(|_| fail())?;
+                Ok(n)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    /// Remove folders of an account that the server no longer lists, with
+    /// their cached messages (one transaction). INBOX is never removed, and
+    /// nothing is removed when `listed` does not look like a complete list
+    /// (empty or without INBOX). Children that are still listed are moved to
+    /// the top level first, so the parent's ON DELETE CASCADE cannot take them.
+    /// Returns what was removed, for the user to be told.
+    pub fn prune_folders(
+        &self,
+        account_id: &str,
+        listed: &std::collections::HashSet<String>,
+    ) -> CoreResult<Vec<RemovedFolder>> {
+        if listed.is_empty() || !listed.iter().any(|n| n.eq_ignore_ascii_case("INBOX")) {
+            return Ok(Vec::new());
+        }
+        let fail = || CoreError::new_code(ErrorCode::StorageCorrupt, "folder.prune_failed");
+        let gone: Vec<(String, String)> = self
+            .folders()
+            .list_by_account(account_id)?
+            .into_iter()
+            .filter(|f| !listed.contains(&f.remote_name) && !f.remote_name.eq_ignore_ascii_case("INBOX"))
+            .map(|f| (f.id, f.remote_name))
+            .collect();
+        if gone.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE;").map_err(|_| fail())?;
+        let result = (|| {
+            let mut removed = Vec::new();
+            for (id, remote) in &gone {
+                let cached: i64 = self
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM messages WHERE folder_id = ?1;", params![id], |r| r.get(0))
+                    .map_err(|_| fail())?;
+                self.conn
+                    .execute("UPDATE folders SET parent_id = NULL WHERE parent_id = ?1;", params![id])
+                    .map_err(|_| fail())?;
+                self.conn.execute("DELETE FROM messages WHERE folder_id = ?1;", params![id]).map_err(|_| fail())?;
+                self.conn.execute("DELETE FROM folders WHERE id = ?1;", params![id]).map_err(|_| fail())?;
+                removed.push(RemovedFolder {
+                    folder_id: id.clone(),
+                    remote_name: remote.clone(),
+                    cached_messages: cached,
+                });
+            }
+            Ok(removed)
+        })();
+        match result {
+            Ok(removed) => {
+                self.conn.execute_batch("COMMIT;").map_err(|_| fail())?;
+                Ok(removed)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    /// Whether the cache already holds messages of this folder.
+    pub fn folder_has_messages(&self, account_id: &str, folder_id: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE account_id = ?1 AND folder_id = ?2);",
+                params![account_id, folder_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Stored rules (JSON documents) in execution order (§4.1 `rules`).
+    pub fn list_rules(&self) -> CoreResult<Vec<RuleRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, conditions, actions, execution_order, is_enabled FROM rules ORDER BY execution_order, created_at;")
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "rule.read_failed"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(RuleRecord {
+                    id: r.get(0)?,
+                    conditions: r.get(1)?,
+                    actions: r.get(2)?,
+                    execution_order: r.get(3)?,
+                    is_enabled: r.get::<_, i64>(4)? != 0,
+                })
+            })
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "rule.read_failed"))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "rule.read_failed"))
+    }
+
+    /// Insert or replace a rule.
+    pub fn save_rule(&self, rule: &RuleRecord) -> CoreResult<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        self.conn
+            .execute(
+                "INSERT INTO rules (id, conditions, actions, execution_order, is_enabled, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                 ON CONFLICT(id) DO UPDATE SET conditions = excluded.conditions, actions = excluded.actions,
+                     execution_order = excluded.execution_order, is_enabled = excluded.is_enabled,
+                     updated_at = excluded.updated_at;",
+                params![rule.id, rule.conditions, rule.actions, rule.execution_order, rule.is_enabled as i64, now],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "rule.save_failed"))?;
+        Ok(())
+    }
+
+    pub fn delete_rule(&self, id: &str) -> CoreResult<bool> {
+        self.conn
+            .execute("DELETE FROM rules WHERE id = ?1;", params![id])
+            .map(|n| n > 0)
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "rule.delete_failed"))
+    }
+
+    /// Mark or unmark a contact as favourite (by id or e-mail address).
+    pub fn set_contact_favorite(&self, id_or_email: &str, favorite: bool) -> CoreResult<bool> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE contacts SET is_favorite = ?1, updated_at = ?2 WHERE id = ?3 OR email_address = ?3;",
+                params![favorite as i64, chrono::Utc::now().to_rfc3339(), id_or_email.trim()],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.save_failed"))?;
+        Ok(n > 0)
+    }
+
+    /// E-mail addresses of favourite contacts.
+    pub fn favorite_contacts(&self) -> CoreResult<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT email_address FROM contacts WHERE is_favorite = 1;")
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.list_failed"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "contact.list_failed"))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Stored settings document `name` (JSON text), if any (§16).
+    pub fn load_settings(&self, name: &str) -> CoreResult<Option<String>> {
+        self.conn
+            .query_row("SELECT value FROM app_settings WHERE name = ?1;", params![name], |r| r.get(0))
+            .optional()
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "settings.read_failed"))
+    }
+
+    /// Replace settings document `name`; the value must be a JSON object.
+    pub fn save_settings(&self, name: &str, json: &str) -> CoreResult<()> {
+        let parsed: serde_json::Value = serde_json::from_str(json)
+            .map_err(|_| CoreError::new_code(ErrorCode::InternalError, "settings.invalid_json"))?;
+        if !parsed.is_object() {
+            return Err(CoreError::new_code(ErrorCode::InternalError, "settings.invalid_json"));
+        }
+        self.conn
+            .execute(
+                "INSERT INTO app_settings (name, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;",
+                params![name, parsed.to_string(), chrono::Utc::now().to_rfc3339()],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "settings.write_failed"))?;
+        Ok(())
+    }
+
+    /// User shortcut overrides (§4.1 `keybindings`): (action, scope, keys, enabled).
+    pub fn list_keybindings(&self) -> CoreResult<Vec<KeybindingRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT action_id, scope, key_combination, is_enabled, is_override FROM keybindings ORDER BY action_id;")
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "keybindings.read_failed"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(KeybindingRecord {
+                    action_id: r.get(0)?,
+                    scope: r.get(1)?,
+                    key_combination: r.get(2)?,
+                    is_enabled: r.get::<_, i64>(3)? != 0,
+                    is_override: r.get::<_, i64>(4)? != 0,
+                })
+            })
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "keybindings.read_failed"))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "keybindings.read_failed"))
+    }
+
+    /// Replace all overrides in one transaction (Save in the shortcut manager).
+    pub fn replace_keybindings(&self, rows: &[KeybindingRecord]) -> CoreResult<()> {
+        let fail = || CoreError::new_code(ErrorCode::StorageCorrupt, "keybindings.write_failed");
+        self.conn.execute_batch("BEGIN IMMEDIATE;").map_err(|_| fail())?;
+        let result = (|| {
+            self.conn.execute("DELETE FROM keybindings;", []).map_err(|_| fail())?;
+            for r in rows {
+                self.conn
+                    .execute(
+                        "INSERT INTO keybindings (action_id, scope, key_combination, is_enabled, is_override)
+                         VALUES (?1, ?2, ?3, ?4, ?5);",
+                        params![r.action_id, r.scope, r.key_combination, r.is_enabled as i64, r.is_override as i64],
+                    )
+                    .map_err(|_| fail())?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.conn.execute_batch("COMMIT;").map_err(|_| fail()),
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    /// `PRAGMA integrity_check` result is "ok".
+    pub fn integrity_check(&self) -> CoreResult<()> {
+        let result: String = self
+            .conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.integrity_check_failed"))?;
+        if result.eq_ignore_ascii_case("ok") {
+            Ok(())
+        } else {
+            Err(CoreError::new_code(ErrorCode::StorageCorrupt, "storage.integrity_check_failed"))
+        }
+    }
+
+    /// Flush the write-ahead log into the database file (safe checkpoint).
+    pub fn checkpoint(&self) -> CoreResult<()> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| r.get::<_, i64>(0))
+            .map(|_| ())
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.checkpoint_failed"))
+    }
+
+    /// Row counts of the user-data tables (backup verification).
+    pub fn row_counts(&self) -> CoreResult<Vec<(String, i64)>> {
+        BACKUP_VERIFIED_TABLES
+            .iter()
+            .map(|t| {
+                self.conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {t};"), [], |r| r.get(0))
+                    .map(|n| (t.to_string(), n))
+                    .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.count_failed"))
+            })
+            .collect()
+    }
+
+    /// Encrypted backup (§5.5): copy the database into a new file encrypted
+    /// with the same key, then verify it like a restore would — open it with
+    /// the key, run an integrity check and compare row counts. A backup that
+    /// fails verification is deleted and the error returned.
+    pub fn backup_to(&self, target: &Path, key: &[u8; DATABASE_KEY_LEN]) -> CoreResult<Vec<(String, i64)>> {
+        if target.exists() {
+            return Err(CoreError::new_code(ErrorCode::StorageCorrupt, "backup.target_exists"));
+        }
+        let fail = |k: &str| CoreError::new_code(ErrorCode::StorageCorrupt, k);
+        let target_str = target.to_str().ok_or_else(|| fail("backup.invalid_path"))?.replace('\'', "''");
+        let hex_key = easymail_crypto::to_hex(key);
+        self.checkpoint()?;
+        let export = self.conn.execute_batch(&format!(
+            "ATTACH DATABASE '{target_str}' AS easymail_backup KEY \"x'{hex_key}'\";
+             SELECT sqlcipher_export('easymail_backup');
+             DETACH DATABASE easymail_backup;"
+        ));
+        if export.is_err() {
+            let _ = self.conn.execute_batch("DETACH DATABASE easymail_backup;");
+            let _ = std::fs::remove_file(target);
+            return Err(fail("backup.export_failed"));
+        }
+        let expected = self.row_counts()?;
+        let verified = (|| {
+            let copy = Database::open(target, key)?;
+            copy.integrity_check()?;
+            if copy.row_counts()? != expected {
+                return Err(fail("backup.verification_failed"));
+            }
+            Ok(())
+        })();
+        if let Err(e) = verified {
+            let _ = std::fs::remove_file(target);
+            return Err(e);
+        }
+        Ok(expected)
     }
 
     /// Set message flag in database (e.g. `\\Seen` or `\\Flagged`).
@@ -384,70 +748,19 @@ impl Database {
         Ok(false)
     }
 
-    /// Search messages by fulltext or LIKE queries across subject, sender and body content.
-    pub fn search_messages(
-        &self,
-        query: &str,
-        folder_id: Option<&str>,
-        limit: usize,
-    ) -> CoreResult<Vec<MessageRecord>> {
-        let q_trimmed = query.trim();
-        if q_trimmed.is_empty() {
-            let fid = folder_id.unwrap_or("INBOX");
-            return self.messages().list_by_folder(fid, limit);
-        }
+    /// Full-text search with filters over the encrypted cache (§14).
+    pub fn search_messages(&self, query: &SearchQuery) -> CoreResult<SearchOutcome> {
+        search::search(&self.conn, query)
+    }
 
-        let like_pattern = format!("%{}%", q_trimmed);
-        let folder_filter = folder_id.unwrap_or("");
+    /// First page of a search only (shown at once, §10.5).
+    pub fn search_page(&self, query: &SearchQuery) -> CoreResult<Vec<MessageRecord>> {
+        search::search_page(&self.conn, query)
+    }
 
-        let sql = if folder_filter.is_empty() {
-            "SELECT m.id, m.account_id, m.folder_id, m.uidvalidity, m.uid, m.message_id,
-                    m.envelope, m.date, m.size, m.flags, m.body_cache_state, m.created_at, m.updated_at
-             FROM messages m
-             LEFT JOIN message_bodies b ON m.id = b.message_id
-             WHERE m.envelope LIKE ?1 OR b.text_content LIKE ?1
-             ORDER BY m.uid DESC LIMIT ?2;"
-        } else {
-            "SELECT m.id, m.account_id, m.folder_id, m.uidvalidity, m.uid, m.message_id,
-                    m.envelope, m.date, m.size, m.flags, m.body_cache_state, m.created_at, m.updated_at
-             FROM messages m
-             LEFT JOIN message_bodies b ON m.id = b.message_id
-             WHERE m.folder_id = ?3 AND (m.envelope LIKE ?1 OR b.text_content LIKE ?1)
-             ORDER BY m.uid DESC LIMIT ?2;"
-        };
-
-        let mut stmt = self
-            .conn
-            .prepare(sql)
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "search.prepare_failed"))?;
-
-        let map_row = |row: &rusqlite::Row| {
-            Ok(MessageRecord {
-                id: row.get(0)?,
-                account_id: row.get(1)?,
-                folder_id: row.get(2)?,
-                uidvalidity: row.get(3)?,
-                uid: row.get(4)?,
-                message_id: row.get(5)?,
-                envelope: row.get(6)?,
-                date: row.get(7)?,
-                size: row.get(8)?,
-                flags: row.get(9)?,
-                body_cache_state: row.get(10)?,
-                created_at: row.get(11)?,
-                updated_at: row.get(12)?,
-            })
-        };
-
-        let rows: Result<Vec<MessageRecord>, _> = if folder_filter.is_empty() {
-            stmt.query_map(params![like_pattern, limit as i64], map_row)
-                .and_then(|mapped| mapped.collect())
-        } else {
-            stmt.query_map(params![like_pattern, limit as i64, folder_filter], map_row)
-                .and_then(|mapped| mapped.collect())
-        };
-
-        rows.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "search.exec_failed"))
+    /// The counts a search announces, computed after the first page.
+    pub fn search_counts(&self, query: &SearchQuery) -> CoreResult<SearchCounts> {
+        search::search_counts(&self.conn, query)
     }
 
     /// Retrieve the list of applied migration versions from `schema_migrations`.
@@ -463,9 +776,8 @@ impl Database {
 
         let mut versions = Vec::new();
         for version in rows {
-            let v = version.map_err(|_| {
-                CoreError::new_code(ErrorCode::StorageCorrupt, "storage.invalid_version_record")
-            })?;
+            let v = version
+                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "storage.invalid_version_record"))?;
             versions.push(v);
         }
         Ok(versions)
@@ -474,19 +786,16 @@ impl Database {
     /// Run pending migrations transactionally (§5.6).
     pub fn apply_migrations(&mut self, registry: &[Migration]) -> CoreResult<usize> {
         let applied = self.get_applied_versions()?;
-        let plan = plan_migrations(registry, &applied).map_err(|_| {
-            CoreError::new_code(ErrorCode::MigrationFailed, "storage.invalid_migration_plan")
-        })?;
+        let plan = plan_migrations(registry, &applied)
+            .map_err(|_| CoreError::new_code(ErrorCode::MigrationFailed, "storage.invalid_migration_plan"))?;
 
         if plan.is_empty() {
             return Ok(0);
         }
 
         let applied_count = plan.len();
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.tx_failed"))?;
+        let tx =
+            self.conn.transaction().map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.tx_failed"))?;
 
         // Earlier revisions created an ad-hoc `contacts(id, name, email, notes)`
         // table before migrations ran, which made migration 0002 fail. While the
@@ -501,24 +810,16 @@ impl Database {
                 "DROP INDEX IF EXISTS idx_contacts_email;
                  ALTER TABLE contacts RENAME TO contacts_legacy_v0;",
             )
-            .map_err(|_| {
-                CoreError::new_code(ErrorCode::MigrationFailed, "storage.legacy_contacts_failed")
-            })?;
+            .map_err(|_| CoreError::new_code(ErrorCode::MigrationFailed, "storage.legacy_contacts_failed"))?;
         }
 
         for migration in plan {
-            tx.execute_batch(migration.up).map_err(|_| {
-                CoreError::new_code(ErrorCode::MigrationFailed, "storage.migration_exec_failed")
-            })?;
+            tx.execute_batch(migration.up)
+                .map_err(|_| CoreError::new_code(ErrorCode::MigrationFailed, "storage.migration_exec_failed"))?;
 
             let now = chrono::Utc::now().to_rfc3339();
-            tx.execute(
-                INSERT_MIGRATION_RECORD_SQL,
-                params![migration.version, migration.id, now],
-            )
-            .map_err(|_| {
-                CoreError::new_code(ErrorCode::MigrationFailed, "storage.migration_record_failed")
-            })?;
+            tx.execute(INSERT_MIGRATION_RECORD_SQL, params![migration.version, migration.id, now])
+                .map_err(|_| CoreError::new_code(ErrorCode::MigrationFailed, "storage.migration_record_failed"))?;
         }
 
         if legacy_contacts {
@@ -531,16 +832,12 @@ impl Database {
                  WHERE trim(email) <> '';",
                 params![now],
             )
-            .map_err(|_| {
-                CoreError::new_code(ErrorCode::MigrationFailed, "storage.legacy_contacts_failed")
-            })?;
-            tx.execute_batch("DROP TABLE contacts_legacy_v0;").map_err(|_| {
-                CoreError::new_code(ErrorCode::MigrationFailed, "storage.legacy_contacts_failed")
-            })?;
+            .map_err(|_| CoreError::new_code(ErrorCode::MigrationFailed, "storage.legacy_contacts_failed"))?;
+            tx.execute_batch("DROP TABLE contacts_legacy_v0;")
+                .map_err(|_| CoreError::new_code(ErrorCode::MigrationFailed, "storage.legacy_contacts_failed"))?;
         }
 
-        tx.commit()
-            .map_err(|_| CoreError::new_code(ErrorCode::MigrationFailed, "storage.commit_failed"))?;
+        tx.commit().map_err(|_| CoreError::new_code(ErrorCode::MigrationFailed, "storage.commit_failed"))?;
 
         Ok(applied_count)
     }
@@ -607,8 +904,7 @@ impl Database {
             .execute("DELETE FROM accounts WHERE id = ?1;", params![trimmed_id])
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.delete_failed"))?;
 
-        tx.commit()
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.commit_failed"))?;
+        tx.commit().map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.commit_failed"))?;
 
         if deleted == 0 {
             return Err(CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"));
@@ -660,10 +956,10 @@ mod tests {
         assert!(db.verify_encryption_and_fts5().is_ok());
 
         let applied = db.apply_migrations(migrations::MIGRATIONS).unwrap();
-        assert_eq!(applied, 3);
+        assert_eq!(applied, migrations::MIGRATIONS.len());
 
         let versions = db.get_applied_versions().unwrap();
-        assert_eq!(versions, vec![1, 2, 3]);
+        assert_eq!(versions, (1..=migrations::MIGRATIONS.len() as u32).collect::<Vec<u32>>());
 
         let reapplied = db.apply_migrations(migrations::MIGRATIONS).unwrap();
         assert_eq!(reapplied, 0);
@@ -708,7 +1004,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(db.apply_migrations(migrations::MIGRATIONS).unwrap(), 3);
+        assert_eq!(db.apply_migrations(migrations::MIGRATIONS).unwrap(), migrations::MIGRATIONS.len());
         assert!(Database::table_has_column(&db.conn, "contacts", "email_address").unwrap());
         assert!(!Database::table_exists(&db.conn, "contacts_legacy_v0").unwrap());
 
@@ -721,13 +1017,215 @@ mod tests {
     }
 
     #[test]
+    fn settings_and_keybindings_round_trip() {
+        let key = generate_database_key();
+        let mut db = Database::open_in_memory(&key).unwrap();
+        db.apply_migrations(migrations::MIGRATIONS).unwrap();
+        assert_eq!(db.load_settings("ui").unwrap(), None);
+        db.save_settings("ui", r#"{"schema_version":1,"composer.send_delay":7}"#).unwrap();
+        db.save_settings("ui", r#"{"schema_version":1,"composer.send_delay":9}"#).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&db.load_settings("ui").unwrap().unwrap()).unwrap();
+        assert_eq!(v["composer.send_delay"], 9);
+        assert!(db.save_settings("ui", "[1,2]").is_err(), "only JSON objects");
+
+        let row = KeybindingRecord {
+            action_id: "msg.new".into(),
+            scope: "GLOBAL".into(),
+            key_combination: "Ctrl+Shift+M".into(),
+            is_enabled: true,
+            is_override: true,
+        };
+        db.replace_keybindings(std::slice::from_ref(&row)).unwrap();
+        assert_eq!(db.list_keybindings().unwrap(), vec![row]);
+        db.replace_keybindings(&[]).unwrap();
+        assert!(db.list_keybindings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unified_inbox_merges_every_account_newest_first_within_the_limit() {
+        let key = generate_database_key();
+        let mut db = Database::open_in_memory(&key).unwrap();
+        db.apply_migrations(migrations::MIGRATIONS).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        for acct in ["a", "b"] {
+            db.accounts()
+                .create(&AccountRecord {
+                    id: acct.into(),
+                    provider: "x".into(),
+                    display_name: acct.into(),
+                    email_address: format!("{acct}@x.cz"),
+                    status: "active".into(),
+                    auth_method: "password".into(),
+                    imap_config: "{}".into(),
+                    smtp_config: "{}".into(),
+                    sync_preferences: "{}".into(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .unwrap();
+            for name in ["INBOX", "Archiv"] {
+                db.folders()
+                    .upsert(&FolderRecord {
+                        id: format!("{acct}:{name}"),
+                        account_id: acct.into(),
+                        parent_id: None,
+                        remote_name: name.into(),
+                        special_use: None,
+                        uidvalidity: Some(1),
+                        sync_state: "synced".into(),
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                    })
+                    .unwrap();
+            }
+        }
+        let add = |acct: &str, folder: &str, uid: u32| {
+            db.messages()
+                .upsert(&MessageRecord {
+                    id: format!("{acct}:{folder}:{uid}"),
+                    account_id: acct.into(),
+                    folder_id: format!("{acct}:{folder}"),
+                    uidvalidity: 1,
+                    uid,
+                    message_id: None,
+                    envelope: "{}".into(),
+                    date: now.clone(),
+                    size: 1,
+                    flags: "[]".into(),
+                    body_cache_state: "none".into(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .unwrap();
+        };
+        for uid in [1, 4, 6] {
+            add("a", "INBOX", uid);
+        }
+        for uid in [2, 5] {
+            add("b", "INBOX", uid);
+        }
+        add("a", "Archiv", 99);
+        let uids = |list: Vec<MessageRecord>| list.iter().map(|m| m.uid).collect::<Vec<_>>();
+        assert_eq!(uids(db.messages().list_by_folder("a:INBOX", 0).unwrap()), vec![6, 5, 4, 2, 1]);
+        assert_eq!(uids(db.messages().list_by_folder("INBOX", 3).unwrap()), vec![6, 5, 4]);
+        assert_eq!(uids(db.messages().list_by_folder("a:Archiv", 0).unwrap()), vec![99], "other folders stay separate");
+    }
+
+    #[test]
+    fn renamed_folder_keeps_messages_bodies_and_search() {
+        let key = generate_database_key();
+        let mut db = Database::open_in_memory(&key).unwrap();
+        db.apply_migrations(migrations::MIGRATIONS).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db.accounts()
+            .create(&AccountRecord {
+                id: "a".into(),
+                provider: "x".into(),
+                display_name: "A".into(),
+                email_address: "a@x.cz".into(),
+                status: "active".into(),
+                auth_method: "password".into(),
+                imap_config: "{}".into(),
+                smtp_config: "{}".into(),
+                sync_preferences: "{}".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        for (id, name) in [("f-old", "Staré"), ("f-new", "Archiv")] {
+            db.folders()
+                .upsert(&FolderRecord {
+                    id: id.into(),
+                    account_id: "a".into(),
+                    parent_id: None,
+                    remote_name: name.into(),
+                    special_use: None,
+                    uidvalidity: None,
+                    sync_state: "synced".into(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .unwrap();
+        }
+        db.messages()
+            .upsert(&MessageRecord {
+                id: "a:Mold:1".into(),
+                account_id: "a".into(),
+                folder_id: "f-old".into(),
+                uidvalidity: 9,
+                uid: 1,
+                message_id: None,
+                envelope: r#"{"from":"eva@x.cz","subject":"Faktura","mailbox":"Staré"}"#.into(),
+                date: now.clone(),
+                size: 1,
+                flags: "[]".into(),
+                body_cache_state: "parsed".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        db.messages()
+            .save_body(&MessageBodyRecord {
+                message_id: "a:Mold:1".into(),
+                text_content: Some("tělo zprávy".into()),
+                parsing_state: "parsed".into(),
+                content_hash: String::new(),
+                source_metadata: "{}".into(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+
+        let moved = db.rename_folder_cache("a", "Staré", "Archiv", |r| format!("a:Mnew:{}", r.uid)).unwrap();
+        assert_eq!(moved, 1);
+        let rec = db.messages().get_by_id("a:Mnew:1").unwrap().expect("moved under its new id");
+        assert_eq!(rec.folder_id, "f-new");
+        assert!(rec.envelope.contains("\"mailbox\":\"Archiv\""));
+        assert_eq!(db.messages().get_body("a:Mnew:1").unwrap().unwrap().text_content.as_deref(), Some("tělo zprávy"));
+        assert!(db.messages().get_by_id("a:Mold:1").unwrap().is_none());
+        assert!(db.folders().get_by_name("a", "Staré").unwrap().is_none());
+        let hits: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'tělo' AND message_id = 'a:Mnew:1';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1, "search index follows the move, body included");
+    }
+
+    #[test]
+    fn backup_is_encrypted_verified_and_restorable() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = generate_database_key();
+        let mut db = Database::open(&dir.path().join("live.db"), &key).unwrap();
+        db.apply_migrations(migrations::MIGRATIONS).unwrap();
+        db.save_contact("c-1", "Petr", "petr@example.cz", "").unwrap();
+
+        let backup = dir.path().join("zaloha.db");
+        let counts = db.backup_to(&backup, &key).unwrap();
+        assert!(counts.contains(&("contacts".to_string(), 1)));
+
+        // Restore test: the copy opens only with the key and holds the data.
+        let restored = Database::open(&backup, &key).unwrap();
+        assert_eq!(restored.list_contacts().unwrap().len(), 1);
+        assert!(Database::open(&backup, &generate_database_key()).is_err(), "backup is encrypted");
+        let raw = std::fs::read(&backup).unwrap();
+        assert!(!raw.windows(15).any(|w| w == b"petr@example.cz"), "no plaintext in the backup file");
+
+        // Never overwrites an existing file.
+        assert_eq!(db.backup_to(&backup, &key).unwrap_err().message_key, "backup.target_exists");
+        db.integrity_check().unwrap();
+    }
+
+    #[test]
     fn contacts_persist_across_reopen_of_encrypted_file_database() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("easymail-test.db");
         let key = generate_database_key();
         {
             let mut db = Database::open(&path, &key).unwrap();
-            assert_eq!(db.apply_migrations(migrations::MIGRATIONS).unwrap(), 3);
+            assert_eq!(db.apply_migrations(migrations::MIGRATIONS).unwrap(), migrations::MIGRATIONS.len());
             db.save_contact("c-1", "Petr", "petr@example.cz", "").unwrap();
         }
         let mut db = Database::open(&path, &key).unwrap();
@@ -753,11 +1251,9 @@ mod tests {
             )
             .unwrap();
         let now = chrono::Utc::now().to_rfc3339();
-        for (id, email, pwd) in [
-            ("acc:a@x.cz", "a@x.cz", "col-pw"),
-            ("acc:b@x.cz", "B@x.cz", ""),
-            ("acc:c@x.cz", "c@x.cz", ""),
-        ] {
+        for (id, email, pwd) in
+            [("acc:a@x.cz", "a@x.cz", "col-pw"), ("acc:b@x.cz", "B@x.cz", ""), ("acc:c@x.cz", "c@x.cz", "")]
+        {
             db.conn
                 .execute(
                     "INSERT INTO accounts (id, provider, display_name, email_address, status,
@@ -776,15 +1272,16 @@ mod tests {
             .unwrap();
 
         let legacy = db.legacy_account_passwords().unwrap();
-        let found: Vec<(&str, &str)> = legacy
-            .iter()
-            .map(|l| (l.account_id.as_str(), l.password.as_str()))
-            .collect();
+        let found: Vec<(&str, &str)> = legacy.iter().map(|l| (l.account_id.as_str(), l.password.as_str())).collect();
         // Column wins over table; table matched by email; account c has none.
         assert_eq!(found, vec![("acc:a@x.cz", "col-pw"), ("acc:b@x.cz", "table-pw-b")]);
         assert!(!format!("{:?}", legacy[0]).contains("col-pw"), "Debug must redact");
 
-        assert_eq!(db.apply_migrations(migrations::MIGRATIONS).unwrap(), 1);
+        assert_eq!(
+            db.apply_migrations(migrations::MIGRATIONS).unwrap(),
+            migrations::MIGRATIONS.len() - 2,
+            "all after 0002"
+        );
         assert!(!Database::table_has_column(&db.conn, "accounts", "password").unwrap());
         assert!(!Database::table_exists(&db.conn, "account_passwords").unwrap());
         assert!(db.legacy_account_passwords().unwrap().is_empty());
@@ -944,21 +1441,17 @@ mod tests {
             last_error: None,
             created_at: now.clone(),
             updated_at: now.clone(),
+            envelope: r#"{"recipients":["skryta@example.cz"]}"#.to_string(),
         };
 
         db.outbox().enqueue(&record).unwrap();
+        assert!(db.outbox().enqueue(&record).is_err(), "a message is never queued twice");
         let pending = db.outbox().list_pending().unwrap();
         assert_eq!(pending.len(), 1);
 
         // Update to DELIVERY_UNKNOWN
         db.outbox()
-            .update_state(
-                "ob-1",
-                easymail_core::OutboxState::DeliveryUnknown,
-                Some("Timeout after DATA"),
-                1,
-                None,
-            )
+            .update_state("ob-1", easymail_core::OutboxState::DeliveryUnknown, Some("Timeout after DATA"), 1, None)
             .unwrap();
 
         let updated = db.outbox().get_by_id("ob-1").unwrap().unwrap();
@@ -969,5 +1462,139 @@ mod tests {
         // DELIVERY_UNKNOWN is excluded from list_pending
         let pending_after = db.outbox().list_pending().unwrap();
         assert!(pending_after.is_empty());
+    }
+
+    fn insert_msg(db: &Database, account: &str, folder: &str, key: &str, uidvalidity: u32, uid: u32) {
+        let now = chrono::Utc::now().to_rfc3339();
+        db.messages()
+            .upsert(&MessageRecord {
+                id: format!("{account}:{key}:{uid}"),
+                account_id: account.to_string(),
+                folder_id: folder.to_string(),
+                uidvalidity,
+                uid,
+                message_id: None,
+                envelope: "{}".to_string(),
+                date: now.clone(),
+                size: 1,
+                flags: "[]".to_string(),
+                body_cache_state: "headers_only".to_string(),
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+    }
+
+    fn sync_db() -> Database {
+        let key = generate_database_key();
+        let mut db = Database::open_in_memory(&key).unwrap();
+        db.apply_migrations(migrations::MIGRATIONS).unwrap();
+        for id in ["acc:a@x.cz", "acc:b@x.cz"] {
+            let now = chrono::Utc::now().to_rfc3339();
+            db.accounts()
+                .create(&AccountRecord {
+                    id: id.to_string(),
+                    provider: "custom".to_string(),
+                    display_name: id.to_string(),
+                    email_address: id.trim_start_matches("acc:").to_string(),
+                    status: "active".to_string(),
+                    auth_method: "password".to_string(),
+                    imap_config: "{}".to_string(),
+                    smtp_config: "{}".to_string(),
+                    sync_preferences: "{}".to_string(),
+                    created_at: now.clone(),
+                    updated_at: now,
+                })
+                .unwrap();
+            // Foreign keys are enforced: messages need existing folder rows.
+            for folder in ["INBOX", "Sent"] {
+                let now = chrono::Utc::now().to_rfc3339();
+                db.folders()
+                    .upsert(&FolderRecord {
+                        id: format!("{id}:{folder}"),
+                        account_id: id.to_string(),
+                        parent_id: None,
+                        remote_name: folder.to_string(),
+                        special_use: None,
+                        uidvalidity: None,
+                        sync_state: "synced".to_string(),
+                        created_at: now.clone(),
+                        updated_at: now,
+                    })
+                    .unwrap();
+            }
+        }
+        db
+    }
+
+    #[test]
+    fn foreign_keys_are_enforced_for_messages() {
+        let db = sync_db();
+        let fk: i64 = db.conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0)).unwrap();
+        assert_eq!(fk, 1);
+        let now = chrono::Utc::now().to_rfc3339();
+        let bad = MessageRecord {
+            id: "x".into(),
+            account_id: "acc:a@x.cz".into(),
+            folder_id: "INBOX".into(),
+            uidvalidity: 1,
+            uid: 1,
+            message_id: None,
+            envelope: "{}".into(),
+            date: now.clone(),
+            size: 1,
+            flags: "[]".into(),
+            body_cache_state: "h".into(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        assert!(db.messages().upsert(&bad).is_err(), "a folder id without a folder row is rejected");
+    }
+
+    #[test]
+    fn known_folder_state_is_per_account_and_folder() {
+        let db = sync_db();
+        insert_msg(&db, "acc:a@x.cz", "acc:a@x.cz:INBOX", "INBOX", 5, 1);
+        insert_msg(&db, "acc:a@x.cz", "acc:a@x.cz:INBOX", "INBOX", 5, 2);
+        insert_msg(&db, "acc:b@x.cz", "acc:b@x.cz:INBOX", "INBOX", 9, 1);
+        insert_msg(&db, "acc:a@x.cz", "acc:a@x.cz:Sent", "SENT", 77, 40);
+
+        let (uv, mut uids) = db.messages().known_folder_state("acc:a@x.cz", "INBOX").unwrap().unwrap();
+        uids.sort();
+        assert_eq!((uv, uids), (5, vec![1, 2]));
+        let (uv, uids) = db.messages().known_folder_state("acc:a@x.cz", "acc:a@x.cz:Sent").unwrap().unwrap();
+        assert_eq!((uv, uids), (77, vec![40]));
+        let (uv, uids) = db.messages().known_folder_state("acc:b@x.cz", "INBOX").unwrap().unwrap();
+        assert_eq!((uv, uids), (9, vec![1]));
+        assert!(db.messages().known_folder_state("acc:b@x.cz", "acc:b@x.cz:Sent").unwrap().is_none());
+    }
+
+    #[test]
+    fn uidvalidity_change_removes_only_that_folders_stale_headers() {
+        let db = sync_db();
+        insert_msg(&db, "acc:a@x.cz", "acc:a@x.cz:INBOX", "INBOX", 5, 1);
+        insert_msg(&db, "acc:a@x.cz", "acc:a@x.cz:Sent", "SENT", 77, 40);
+        insert_msg(&db, "acc:b@x.cz", "acc:b@x.cz:INBOX", "INBOX", 5, 1);
+
+        assert_eq!(db.messages().delete_stale_uidvalidity("acc:a@x.cz", "INBOX", 6).unwrap(), 1);
+        assert!(db.messages().known_folder_state("acc:a@x.cz", "INBOX").unwrap().is_none());
+        assert!(db.messages().known_folder_state("acc:a@x.cz", "acc:a@x.cz:Sent").unwrap().is_some());
+        assert!(db.messages().known_folder_state("acc:b@x.cz", "INBOX").unwrap().is_some());
+        assert_eq!(db.messages().delete_stale_uidvalidity("acc:a@x.cz", "acc:a@x.cz:Sent", 77).unwrap(), 0);
+    }
+
+    #[test]
+    fn inbox_listing_and_uid_queries_work_on_the_local_cache() {
+        let db = sync_db();
+        insert_msg(&db, "acc:a@x.cz", "acc:a@x.cz:INBOX", "INBOX", 5, 1);
+        insert_msg(&db, "acc:a@x.cz", "acc:a@x.cz:INBOX", "INBOX", 5, 2);
+        for fid in ["INBOX", "acc:a@x.cz:INBOX", "Doručená pošta"] {
+            assert_eq!(db.messages().list_by_folder(fid, 0).unwrap().len(), 2, "listing {fid}");
+            assert_eq!(db.messages().list_by_folder(fid, 1).unwrap().len(), 1, "limit {fid}");
+        }
+        let mut uids = db.messages().get_all_uids("acc:a@x.cz", "INBOX").unwrap();
+        uids.sort();
+        assert_eq!(uids, vec![1, 2]);
+        assert_eq!(db.messages().list_existing_uids("INBOX").unwrap().len(), 2);
     }
 }

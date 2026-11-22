@@ -2,15 +2,12 @@
 
 use easymail_core::{CommandDto, CoreConfig, EasyMailCore, EventEnvelope, QueryDto};
 
-/// Keep tests away from the user's real data directory and OS credential store.
+/// Keep tests away from the user's real data directory and OS credential
+/// store: no database file and an in-memory secret store. (No environment
+/// variables are changed: that is unsafe while other test threads run.)
 fn new_isolated_core() -> EasyMailCore {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("easymail-core-it-{}", std::process::id()));
-        std::env::set_var("EASYMAIL_DATA_DIR", dir);
-        std::env::set_var("EASYMAIL_SECRET_STORE", "memory");
-    });
-    EasyMailCore::new(CoreConfig::default())
+    EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+        .with_secret_store(std::sync::Arc::new(easymail_crypto::InMemorySecretStore::new()))
 }
 
 #[test]
@@ -44,11 +41,7 @@ fn test_execute_returns_immediately() {
     let request_id = core.execute(cmd).unwrap();
     let elapsed = start.elapsed();
     assert!(!request_id.is_empty());
-    assert!(
-        elapsed < std::time::Duration::from_millis(100),
-        "execute must not block; took {:?}",
-        elapsed
-    );
+    assert!(elapsed < std::time::Duration::from_millis(100), "execute must not block; took {:?}", elapsed);
     core.shutdown(1000).unwrap();
 }
 
@@ -73,9 +66,7 @@ fn test_poll_events_returns_events() {
     let events = core.poll_events(100, 0);
     assert!(!events.is_empty(), "Expected at least one event");
     assert!(
-        events
-            .iter()
-            .any(|e| e.request_id.as_deref() == Some(request_id.as_str())),
+        events.iter().any(|e| e.request_id.as_deref() == Some(request_id.as_str())),
         "Expected event with matching request_id"
     );
     core.shutdown(1000).unwrap();
@@ -136,21 +127,9 @@ fn test_events_contain_no_secrets() {
     for evt in &events {
         let json = serde_json::to_string(evt).unwrap();
         let lower = json.to_lowercase();
-        assert!(
-            !lower.contains("password"),
-            "Event must not contain password: {}",
-            json
-        );
-        assert!(
-            !lower.contains("token"),
-            "Event must not contain token: {}",
-            json
-        );
-        assert!(
-            !lower.contains("secret"),
-            "Event must not contain secret: {}",
-            json
-        );
+        assert!(!lower.contains("password"), "Event must not contain password: {}", json);
+        assert!(!lower.contains("token"), "Event must not contain token: {}", json);
+        assert!(!lower.contains("secret"), "Event must not contain secret: {}", json);
     }
     core.shutdown(1000).unwrap();
 }
@@ -207,11 +186,7 @@ fn test_poll_events_blocks_until_event_or_timeout() {
         "poll must wait for the timeout (with scheduler tolerance); waited {:?}",
         elapsed
     );
-    assert!(
-        elapsed < std::time::Duration::from_millis(2000),
-        "poll must not hang; waited {:?}",
-        elapsed
-    );
+    assert!(elapsed < std::time::Duration::from_millis(2000), "poll must not hang; waited {:?}", elapsed);
     core.shutdown(1000).unwrap();
 }
 
@@ -226,11 +201,7 @@ fn test_shutdown_waits_for_in_flight_task() {
     let start = std::time::Instant::now();
     core.shutdown(2000).unwrap();
     let elapsed = start.elapsed();
-    assert!(
-        elapsed < std::time::Duration::from_millis(2000),
-        "shutdown must stay bounded; took {:?}",
-        elapsed
-    );
+    assert!(elapsed < std::time::Duration::from_millis(2000), "shutdown must stay bounded; took {:?}", elapsed);
     assert!(
         elapsed >= std::time::Duration::from_millis(150),
         "shutdown must wait for in-flight task; took {:?}",
@@ -240,9 +211,7 @@ fn test_shutdown_waits_for_in_flight_task() {
     // The task finished before the runtime was dropped, so its event survives.
     let events = core.poll_events(100, 0);
     assert!(
-        events
-            .iter()
-            .any(|e| e.request_id.as_deref() == Some(request_id.as_str())),
+        events.iter().any(|e| e.request_id.as_deref() == Some(request_id.as_str())),
         "expected the in-flight task's event after shutdown"
     );
 }

@@ -3,20 +3,20 @@
 //!
 //! Mandatory rules implemented:
 //! - State machine (§7.1):
-//!     DRAFT -> QUEUED -> SENDING -> SENT
-//!     Additional states: FAILED_RETRYABLE, FAILED_PERMANENT, CANCELLED, DELIVERY_UNKNOWN.
+//!   DRAFT -> QUEUED -> SENDING -> SENT
+//!   Additional states: FAILED_RETRYABLE, FAILED_PERMANENT, CANCELLED, DELIVERY_UNKNOWN.
 //! - Ambiguous SMTP result rule (§1, §7.1):
-//!     After a timeout following SMTP DATA, server may have accepted the message.
-//!     State MUST transition to DELIVERY_UNKNOWN. Automatic retry is strictly forbidden.
+//!   After a timeout following SMTP DATA, server may have accepted the message.
+//!   State MUST transition to DELIVERY_UNKNOWN. Automatic retry is strictly forbidden.
 //! - Delayed sending / Undo-send window (§7.2):
-//!     Default delay is 5 seconds (configurable 0-30s). Can be safely cancelled during this window.
+//!   Default delay is 5 seconds (configurable 0-30s). Can be safely cancelled during this window.
 //! - Content immutability (§7.1):
-//!     Raw RFC 5322 bytes are persisted before transmission and retries never alter message content.
+//!   Raw RFC 5322 bytes are persisted before transmission and retries never alter message content.
 //! - Safe attachment handling (§9.4):
-//!     Path traversal defense, filename sanitization, size limits.
+//!   Path traversal defense, filename sanitization, size limits.
 //! - Draft autosave and reply preparation (§12, §14):
-//!     Debounce autosave, revision incrementing, In-Reply-To/References threading headers,
-//!     clean quote formatting.
+//!   Debounce autosave, revision incrementing, In-Reply-To/References threading headers,
+//!   clean quote formatting.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -78,10 +78,7 @@ impl FromStr for OutboxState {
             "FAILED_PERMANENT" => Ok(OutboxState::FailedPermanent),
             "CANCELLED" => Ok(OutboxState::Cancelled),
             "DELIVERY_UNKNOWN" => Ok(OutboxState::DeliveryUnknown),
-            _ => Err(CoreError::new_code(
-                ErrorCode::InternalError,
-                "outbox.invalid_state",
-            )),
+            _ => Err(CoreError::new_code(ErrorCode::InternalError, "outbox.invalid_state")),
         }
     }
 }
@@ -101,6 +98,10 @@ pub struct OutboxItem {
     pub idempotency_key: String,
     pub last_error: Option<String>,
     pub send_delay_seconds: u32,
+    /// Draft this message was composed from; it is deleted only once the
+    /// message is confirmed SENT, so a cancelled or failed send keeps the text.
+    #[serde(default)]
+    pub draft_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -129,6 +130,7 @@ impl OutboxItem {
             idempotency_key: Uuid::new_v4().to_string(),
             last_error: None,
             send_delay_seconds,
+            draft_id: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -137,10 +139,7 @@ impl OutboxItem {
     /// Transition to SENDING state when SMTP transmission begins.
     pub fn mark_sending(&mut self) -> CoreResult<()> {
         if self.state != OutboxState::Queued && self.state != OutboxState::FailedRetryable {
-            return Err(CoreError::new_code(
-                ErrorCode::InternalError,
-                "outbox.invalid_transition_to_sending",
-            ));
+            return Err(CoreError::new_code(ErrorCode::InternalError, "outbox.invalid_transition_to_sending"));
         }
         self.state = OutboxState::Sending;
         self.attempt_count += 1;
@@ -151,10 +150,7 @@ impl OutboxItem {
     /// Transition to SENT on verified SMTP delivery confirmation (§7.1).
     pub fn mark_sent(&mut self) -> CoreResult<()> {
         if self.state != OutboxState::Sending {
-            return Err(CoreError::new_code(
-                ErrorCode::InternalError,
-                "outbox.invalid_transition_to_sent",
-            ));
+            return Err(CoreError::new_code(ErrorCode::InternalError, "outbox.invalid_transition_to_sent"));
         }
         self.state = OutboxState::Sent;
         self.last_error = None;
@@ -190,13 +186,54 @@ impl OutboxItem {
         Ok(())
     }
 
+    /// Put a failed message back in the queue at the user's explicit request (§7.1).
+    ///
+    /// From `DELIVERY_UNKNOWN` the server may already have the message, so this
+    /// is allowed only with `confirmed_possible_duplicate` — the user has been
+    /// told a duplicate may arrive. Content is never altered.
+    pub fn requeue_by_user(&mut self, confirmed_possible_duplicate: bool) -> CoreResult<()> {
+        match self.state {
+            OutboxState::FailedRetryable | OutboxState::FailedPermanent => {}
+            OutboxState::DeliveryUnknown if confirmed_possible_duplicate => {}
+            OutboxState::DeliveryUnknown => {
+                return Err(CoreError::new_code(
+                    ErrorCode::SmtpDeliveryUnknown,
+                    "outbox.duplicate_confirmation_required",
+                ));
+            }
+            _ => return Err(CoreError::new_code(ErrorCode::InternalError, "outbox.invalid_transition_to_queued")),
+        }
+        self.state = OutboxState::Queued;
+        self.next_retry_at = None;
+        self.updated_at = chrono::Utc::now().to_rfc3339();
+        Ok(())
+    }
+
+    /// DELIVERY_UNKNOWN resolved by reconciliation: the message was found in
+    /// the account's Sent folder, so the server accepted it (§7.1).
+    pub fn mark_sent_by_reconciliation(&mut self) -> CoreResult<()> {
+        if self.state != OutboxState::DeliveryUnknown {
+            return Err(CoreError::new_code(ErrorCode::InternalError, "outbox.invalid_transition_to_sent"));
+        }
+        self.state = OutboxState::Sent;
+        self.updated_at = chrono::Utc::now().to_rfc3339();
+        Ok(())
+    }
+
+    /// The `Message-ID` header of the stored message bytes.
+    pub fn message_id_header(&self) -> Option<String> {
+        let (headers, _) = mailparse::parse_headers(&self.serialized_message).ok()?;
+        headers
+            .iter()
+            .find(|h| h.get_key().eq_ignore_ascii_case("Message-ID"))
+            .map(|h| h.get_value().trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
     /// Cancel sending during delayed undo-send window (§7.2).
     pub fn cancel(&mut self) -> CoreResult<()> {
         if !self.state.can_cancel() {
-            return Err(CoreError::new_code(
-                ErrorCode::InternalError,
-                "outbox.cannot_cancel_in_current_state",
-            ));
+            return Err(CoreError::new_code(ErrorCode::InternalError, "outbox.cannot_cancel_in_current_state"));
         }
         self.state = OutboxState::Cancelled;
         self.updated_at = chrono::Utc::now().to_rfc3339();
@@ -357,21 +394,13 @@ pub fn prepare_forward(
 /// Standardized subject prefix for replies without repeating "Re: ".
 fn format_reply_subject(subj: &str) -> String {
     let trimmed = subj.trim();
-    if trimmed.to_ascii_lowercase().starts_with("re:") {
-        trimmed.to_string()
-    } else {
-        format!("Re: {}", trimmed)
-    }
+    if trimmed.to_ascii_lowercase().starts_with("re:") { trimmed.to_string() } else { format!("Re: {}", trimmed) }
 }
 
 /// Standardized subject prefix for forwards without repeating "Fwd: ".
 fn format_forward_subject(subj: &str) -> String {
     let trimmed = subj.trim();
-    if trimmed.to_ascii_lowercase().starts_with("fwd:") {
-        trimmed.to_string()
-    } else {
-        format!("Fwd: {}", trimmed)
-    }
+    if trimmed.to_ascii_lowercase().starts_with("fwd:") { trimmed.to_string() } else { format!("Fwd: {}", trimmed) }
 }
 
 /// Format standard References header preserving thread history (§14).
@@ -407,12 +436,12 @@ fn format_quoted_body(sender: &str, date: &str, body: &str) -> String {
 /// Extract pure email address from format like `"Display Name" <user@domain.tld>` or `user@domain.tld`.
 pub fn extract_pure_email_address(input: &str) -> String {
     let trimmed = input.trim();
-    if let (Some(start), Some(end)) = (trimmed.find('<'), trimmed.rfind('>')) {
-        if start < end {
-            let inside = trimmed[start + 1..end].trim();
-            if !inside.is_empty() {
-                return inside.to_string();
-            }
+    if let (Some(start), Some(end)) = (trimmed.find('<'), trimmed.rfind('>'))
+        && start < end
+    {
+        let inside = trimmed[start + 1..end].trim();
+        if !inside.is_empty() {
+            return inside.to_string();
         }
     }
     trimmed.trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'').trim().to_string()
@@ -434,21 +463,11 @@ pub fn split_and_extract_email_addresses(inputs: &[String]) -> Vec<String> {
 
 /// Sanitize filename against path traversal and dangerous characters (§9.4).
 pub fn sanitize_attachment_filename(filename: &str) -> String {
-    let basename = Path::new(filename)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("priloha.dat");
+    let basename = Path::new(filename).file_name().and_then(|n| n.to_str()).unwrap_or("priloha.dat");
 
-    let clean = basename
-        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0'], "_")
-        .trim()
-        .to_string();
+    let clean = basename.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0'], "_").trim().to_string();
 
-    if clean.is_empty() || clean == "." || clean == ".." {
-        "priloha.dat".to_string()
-    } else {
-        clean
-    }
+    if clean.is_empty() || clean == "." || clean == ".." { "priloha.dat".to_string() } else { clean }
 }
 
 /// Validate path for saving attachment, strictly preventing Path Traversal (§9.4).
@@ -456,15 +475,11 @@ pub fn validate_safe_save_path(target_dir: &Path, filename: &str) -> CoreResult<
     let safe_name = sanitize_attachment_filename(filename);
     let target = target_dir.join(safe_name);
 
-    if let Ok(canon_dir) = target_dir.canonicalize() {
-        if let Ok(canon_target) = target.canonicalize() {
-            if !canon_target.starts_with(&canon_dir) {
-                return Err(CoreError::new_code(
-                    ErrorCode::AttachmentBlocked,
-                    "attachment.path_traversal_detected",
-                ));
-            }
-        }
+    if let Ok(canon_dir) = target_dir.canonicalize()
+        && let Ok(canon_target) = target.canonicalize()
+        && !canon_target.starts_with(&canon_dir)
+    {
+        return Err(CoreError::new_code(ErrorCode::AttachmentBlocked, "attachment.path_traversal_detected"));
     }
 
     Ok(target)
@@ -472,8 +487,7 @@ pub fn validate_safe_save_path(target_dir: &Path, filename: &str) -> CoreResult<
 
 /// Base64 encode byte buffer with 76 character line breaks for MIME (RFC 2045).
 pub fn encode_base64_mime(bytes: &[u8]) -> String {
-    const B64_CHARS: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const B64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     let mut result = String::new();
     let mut line_len = 0;
@@ -539,9 +553,7 @@ pub fn build_outgoing_mime_message(
     message_id: Option<&str>,
 ) -> Vec<u8> {
     let now = chrono::Utc::now().to_rfc2822();
-    let msg_id = message_id
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("<{}@easymail.local>", Uuid::new_v4()));
+    let msg_id = message_id.map(|s| s.to_string()).unwrap_or_else(|| format!("<{}@easymail.local>", Uuid::new_v4()));
 
     let mut out = String::new();
     out.push_str(&format!("From: {}\r\n", from));
@@ -588,15 +600,14 @@ pub fn build_outgoing_mime_message(
         // Subsequent parts: Attachments
         for att in attachments {
             let safe_fn = sanitize_attachment_filename(&att.filename);
-            let ctype = if att.content_type.is_empty() {
-                "application/octet-stream"
-            } else {
-                &att.content_type
-            };
+            let ctype = if att.content_type.is_empty() { "application/octet-stream" } else { &att.content_type };
 
             out.push_str(&format!("--{}\r\n", boundary));
             out.push_str(&format!("Content-Type: {}; name=\"{}\"\r\n", ctype, encode_rfc2047_header(&safe_fn)));
-            out.push_str(&format!("Content-Disposition: attachment; filename=\"{}\"\r\n", encode_rfc2047_header(&safe_fn)));
+            out.push_str(&format!(
+                "Content-Disposition: attachment; filename=\"{}\"\r\n",
+                encode_rfc2047_header(&safe_fn)
+            ));
             out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
 
             if let Some(ref b64) = att.data_base64 {
@@ -654,9 +665,7 @@ mod tests {
         assert_eq!(item.state, OutboxState::Sending);
 
         // Ambiguous SMTP DATA timeout -> MUST become DELIVERY_UNKNOWN
-        assert!(item
-            .mark_delivery_unknown("Timeout after SMTP DATA")
-            .is_ok());
+        assert!(item.mark_delivery_unknown("Timeout after SMTP DATA").is_ok());
         assert_eq!(item.state, OutboxState::DeliveryUnknown);
 
         // Automatic retry must NOT be allowed
@@ -717,10 +726,7 @@ mod tests {
         assert_eq!(reply.to, vec!["odesilatel@firma.cz"]);
         assert_eq!(reply.subject, "Re: Důležitá zpráva");
         assert_eq!(reply.in_reply_to, Some("<orig-msg-1@firma.cz>".to_string()));
-        assert_eq!(
-            reply.references,
-            Some("<root-1@firma.cz> <orig-msg-1@firma.cz>".to_string())
-        );
+        assert_eq!(reply.references, Some("<root-1@firma.cz> <orig-msg-1@firma.cz>".to_string()));
         assert!(reply.body.contains("> Ahoj,"));
         assert!(reply.body.contains("> toto je text původní zprávy."));
     }

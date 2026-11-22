@@ -9,21 +9,19 @@ Layout:
   6. Stage 4 & 5 Productivity Dialogs (Contacts, Move/Copy, Rules, Event Log, Shortcuts, Import/Export)
 """
 
+import datetime
 import email.header
-import html
+import email.utils
 import json
-import os
-import pathlib
 import re
 import threading
 from typing import Any, Dict, List, Optional
 import wx
 
-from easymail.actions.registry import ActionRegistry, get_default_registry
+from easymail.actions.registry import ActionRegistry, ActionScope, get_default_registry
 from easymail.ui.account_manager_dialog import AccountManagerDialog
 from easymail.ui.account_wizard import (
     AddAccountDialog,
-    delete_gui_session,
     get_gui_session_path,
     strip_secrets,
 )
@@ -32,15 +30,168 @@ from easymail.ui.composer_window import (
     extract_email_address,
     extract_email_addresses,
 )
-from easymail.ui.contacts_dialog import ContactsDialog
-from easymail.ui.event_log_dialog import EventLogDialog
+from easymail.ui.event_log_dialog import EventLog, EventLogDialog
 from easymail.ui.import_export_dialog import ImportExportDialog
+from easymail.ui.main_actions import MainWindowActions, is_unread, message_timestamp
 from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
-from easymail.ui.move_dialog import MoveMessageDialog
+from easymail.ui.move_dialog import MoveMessageDialog, folder_label
 from easymail.ui.reader_window import MessageReaderWindow, clean_display_text, clean_header_text
 from easymail.ui.rules_dialog import MessageRulesDialog
 from easymail.ui.settings_dialog import SettingsDialog
 from easymail.ui.shortcut_manager_dialog import ShortcutManagerDialog
+from easymail.ui.shortcuts import accelerator_entries
+from easymail.settings import BY_KEY, Settings, keybinding_rows, load_keybindings
+
+
+def czech_count(n: int, one: str, few: str, many: str) -> str:
+    """`n` with the correct Czech plural form (1 / 2–4 / 0, 5+)."""
+    if n == 1:
+        return f"{n} {one}"
+    if 2 <= n <= 4:
+        return f"{n} {few}"
+    return f"{n} {many}"
+
+
+# Outbox states (§7.1) as shown to the user; never conveyed by icon or colour alone.
+OUTBOX_STATE_LABELS = {
+    "QUEUED": "Čeká na odeslání",
+    "SENDING": "Odesílá se",
+    "SENT": "Odesláno",
+    "FAILED_RETRYABLE": "Chyba, zkusí se znovu",
+    "FAILED_PERMANENT": "Neodesláno",
+    "CANCELLED": "Odeslání zrušeno",
+    "DELIVERY_UNKNOWN": "Nejisté doručení",
+}
+
+# Outbox states in which the message may still reach (or already reached) the server.
+OUTBOX_ACTIVE_STATES = ("QUEUED", "SENDING", "FAILED_RETRYABLE", "DELIVERY_UNKNOWN")
+
+
+def outbox_state_explanation(item: Dict[str, Any]) -> str:
+    """What a queue state means for the user, including the last error (§7.1, §7.2)."""
+    state = str(item.get("status") or "")
+    error = str(item.get("last_error") or "").strip()
+    texts = {
+        "QUEUED": "Zpráva je uložena a čeká na odeslání. Dokud odesílání nezačne, lze ho zrušit.",
+        "SENDING": "Zpráva se právě odesílá. Odeslání už nelze zrušit.",
+        "SENT": "Server potvrdil přijetí zprávy.",
+        "FAILED_RETRYABLE": "Odeslání se dočasně nezdařilo; aplikace to zkusí znovu automaticky"
+        + (f" ({format_local_timestamp(item.get('next_retry_at') or '')})." if item.get("next_retry_at") else "."),
+        "FAILED_PERMANENT": "Zprávu se nepodařilo odeslat a automaticky se již neodešle.",
+        "CANCELLED": "Odeslání bylo zrušeno dříve, než začalo. Zpráva nebyla odeslána; text zůstal v Konceptech.",
+        "DELIVERY_UNKNOWN": "Spojení se přerušilo po předání zprávy serveru. Server ji mohl přijmout, i když to "
+        "nepotvrdil. Aplikace ji znovu neodešle sama: zkontrolujte složku Odeslaná pošta nebo se zeptejte "
+        "příjemce, než ji odešlete znovu.",
+    }
+    text = texts.get(state, state)
+    attempts = int(item.get("attempt_count") or 0)
+    if attempts:
+        text += f"\nPočet pokusů o odeslání: {attempts}."
+    if error and state != "SENT":
+        text += f"\nPoslední chyba: {error}"
+    return text
+
+
+REMOTE_ERROR_TEXTS = {
+    "folder.trash_not_found": "Na serveru nebyl nalezen koš. Nic nebylo smazáno; zprávu lze smazat trvale klávesami Shift+Delete.",
+    "message.already_in_trash": "Zpráva už je v koši. Trvale ji smažete klávesami Shift+Delete.",
+    "imap.expunge_unsafe": "Server neumí bezpečně trvale smazat jen tuto jednu zprávu a ve složce jsou další zprávy "
+    "označené ke smazání. Aby nebyly smazány i ony, nic se nesmazalo.",
+    "imap.result_unknown": "Spojení se serverem se přerušilo a není jisté, zda server operaci provedl. "
+    "Stav ověří příští synchronizace (F5).",
+    "message.same_folder": "Zpráva už je v této složce.",
+    "folder.invalid_name": "Název složky je prázdný nebo obsahuje nepovolené znaky.",
+    "folder.no_hierarchy": "Server nepodporuje podsložky; složku lze vytvořit jen na nejvyšší úrovni.",
+    "folder.no_subfolders": "Do této složky nelze na serveru vkládat podsložky.",
+    "folder.name_contains_delimiter": "Název obsahuje znak, kterým server odděluje složky. Zvolte jiný název.",
+    "imap.create_failed": "Server složku nevytvořil (složka se stejným názvem možná už existuje).",
+    "account.not_found": "Účet zprávy není nastaven.",
+    "message.invalid_uid": "Zpráva nemá na serveru platný identifikátor; nejdříve spusťte synchronizaci (F5).",
+    "folder.unknown_mailbox": "Složka zprávy na serveru není známá; nejdříve spusťte synchronizaci (F5).",
+}
+
+
+def remote_error_text(error: Exception) -> str:
+    """Readable text for a failed server operation, from the stable error key (§3.5)."""
+    key = str(getattr(error, "message_key", "") or "")
+    code = str(getattr(error, "code", "") or "")
+    if key in REMOTE_ERROR_TEXTS:
+        return REMOTE_ERROR_TEXTS[key]
+    if code in ("AUTH_REQUIRED", "AUTH_REJECTED", "TOKEN_EXPIRED"):
+        return "Přihlášení k serveru se nezdařilo. Přihlaste se k účtu znovu ve Správě účtů."
+    if code == "NETWORK_UNAVAILABLE":
+        return "Server není dostupný. Zkontrolujte připojení k internetu."
+    if code == "TLS_VALIDATION_FAILED":
+        return "Zabezpečené spojení se serverem se nepodařilo ověřit; operace nebyla provedena."
+    return f"Server operaci odmítl ({code or 'chyba'}: {key or error})."
+
+
+def folder_message_key(remote_name: str) -> str:
+    """Id key of a message in an on-demand folder (same as the core's)."""
+    return "M" + remote_name.encode("utf-8").hex()
+
+
+def id_folder_key(message_id: str) -> str:
+    parts = message_id.rsplit(":", 2)
+    return parts[-2] if len(parts) == 3 else ""
+
+
+def message_source_folder(msg: Dict[str, Any]) -> str:
+    """Remote mailbox the message lives in (INBOX for the inbox view)."""
+    role = str(msg.get("folder_role") or "")
+    key = id_folder_key(str(msg.get("id") or ""))
+    if role in ("sent", "folder") or key == "SENT" or (key.startswith("M") and key != "M"):
+        return str(msg.get("folder") or "")
+    return "INBOX"
+
+
+def compact_date(value: str) -> str:
+    """Short local date for compact Braille rows, e.g. `19.11. 10:05`."""
+    try:
+        parsed = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return value
+    return parsed.astimezone().strftime("%d.%m. %H:%M")
+
+
+def format_local_timestamp(value: str) -> str:
+    """RFC 3339 UTC timestamp from the backend shown in local time (§4), e.g. `19.11.2026 14:05`."""
+    # The backend may emit nanoseconds; Python parses at most microseconds.
+    text = re.sub(r"(\.\d{6})\d+", r"\1", str(value or "").strip())
+    try:
+        parsed = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return str(value or "")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.astimezone().strftime("%d.%m.%Y %H:%M")
+
+
+def search_summary_text(term: str, scope_label: str, result: Dict[str, Any]) -> str:
+    """Announced search summary: text, scope, result count and unsearched bodies (§14).
+
+    While the counts are still being computed (`counts_pending`), the first
+    page is announced as such; the full summary follows when they arrive."""
+    total = int(result.get("total_matches") or 0)
+    returned = int(result.get("returned") or len(result.get("messages") or []))
+    if result.get("counts_pending"):
+        parts = [f"Hledání „{term}“ v rozsahu {scope_label}: zobrazeno "
+                 f"{czech_count(returned, 'výsledek', 'výsledky', 'výsledků')}, celkový počet se zjišťuje"]
+        if not result.get("scope_known", True):
+            parts.append("složka zatím nebyla synchronizována")
+        return ", ".join(parts) + "."
+    parts = [f"Hledání „{term}“ v rozsahu {scope_label}: nalezeno {czech_count(total, 'zpráva', 'zprávy', 'zpráv')}"]
+    if returned < total:
+        parts.append(f"zobrazeno prvních {returned}")
+    if not result.get("scope_known", True):
+        parts.append("složka zatím nebyla synchronizována")
+    missing = int(result.get("bodies_not_searched") or 0)
+    if missing:
+        parts.append(
+            f"u {czech_count(missing, 'zprávy', 'zpráv', 'zpráv')} není staženo tělo, "
+            "prohledány byly jen hlavičky"
+        )
+    return ", ".join(parts) + "."
 
 
 def load_gui_session() -> Optional[Dict[str, Any]]:
@@ -317,6 +468,16 @@ class AccessibleContactsDialog(wx.Dialog):
         self.on_compose_message(_event)
 
 
+class _TreeSelection:
+    """Minimal stand-in for a tree event: the selected item."""
+
+    def __init__(self, item: wx.TreeItemId):
+        self._item = item
+
+    def GetItem(self) -> wx.TreeItemId:
+        return self._item
+
+
 class VirtualMessageListCtrl(wx.ListCtrl):
     """Accessible virtual ListCtrl that supports 50,000+ items without UI freeze (§10.1)."""
 
@@ -326,6 +487,8 @@ class VirtualMessageListCtrl(wx.ListCtrl):
             style=wx.LC_REPORT | wx.LC_VIRTUAL | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
         )
         self._items: List[Dict[str, Any]] = []
+        # Compact Braille rows: shorter texts, same states and meaning (§10.3).
+        self.compact = False
 
     def set_items(self, items: List[Dict[str, Any]]) -> None:
         self._items = items
@@ -338,22 +501,63 @@ class VirtualMessageListCtrl(wx.ListCtrl):
         if 0 <= item < len(self._items):
             m = self._items[item]
             if column == 0:
-                flagged = " ★" if m.get("is_flagged") or m.get("flagged") else ""
+                # The star is also spelled out: state never by symbol alone (§11.1).
+                flagged = ", s hvězdičkou" if m.get("is_flagged") or m.get("flagged") else ""
                 status_txt = str(m.get("status", "Nová"))
-                return f"{status_txt}{flagged}"
+                pending = ", čeká na připojení" if m.get("pending_flags") else ""
+                return f"{status_txt}{flagged}{pending}"
             elif column == 1:
-                return clean_header_text(m.get("sender", ""))
+                sender = clean_header_text(m.get("sender", ""))
+                if self.compact:
+                    name = sender.split("<")[0].strip().strip('"')
+                    return name or sender
+                return sender
             elif column == 2:
-                return clean_header_text(m.get("subject", ""))
+                subject = clean_header_text(m.get("subject", ""))
+                pos = m.get("thread_position")
+                if pos:
+                    index, size = pos
+                    return f"{subject} (konverzace {index} z {size})" if size > 1 else subject
+                return subject
             elif column == 3:
-                return clean_header_text(m.get("date", ""))
+                date = clean_header_text(m.get("date", ""))
+                return compact_date(date) if self.compact else date
             elif column == 4:
                 return str(m.get("size", ""))
         return ""
 
 
-class EasyMailMainWindow(wx.Frame):
+class EasyMailMainWindow(MainWindowActions, wx.Frame):
     """Accessible three-pane main window for EasyMail."""
+
+    # Rows shown per search; the summary still reports the full match count.
+    SEARCH_RESULT_LIMIT = 500
+    #: Newest messages shown at once when a folder opens; the rest follows (§10.5).
+    FIRST_PAGE_SIZE = 200
+    FULL_LIST_LIMIT = 100000
+    #: Arrowing through the folder tree opens a folder only once the selection
+    #: rests this long, so passing folders are neither loaded nor synchronised.
+    FOLDER_SELECT_DELAY_MS = 250
+
+    # Older action names still dispatched by some controls.
+    ACTION_ALIASES = {
+        "msg.toggle_read": "msg.mark_read",
+        "msg.mark_unread": "msg.mark_read",
+        "msg.flag": "msg.toggle_star",
+        "msg.star": "msg.toggle_star",
+        "msg.toggle_flag": "msg.toggle_star",
+        "contacts.show": "tools.contacts",
+        "view.search": "edit.search_messages",
+        "edit.search": "edit.search_messages",
+        "edit.search_focus": "edit.search_messages",
+    }
+
+    # Actions on server messages that make no sense for a local draft.
+    SERVER_MESSAGE_ACTIONS = frozenset({
+        "msg.reply", "msg.reply_all", "msg.forward", "msg.move", "msg.copy",
+        "msg.mark_read", "msg.mark_unread", "msg.toggle_read",
+        "msg.flag", "msg.star", "msg.toggle_flag", "msg.toggle_star",
+    })
 
     def __init__(
         self,
@@ -364,6 +568,12 @@ class EasyMailMainWindow(wx.Frame):
         super().__init__(None, title=title, size=(1024, 700))
         self.core = core
         self.registry = registry or get_default_registry()
+        # Persisted settings and shortcut overrides (§16, §27.3, §27.4).
+        self.settings = Settings.load(core)
+        load_keybindings(core, self.registry)
+        self.registry.safe_single_letter = bool(self.settings.get("accessibility.safe_single_letter"))
+        self._sync_timer: Optional[wx.Timer] = None
+        self.event_log = EventLog()
 
         self.accounts: List[Dict[str, Any]] = []
         self.messages: List[Dict[str, Any]] = []
@@ -372,14 +582,35 @@ class EasyMailMainWindow(wx.Frame):
         self.open_composers: List[MessageComposerWindow] = []
         self._current_selected_msg_id: Optional[str] = None
         self._current_folder_id: str = "INBOX"
+        # Current folder view: unified INBOX of all accounts, or one account's Sent folder.
+        self._view_role: str = "inbox"
+        # Server folder shown in the "folder" view (Trash, Junk, custom).
+        self._view_folder: Optional[Dict[str, Any]] = None
+        # (outbox_id, subject) of the last message queued from a composer: target of "Zrušit odeslání".
+        self._last_enqueued: Optional[tuple] = None
+        # Subjects of messages queued in this session, for announcements (events carry no subject).
+        self._outbox_subjects: Dict[str, str] = {}
+        self._view_account_id: Optional[str] = None
+        self._list_generation = 0
+        # Bumped by every search, Escape and folder switch; stale results are dropped.
+        self._search_generation = 0
+        self.last_search_summary = ""
+        # Body requests waiting for `message.body_loaded`/`body_failed` (one per message).
+        self._body_requests_in_flight: set = set()
+        # Per account: which server folder is synchronised as Sent (or why none).
+        self.sent_folder_info: Dict[str, Dict[str, Any]] = {}
 
         # Coalescing refresh timer and background list worker controls
         self._refresh_pending = False
         self._list_worker_running = False
         self._coalescing_timer: Optional[wx.Timer] = None
 
+        self._init_view_state()
+
         # Menu bar
-        self.menu_bar = EasyMailMenuBar(self.registry, dispatcher=self.on_action)
+        self.menu_bar = EasyMailMenuBar(
+            self.registry, dispatcher=self.on_action, is_available=self.has_action, is_checked=self.is_action_checked
+        )
         self.SetMenuBar(self.menu_bar)
 
         # Status bar
@@ -391,6 +622,7 @@ class EasyMailMainWindow(wx.Frame):
         self._init_layout()
         self._setup_shortcuts()
         self._setup_event_timer()
+        self.apply_settings(initial=True)
 
         # Load accounts from session or core upon startup and trigger initial sync
         wx.CallAfter(self._load_initial_state)
@@ -531,45 +763,14 @@ class EasyMailMainWindow(wx.Frame):
             wx.CallAfter(self.show_account_wizard)
 
     def _load_cached_messages_sync(self) -> None:
-        """Immediately load messages from SQLite for INBOX on startup trying INBOX, Doručená pošta and acct:INBOX."""
+        """Load the current folder view from the local cache without blocking the GUI.
+
+        Kept under its historical name; the database is read in a background thread.
+        """
         if not self.core:
             return
-
-        candidates: List[str] = ["INBOX", "Doručená pošta"]
-        for acct in self.accounts:
-            acct_id = acct.get("id") or ""
-            if acct_id:
-                candidates.append(f"{acct_id}:INBOX")
-
-        loaded_msgs: Optional[List[Dict[str, Any]]] = None
-
-        for folder_target in candidates:
-            try:
-                raw_msgs = None
-                if hasattr(self.core, "list_messages"):
-                    raw_msgs = self.core.list_messages(folder_target, 100000)
-                else:
-                    raw_msgs = self.core.query(
-                        "message.list",
-                        json.dumps({"folder_id": folder_target, "limit": 100000}),
-                    )
-
-                parsed = json.loads(raw_msgs) if isinstance(raw_msgs, str) else raw_msgs
-                if isinstance(parsed, list) and len(parsed) > 0:
-                    loaded_msgs = parsed
-                    self._current_folder_id = folder_target
-                    break
-            except Exception:
-                continue
-
-        if loaded_msgs is not None:
-            self._merge_incoming_messages(loaded_msgs)
-            self._populate_message_list()
-            self.SetStatusText(f"Doručená pošta: {len(self.messages)} zpráv", 0)
-        else:
-            self._populate_message_list()
-            if not self.messages:
-                self.SetStatusText("Doručená pošta: 0 zpráv", 0)
+        self._list_generation += 1
+        self._trigger_background_list_messages(force=True)
 
     def refresh_accounts_and_state(self) -> None:
         """Reload accounts and message lists after changes in Account Manager."""
@@ -621,7 +822,8 @@ class EasyMailMainWindow(wx.Frame):
         self.tree_folders.SetName("Strom účtů a složek")
         self.tree_folders.SetHelpText("Strom účtů a složek pošty. Pohyb šipkami.")
         self.tree_root = self.tree_folders.AddRoot("Kořen")
-        self.tree_folders.Bind(wx.EVT_TREE_SEL_CHANGED, self.on_folder_selected)
+        self.tree_folders.Bind(wx.EVT_TREE_SEL_CHANGED, self._on_tree_selection_changed)
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy_stop_timers)
 
         # Pane 2: Message list container with search bar (Ctrl+2, Ctrl+E)
         self.panel_messages = wx.Panel(self.splitter_vertical)
@@ -721,63 +923,6 @@ class EasyMailMainWindow(wx.Frame):
 
         self.preview_visible = True
 
-    def _setup_shortcuts(self) -> None:
-        """Register accelerators for Stage 4 actions per §10.1 and §13."""
-        accel_entries = [
-            (wx.ACCEL_CTRL, ord("1"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL, ord("2"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL, ord("3"), wx.NewIdRef()),
-            (wx.ACCEL_NORMAL, wx.WXK_F8, wx.NewIdRef()),
-            (wx.ACCEL_NORMAL, wx.WXK_F5, wx.NewIdRef()),
-            (wx.ACCEL_CTRL, ord("Q"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL, ord("U"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL, ord("E"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL, ord("N"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL, ord("R"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("R"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL, ord("L"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("L"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL, ord("F"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("V"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("Y"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("O"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL | wx.ACCEL_ALT, ord("K"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL, ord("K"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("F"), wx.NewIdRef()),
-            (wx.ACCEL_CTRL | wx.ACCEL_SHIFT, ord("C"), wx.NewIdRef()),
-            (wx.ACCEL_NORMAL, wx.WXK_DELETE, wx.NewIdRef()),
-            (wx.ACCEL_SHIFT, wx.WXK_DELETE, wx.NewIdRef()),
-        ]
-
-        self.Bind(wx.EVT_MENU, lambda _: self.focus_folders(), id=accel_entries[0][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.focus_messages(), id=accel_entries[1][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.focus_preview(), id=accel_entries[2][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.toggle_preview(), id=accel_entries[3][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.on_action("sync.all"), id=accel_entries[4][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.toggle_current_read_state(), id=accel_entries[5][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.toggle_current_read_state(), id=accel_entries[6][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.focus_search(), id=accel_entries[7][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.open_new_composer(), id=accel_entries[8][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.reply_to_selected(reply_all=False), id=accel_entries[9][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.reply_to_selected(reply_all=True), id=accel_entries[10][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[11][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[12][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.forward_selected(), id=accel_entries[13][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=False), id=accel_entries[14][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.move_selected_message(is_copy=True), id=accel_entries[15][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.show_contacts_dialog(), id=accel_entries[16][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.show_shortcuts_manager(), id=accel_entries[17][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.quick_filter(), id=accel_entries[18][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.focus_search(), id=accel_entries[19][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.show_contacts_dialog(), id=accel_entries[20][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=False), id=accel_entries[21][2])
-        self.Bind(wx.EVT_MENU, lambda _: self.delete_selected_message(permanent=True), id=accel_entries[22][2])
-
-        accel_table = wx.AcceleratorTable(
-            [wx.AcceleratorEntry(f, k, i) for f, k, i in accel_entries]
-        )
-        self.SetAcceleratorTable(accel_table)
-
     def _setup_event_timer(self) -> None:
         """Timer to safely poll events from EasyMailCore on the GUI thread (§3.2)."""
         if wx.GetApp() is None:
@@ -805,47 +950,626 @@ class EasyMailMainWindow(wx.Frame):
             self._refresh_pending = False
             self._trigger_background_list_messages()
 
-    def _trigger_background_list_messages(self) -> None:
-        """Fetch messages from database in a background thread, never blocking UI thread."""
-        if not self.core or self._list_worker_running:
+    def _trigger_background_list_messages(self, force: bool = False) -> None:
+        """Load the current folder view from the local database in a background
+        thread; the GUI thread never waits for the database (§3.2, §10.5).
+
+        A newer request (folder switch) wins: results of older requests are dropped.
+        """
+        if not self.core:
+            return
+        if self._view_role == "drafts":
+            self._reload_drafts()
+            return
+        if self._view_role == "outbox":
+            self._reload_outbox()
+            return
+        if self._list_worker_running and not force:
+            self._refresh_pending = True
             return
 
         self._list_worker_running = True
         folder_target = self._current_folder_id or "INBOX"
+        generation = self._list_generation
+
+        view = self._view_snapshot()
+        order_state = self._order_state()
+        known = {self._message_key(m): m for m in list(self.all_messages)}
+
+        def load(limit: int) -> List[Dict[str, Any]]:
+            if hasattr(self.core, "list_messages"):
+                raw_msgs = self.core.list_messages(folder_target, limit)
+            else:
+                raw_msgs = self.core.query("message.list", json.dumps({"folder_id": folder_target, "limit": limit}))
+            parsed = json.loads(raw_msgs) if isinstance(raw_msgs, str) else raw_msgs
+            return parsed if isinstance(parsed, list) else []
+
+        def stale() -> bool:
+            return generation != self._list_generation  # a newer folder view was requested
 
         def _worker() -> None:
+            # Step 1: the newest messages at once (a page costs about a
+            # millisecond even in a folder with 80,000 messages).
+            # Step 2: the whole folder; decoding and ordering tens of thousands
+            # of rows takes seconds and happens here, never on the GUI thread
+            # (§10.5). Work for a folder the user has already left is skipped.
             cached_msgs: List[Dict[str, Any]] = []
+            prepared = None
             try:
-                if hasattr(self.core, "list_messages"):
-                    raw_msgs = self.core.list_messages(folder_target, 100000)
-                else:
-                    raw_msgs = self.core.query("message.list", json.dumps({"folder_id": folder_target, "limit": 100000}))
-                parsed = json.loads(raw_msgs) if isinstance(raw_msgs, str) else raw_msgs
-                if isinstance(parsed, list):
-                    cached_msgs = parsed
+                cached_msgs = load(self.FIRST_PAGE_SIZE)
+                if stale():
+                    cached_msgs = []
+                    return
+                prepared = self._prepare_loaded_view(cached_msgs, view, order_state, known)
+                if len(cached_msgs) < self.FIRST_PAGE_SIZE:
+                    return  # that was the whole folder
+                wx.CallAfter(self._on_background_messages_loaded, cached_msgs, generation, prepared, True)
+                shown = dict(known, **{self._message_key(m): m for m in prepared["rows"]})
+                cached_msgs, prepared = [], None
+                full = load(self.FULL_LIST_LIMIT)
+                if stale():
+                    return
+                prepared = self._prepare_loaded_view(full, view, order_state, shown)
+                cached_msgs = full
             except Exception:
-                pass
-
-            wx.CallAfter(self._on_background_messages_loaded, cached_msgs)
+                prepared = None
+            finally:
+                wx.CallAfter(self._on_background_messages_loaded, cached_msgs, generation, prepared)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_background_messages_loaded(self, incoming: List[Dict[str, Any]]) -> None:
-        """Handle background messages arrival on GUI thread."""
+    def _on_background_messages_loaded(self, incoming: List[Dict[str, Any]], generation: Optional[int] = None,
+                                       prepared: Optional[Dict[str, Any]] = None, partial: bool = False) -> None:
+        """Handle background messages arrival on GUI thread. `partial`: the
+        first page of a large folder; the rest follows from the same worker."""
+        if partial:
+            if generation == self._list_generation and prepared is not None \
+                    and prepared.get("view") == self._view_snapshot():
+                self._apply_loaded_view(prepared)
+                self.SetStatusText(f"{self._view_label()}: zobrazeno {len(self.messages)} nejnovějších zpráv, "
+                                   "načítám ostatní…", 0)
+            return
         try:
-            if incoming:
+            if generation is not None and generation != self._list_generation:
+                return  # result of an older folder view
+            if incoming and prepared is not None and prepared.get("view") == self._view_snapshot():
+                self._apply_loaded_view(prepared)
+                self.SetStatusText(f"{self._view_label()}: {len(self.messages)} zpráv", 0)
+            elif incoming:
                 self._merge_incoming_messages(incoming)
-                self.SetStatusText(f"Počet zpráv: {len(self.messages)}", 0)
+                self.SetStatusText(f"{self._view_label()}: {len(self.messages)} zpráv", 0)
             elif not self.accounts:
                 self.messages = []
                 self.all_messages = []
                 self._populate_message_list()
                 self.SetStatusText("Žádné účty", 0)
+            else:
+                self._populate_message_list()
+                self.SetStatusText(f"{self._view_label()}: {len(self.messages)} zpráv", 0)
+            if self._view_role == "sent" and not self.messages:
+                self.txt_preview_headers.SetLabel(self._sent_folder_explanation(self._view_account_id))
         finally:
             self._list_worker_running = False
             if self._refresh_pending:
                 self._refresh_pending = False
                 self._trigger_background_list_messages()
+
+    def _sent_folder_explanation(self, account_id: Optional[str]) -> str:
+        """Why the Sent view of an account is empty, in Czech (announced to screen readers)."""
+        info = self.sent_folder_info.get(str(account_id or ""))
+        err = getattr(self, "last_sync_error", None)
+        if err and (not err.get("account_id") or err.get("account_id") == str(account_id or "")):
+            return (
+                "Poslední synchronizace se nezdařila, Odeslaná pošta proto nemusí být aktuální. "
+                f"Kód chyby: {err.get('code')} {err.get('message_key')}".strip()
+            )
+        if not info:
+            return "Odeslaná pošta zatím nebyla synchronizována. Spusťte synchronizaci (F5) a chvíli počkejte."
+        if info.get("found"):
+            return f"Odeslaná pošta se synchronizuje ze složky {info.get('sent_folder')} na serveru."
+        names = ", ".join(str(n) for n in (info.get("folders") or [])) or "žádné"
+        return (
+            "Na serveru nebyla nalezena složka odeslané pošty. "
+            f"Složky na serveru: {names}. Pošlete prosím tento seznam vývojáři."
+        )
+
+    def _view_label(self) -> str:
+        if self._view_role == "folder":
+            return folder_label(getattr(self, "_view_folder", None) or {})
+        return {"sent": "Odeslaná pošta", "drafts": "Koncepty", "outbox": "K odeslání"}.get(
+            self._view_role, "Doručená pošta"
+        )
+
+    def server_folder_for_node(self, account_id: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Folder record (from the last sync) behind a tree node."""
+        if data.get("role") in ("trash", "junk"):
+            return self._special_folder(account_id, "\\Trash" if data["role"] == "trash" else "\\Junk")
+        remote = data.get("remote_name")
+        return next((f for f in self._list_account_folders(account_id) if f.get("remote_name") == remote), None)
+
+    def _show_empty_view(self, text: str) -> None:
+        self._view_role = "unsynced"
+        self._view_folder = None
+        self._list_generation += 1
+        self.all_messages = []
+        self.messages = []
+        self.list_messages.set_items([])
+        self.txt_preview.Clear()
+        self._update_preview_attachments([])
+        self.txt_preview_headers.SetLabel(text)
+        self.SetStatusText(text, 0)
+
+    def show_server_folder_view(self, account_id: str, folder: Dict[str, Any]) -> None:
+        """Trash, Junk or a custom folder: stored messages at once, then the
+        folder's new headers are fetched from the server (on demand, §6.1)."""
+        if folder.get("selectable") is False:
+            self._show_empty_view(f"Složka {folder_label(folder)} na serveru neobsahuje zprávy, jen podsložky. "
+                                  "Rozbalte ji šipkou doprava.")
+            return
+        self._view_role = "folder"
+        self._view_account_id = account_id
+        self._view_folder = folder
+        self._current_folder_id = str(folder.get("id") or "")
+        self._list_generation += 1
+        self._search_generation += 1
+        self.all_messages = []
+        self.messages = []
+        self._populate_message_list()
+        self.SetStatusText(f"{self._view_label()}: načítám…", 0)
+        self._trigger_background_list_messages(force=True)
+        self.sync_open_folder()
+
+    def sync_open_folder(self) -> bool:
+        """Fetch new headers of the open folder at once (on demand): Trash,
+        Junk, custom folders, and Sent. Sent is also part of every sync, but
+        only after the whole inbox, which can take long for a large mailbox.
+        Returns whether a sync was started."""
+        if not self.core or self._core_offline():
+            return False
+        if self._view_role == "sent" and self._view_account_id:
+            params = {"account_id": self._view_account_id, "role": "sent"}  # the core finds the folder
+        elif self._view_role == "folder" and self._view_folder:
+            params = {"account_id": self._view_account_id, "folder": self._view_folder.get("remote_name")}
+        else:
+            return False
+        try:
+            self.core.execute("sync.folder", json.dumps(params))
+            return True
+        except Exception as e:
+            self.SetStatusText(f"Složku se nepodařilo synchronizovat ({getattr(e, 'code', e)}).", 0)
+            return False
+
+    def view_folder_special_use(self) -> str:
+        folder = getattr(self, "_view_folder", None) if self._view_role == "folder" else None
+        return str((folder or {}).get("special_use") or "").lower()
+
+    def show_folder_view(self, role: str, account_id: Optional[str] = None) -> None:
+        """Switch the message list to a folder view and load it in the background."""
+        self._view_role = role
+        self._view_account_id = account_id if role == "sent" else None
+        self._current_folder_id = f"{account_id}:SENT" if role == "sent" else "INBOX"
+        self._list_generation += 1
+        self._search_generation += 1
+        self.all_messages = []
+        self.messages = []
+        self._populate_message_list()
+        self.SetStatusText(f"{self._view_label()}: načítám…", 0)
+        self._trigger_background_list_messages(force=True)
+        if role == "sent":
+            self.sync_open_folder()
+
+    # --- Drafts folder (§12, §29 step 7) -------------------------------------
+
+    @staticmethod
+    def draft_list_item(draft: Dict[str, Any], queued_state: Optional[str] = None) -> Dict[str, Any]:
+        """Message-list row for a locally stored draft; the draft itself rides along.
+
+        `queued_state` is the outbox state of a message already sent from this
+        draft (the draft is kept until the server confirms it, §7.1).
+        """
+        recipients = ", ".join(str(r) for r in (draft.get("to") or []) if r)
+        status = "Koncept"
+        if queued_state:
+            status = f"Koncept, zpráva: {OUTBOX_STATE_LABELS.get(queued_state, queued_state).lower()}"
+        return {
+            "id": f"draft:{draft.get('id')}",
+            "status": status,
+            "queued_state": queued_state,
+            "sender": f"Komu: {recipients}" if recipients else "Komu: (bez příjemce)",
+            "subject": draft.get("subject") or "(bez předmětu)",
+            "date": format_local_timestamp(draft.get("updated_at") or ""),
+            "size": "",
+            "body": draft.get("body") or "",
+            "draft": draft,
+        }
+
+    def show_drafts_view(self, account_id: Optional[str] = None) -> None:
+        """List the account's drafts from the encrypted database."""
+        self._view_role = "drafts"
+        self._view_account_id = account_id
+        self._current_folder_id = None
+        self._current_selected_msg_id = None
+        self._list_generation += 1
+        self._search_generation += 1
+        self.all_messages = []
+        self.messages = []
+        self.list_messages.set_items([])
+        self.txt_preview.Clear()
+        self._update_preview_attachments([])
+        self.SetStatusText("Koncepty: načítám…", 0)
+        self._reload_drafts()
+
+    def _reload_drafts(self) -> None:
+        if not self.core:
+            self._on_drafts_loaded([], self._list_generation, "Koncepty nejsou dostupné: jádro aplikace neběží.")
+            return
+        generation = self._list_generation
+        params = {"account_id": self._view_account_id} if self._view_account_id else {}
+
+        def _worker() -> None:
+            drafts: List[Dict[str, Any]] = []
+            queued: Dict[str, str] = {}
+            error: Optional[str] = None
+            try:
+                parsed = json.loads(self.core.query("draft.list", json.dumps(params)))
+                drafts = parsed if isinstance(parsed, list) else []
+                for item in self._query_outbox(self._view_account_id):
+                    if item.get("draft_id") and item.get("status") in OUTBOX_ACTIVE_STATES:
+                        queued[str(item["draft_id"])] = str(item["status"])
+            except Exception as e:
+                error = f"Koncepty se nepodařilo načíst: {e}"
+            wx.CallAfter(self._on_drafts_loaded, drafts, generation, error, queued)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_drafts_loaded(
+        self,
+        drafts: List[Dict[str, Any]],
+        generation: int,
+        error: Optional[str] = None,
+        queued: Optional[Dict[str, str]] = None,
+    ) -> None:
+        if generation != self._list_generation or self._view_role != "drafts":
+            return  # the user has moved to another folder meanwhile
+        queued = queued or {}
+        items = [self.draft_list_item(d, queued.get(str(d.get("id")))) for d in drafts if isinstance(d, dict)]
+        self.all_messages = items
+        self.messages = list(items)
+        self._populate_message_list()
+        if error:
+            summary = error
+        elif items:
+            summary = "Koncepty: " + czech_count(len(items), "koncept", "koncepty", "konceptů") + ". Enter koncept otevře."
+        else:
+            summary = "Žádné koncepty."
+        if error or not items:
+            self.txt_preview_headers.SetLabel(summary)
+        self.SetStatusText(summary, 0)
+
+    def open_selected_draft(self, msg: Dict[str, Any]) -> None:
+        draft = msg.get("draft")
+        if not isinstance(draft, dict):
+            return
+        state = msg.get("queued_state")
+        if state:
+            # Sending this draft again could deliver the message twice.
+            answer = self._ask_choice(
+                f"Zpráva z tohoto konceptu už byla zařazena k odeslání (stav: "
+                f"{OUTBOX_STATE_LABELS.get(state, state).lower()}). Pokud ji odešlete znovu, "
+                "příjemci ji mohou dostat dvakrát.\n\nOtevřít koncept přesto?",
+                "Koncept již odeslané zprávy",
+                ["Otevřít koncept", "Neotevírat"],
+                warning=True,
+            )
+            if answer != "yes":
+                return
+        self.open_new_composer(initial_draft=draft, title="Koncept")
+
+    def delete_selected_draft(self, msg: Dict[str, Any]) -> None:
+        """Delete a local draft after confirmation (it never existed on the server)."""
+        draft = msg.get("draft") or {}
+        subject = draft.get("subject") or "(bez předmětu)"
+        answer = wx.MessageBox(
+            f"Opravdu smazat koncept „{subject}“? Tuto akci nelze vrátit.",
+            "Smazat koncept",
+            wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+            self,
+        )
+        if answer != wx.YES or not self.core:
+            return
+        try:
+            self.core.execute("composer.delete_draft", json.dumps({"draft_id": draft.get("id")}))
+        except Exception as e:
+            wx.MessageBox(f"Koncept se nepodařilo smazat:\n{e}", "Smazat koncept", wx.OK | wx.ICON_ERROR, self)
+            return
+        self.SetStatusText(f"Koncept „{subject}“ byl smazán.", 0)
+        self._reload_drafts()
+
+    # --- Outbox: queued, failed and ambiguous outgoing messages (§7.1, §7.2) --
+
+    @staticmethod
+    def outbox_list_item(item: Dict[str, Any]) -> Dict[str, Any]:
+        recipients = ", ".join(str(r) for r in (item.get("recipients") or []) if r)
+        state = str(item.get("status") or "")
+        return {
+            "id": f"outbox:{item.get('id')}",
+            "status": OUTBOX_STATE_LABELS.get(state, state),
+            "sender": f"Komu: {recipients}" if recipients else "Komu: (bez příjemce)",
+            "subject": item.get("subject") or "(bez předmětu)",
+            "date": format_local_timestamp(item.get("created_at") or ""),
+            "size": "",
+            "outbox": item,
+        }
+
+    def show_outbox_view(self, account_id: Optional[str] = None) -> None:
+        self._view_role = "outbox"
+        self._view_account_id = account_id
+        self._current_folder_id = None
+        self._current_selected_msg_id = None
+        self._list_generation += 1
+        self._search_generation += 1
+        self.all_messages = []
+        self.messages = []
+        self.list_messages.set_items([])
+        self.txt_preview.Clear()
+        self._update_preview_attachments([])
+        self.SetStatusText("K odeslání: načítám…", 0)
+        self._reload_outbox()
+
+    def _query_outbox(self, account_id: Optional[str]) -> List[Dict[str, Any]]:
+        params = {"account_id": account_id} if account_id else {}
+        parsed = json.loads(self.core.query("outbox.list", json.dumps(params)))
+        return parsed if isinstance(parsed, list) else []
+
+    def _reload_outbox(self) -> None:
+        if not self.core:
+            return
+        generation = self._list_generation
+        account_id = self._view_account_id
+
+        def _worker() -> None:
+            items: List[Dict[str, Any]] = []
+            error: Optional[str] = None
+            try:
+                items = self._query_outbox(account_id)
+            except Exception as e:
+                error = f"Frontu k odeslání se nepodařilo načíst: {e}"
+            wx.CallAfter(self._on_outbox_loaded, items, generation, error)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_outbox_loaded(self, items: List[Dict[str, Any]], generation: int, error: Optional[str] = None) -> None:
+        if generation != self._list_generation or self._view_role != "outbox":
+            return
+        # Newest first, like the other folders.
+        rows = [self.outbox_list_item(i) for i in reversed(items) if isinstance(i, dict)]
+        self.all_messages = rows
+        self.messages = list(rows)
+        self._populate_message_list()
+        if error:
+            summary = error
+        elif rows:
+            summary = "K odeslání: " + czech_count(len(rows), "zpráva", "zprávy", "zpráv") + ". Enter otevře možnosti."
+        else:
+            summary = "Ve frontě k odeslání nejsou žádné zprávy."
+        if error or not rows:
+            self.txt_preview_headers.SetLabel(summary)
+        self.SetStatusText(summary, 0)
+
+    def _ask_choice(self, message: str, title: str, labels: List[str], warning: bool = False) -> str:
+        """Modal choice with 2 or 3 labelled buttons; returns "yes", "no" or "cancel"."""
+        style = (wx.YES_NO | wx.CANCEL if len(labels) == 3 else wx.YES_NO) | wx.NO_DEFAULT
+        style |= wx.ICON_WARNING if warning else wx.ICON_QUESTION
+        dlg = wx.MessageDialog(self, message, title, style)
+        try:
+            if len(labels) == 3:
+                dlg.SetYesNoCancelLabels(*labels)
+            else:
+                dlg.SetYesNoLabels(*labels)
+            result = dlg.ShowModal()
+        finally:
+            dlg.Destroy()
+        return {wx.ID_YES: "yes", wx.ID_NO: "no"}.get(result, "cancel")
+
+    def _pick(self, message: str, title: str, options: List[str]) -> Optional[int]:
+        """Choose one of several actions; Escape / Cancel chooses none."""
+        dlg = wx.SingleChoiceDialog(self, message, title, options)
+        try:
+            return dlg.GetSelection() if dlg.ShowModal() == wx.ID_OK else None
+        finally:
+            dlg.Destroy()
+
+    def check_outbox_in_sent(self, outbox_id: str, subject: str) -> None:
+        """Look for the message in Sent (§7.1). Found → sent; not found → unchanged."""
+        if not self.core or not hasattr(self.core, "check_outbox_in_sent"):
+            return
+        self.SetStatusText(f"Hledám zprávu „{subject}“ ve složce Odeslaná pošta…", 0)
+
+        def done(raw: Any, error: Optional[Exception]) -> None:
+            if error is not None:
+                key = getattr(error, "message_key", "")
+                text = {"folder.sent_unknown": "Složka Odeslaná pošta tohoto účtu není známá; spusťte synchronizaci (F5).",
+                        "message.no_message_id": "Zpráva nemá identifikátor Message-ID, podle kterého by šla najít."}.get(
+                    key, remote_error_text(error))
+                self.SetStatusText(text, 0)
+                return
+            if json.loads(raw).get("found"):
+                self.SetStatusText(f"Zpráva „{subject}“ je ve složce Odeslaná pošta: server ji přijal. "
+                                   "Je označena jako odeslaná.", 0)
+            else:
+                text = (f"Zpráva „{subject}“ ve složce Odeslaná pošta nalezena nebyla. To ještě neznamená, že nebyla "
+                        "doručena: ne každý server ukládá odeslanou poštu. Stav zůstává nejistý.")
+                self.SetStatusText(text, 0)
+                wx.MessageBox(text, "Nejisté doručení", wx.OK | wx.ICON_INFORMATION, self)
+            if self._view_role == "outbox":
+                self._reload_outbox()
+
+        self._in_background(lambda: self.core.check_outbox_in_sent(outbox_id), done)
+
+    def _outbox_command(self, command: str, params: Dict[str, Any], failure: str) -> bool:
+        try:
+            self.core.execute(command, json.dumps(params))
+            return True
+        except Exception as e:
+            wx.MessageBox(f"{failure}\n{e}", "Fronta k odeslání", wx.OK | wx.ICON_ERROR, self)
+            return False
+
+    def handle_outbox_item(self, item: Dict[str, Any]) -> None:
+        """Offer the actions that are safe in the item's state (§7.1, §7.2)."""
+        if not self.core:
+            return
+        state = str(item.get("status") or "")
+        oid = item.get("id")
+        subject = item.get("subject") or "(bez předmětu)"
+        text = f"Zpráva „{subject}“: {OUTBOX_STATE_LABELS.get(state, state)}.\n\n{outbox_state_explanation(item)}"
+        title = "Zpráva k odeslání"
+
+        if state == "QUEUED":
+            if self._ask_choice(text, title, ["Zrušit odeslání", "Zavřít"]) == "yes":
+                self.cancel_outbox_message(str(oid), subject)
+        elif state == "SENDING":
+            wx.MessageBox(text, title, wx.OK | wx.ICON_INFORMATION, self)
+        elif state in ("FAILED_RETRYABLE", "FAILED_PERMANENT"):
+            choice = self._ask_choice(text, title, ["Zkusit odeslat znovu", "Odebrat z fronty", "Zavřít"])
+            if choice == "yes":
+                if self._outbox_command("outbox.retry", {"outbox_id": oid}, "Zprávu nelze znovu odeslat."):
+                    self.SetStatusText(f"Zpráva „{subject}“ se znovu odesílá.", 0)
+            elif choice == "no":
+                self._discard_outbox_item(oid, subject)
+        elif state == "DELIVERY_UNKNOWN":
+            options = ["Zkontrolovat ve složce Odeslaná pošta", "Odeslat znovu…", "Odebrat z fronty"]
+            picked = self._pick(text, title, options)
+            if picked == 0:
+                self.check_outbox_in_sent(str(oid), subject)
+                return
+            choice = {1: "yes", 2: "no"}.get(picked, "cancel")
+            if choice == "yes":
+                confirm = self._ask_choice(
+                    "Server mohl zprávu už přijmout. Pokud ji odešlete znovu, příjemci ji mohou dostat dvakrát.\n\n"
+                    "Opravdu odeslat znovu?",
+                    "Možné dvojí doručení",
+                    ["Odeslat znovu", "Neodesílat"],
+                    warning=True,
+                )
+                if confirm == "yes" and self._outbox_command(
+                    "outbox.retry",
+                    {"outbox_id": oid, "confirm_possible_duplicate": True},
+                    "Zprávu nelze znovu odeslat.",
+                ):
+                    self.SetStatusText(f"Zpráva „{subject}“ se znovu odesílá na vaši žádost.", 0)
+            elif choice == "no":
+                self._discard_outbox_item(oid, subject)
+        else:  # SENT, CANCELLED
+            if self._ask_choice(text, title, ["Odebrat ze seznamu", "Zavřít"]) == "yes":
+                self._discard_outbox_item(oid, subject)
+        if self._view_role == "outbox":
+            self._reload_outbox()
+
+    def _discard_outbox_item(self, oid: Any, subject: str) -> None:
+        if self._outbox_command("outbox.discard", {"outbox_id": oid}, "Zprávu nelze odebrat z fronty."):
+            self.SetStatusText(f"Zpráva „{subject}“ byla odebrána z fronty. Případný koncept zůstal v Konceptech.", 0)
+
+    def cancel_outbox_message(self, outbox_id: str, subject: str = "") -> bool:
+        """Undo-send (§7.2): succeeds only before transmission starts."""
+        label = f"„{subject}“ " if subject else ""
+        try:
+            self.core.execute("outbox.cancel_send", json.dumps({"outbox_id": outbox_id}))
+        except Exception:
+            msg = (f"Zprávu {label}už nelze zrušit: odesílání začalo nebo skončilo. "
+                   "Server ji mohl přijmout; stav najdete ve složce K odeslání.")
+            self.SetStatusText(msg, 0)
+            wx.MessageBox(msg, "Zrušit odeslání", wx.OK | wx.ICON_WARNING, self)
+            return False
+        if self._last_enqueued and self._last_enqueued[0] == outbox_id:
+            self._last_enqueued = None
+        self.SetStatusText(f"Odeslání zprávy {label}zrušeno. Zpráva nebyla odeslána; text zůstal v Konceptech.", 0)
+        return True
+
+    def undo_last_send(self) -> None:
+        if not self.core or not self._last_enqueued:
+            self.SetStatusText("Není žádná zpráva, jejíž odeslání by šlo zrušit.", 0)
+            return
+        outbox_id, subject = self._last_enqueued
+        self.cancel_outbox_message(outbox_id, subject)
+
+    def on_message_enqueued(self, outbox_id: str, subject: str, delay_seconds: int) -> None:
+        """Called by the composer once the message is safely stored in the outbox."""
+        self._last_enqueued = (outbox_id, subject)
+        label = subject or "(bez předmětu)"
+        self._outbox_subjects[outbox_id] = label
+        if delay_seconds > 0:
+            msg = (f"Zpráva „{label}“ je ve frontě a odešle se za {delay_seconds} s. "
+                   "Odeslání zrušíte příkazem Zpráva, Zrušit odeslání.")
+        else:
+            msg = f"Zpráva „{label}“ je ve frontě a odesílá se."
+        self.SetStatusText(msg, 0)
+        if self._view_role == "outbox":
+            self._reload_outbox()
+
+    def send_pending_outbox(self) -> None:
+        """Ctrl+M: send queued messages whose undo-send window is over, and due retries."""
+        if not self.core:
+            self.SetStatusText("Frontu nelze odeslat: jádro aplikace neběží.", 0)
+            return
+        if self._outbox_command("outbox.send_pending", {}, "Frontu k odeslání se nepodařilo odeslat."):
+            self.SetStatusText("Odesílám zprávy čekající ve frontě…", 0)
+
+    def on_rule_applied(self, payload: Dict[str, Any]) -> None:
+        """A rule action finished on the server; the list follows only on success (§14)."""
+        msg_id = str(payload.get("message_id") or "")
+        msg = next((m for m in self.all_messages if str(m.get("id")) == msg_id), None)
+        label = f"„{clean_header_text(msg.get('subject', ''))}“ " if msg else ""
+        if not payload.get("ok"):
+            self.SetStatusText(f"Pravidlo se u zprávy {label}nepodařilo provést ({payload.get('code') or 'chyba'}).", 0)
+            return
+        action = payload.get("action")
+        if action == "move":
+            self._remove_message_from_list_and_refocus(msg_id)
+            self.SetStatusText(f"Pravidlo přesunulo zprávu {label}do jiné složky.", 0)
+        elif msg is not None:
+            if action == "mark_read":
+                msg["status"], msg["is_read"] = "Přečteno", True
+            elif action == "star":
+                msg["is_flagged"] = True
+            self.list_messages.Refresh()
+            self.SetStatusText(f"Pravidlo upravilo zprávu {label.strip()}.", 0)
+
+    def on_outbox_event(self, event_type: str, payload: Dict[str, Any]) -> None:
+        """Announce outbox progress; ambiguous and failed sends are critical (§11.3)."""
+        oid = str(payload.get("outbox_id") or "")
+        status = str(payload.get("status") or "")
+        subject = self._outbox_subjects.get(oid, "")
+        if self._last_enqueued and self._last_enqueued[0] == oid and status != "QUEUED":
+            self._last_enqueued = None  # transmission started or ended: undo is no longer possible
+        label = f"„{subject}“ " if subject else ""
+
+        if event_type == "outbox.sent":
+            self.SetStatusText(f"Zpráva {label}byla odeslána.", 0)
+        elif event_type == "outbox.sending":
+            self.SetStatusText(f"Odesílám zprávu {label}…", 0)
+        elif event_type == "outbox.send_pending":
+            count = int(payload.get("count") or 0)
+            self.SetStatusText(
+                "Odesílám " + czech_count(count, "zprávu", "zprávy", "zpráv") + " z fronty." if count
+                else "Ve frontě nejsou žádné zprávy připravené k odeslání.", 0)
+        elif event_type == "outbox.failed" and status == "FAILED_RETRYABLE":
+            self.SetStatusText(f"Odeslání zprávy {label}se dočasně nezdařilo; zkusí se znovu automaticky.", 0)
+        elif event_type in ("outbox.failed", "outbox.delivery_unknown"):
+            if status == "DELIVERY_UNKNOWN" or event_type == "outbox.delivery_unknown":
+                msg = (f"Nejisté doručení zprávy {label}: server ji mohl přijmout, i když to nepotvrdil. "
+                       "Aplikace ji znovu neodešle sama. Zkontrolujte složku Odeslaná pošta; "
+                       "možnosti najdete ve složce K odeslání.")
+            else:
+                msg = (f"Zprávu {label}se nepodařilo odeslat. Podrobnosti a možnost znovu odeslat "
+                       "najdete ve složce K odeslání.")
+            self.SetStatusText(msg, 0)
+            # Data-loss-relevant state: allowed to interrupt (§11.3).
+            wx.MessageBox(msg, "Odesílání zprávy", wx.OK | wx.ICON_WARNING, self)
+
+        if self._view_role == "outbox":
+            self._reload_outbox()
+        elif self._view_role == "drafts" and event_type == "outbox.sent":
+            self._reload_drafts()  # the sent message's draft is gone
 
     def on_poll_events(self, _event: wx.TimerEvent) -> None:
         """Poll backend events and dispatch UI updates on GUI thread."""
@@ -880,6 +1604,9 @@ class EasyMailMainWindow(wx.Frame):
         except Exception:
             payload = {}
 
+        self.event_log.record(event_type, payload if isinstance(payload, dict) else {},
+                              getattr(evt, "account_id", None))
+
         request_id = getattr(evt, "request_id", None)
         listener = getattr(self, "_request_listeners", {}).get(request_id) if request_id else None
         if listener is not None:
@@ -887,6 +1614,82 @@ class EasyMailMainWindow(wx.Frame):
                 listener(event_type, payload if isinstance(payload, dict) else {})
             except Exception:
                 pass
+            return
+
+        if event_type in ("draft.saved", "draft.deleted"):
+            if self._view_role == "drafts":
+                self._reload_drafts()
+            return
+
+        if event_type == "flags.pending_applied":
+            applied, failed = int(payload.get("applied") or 0), int(payload.get("failed") or 0)
+            text = f"Na server bylo odesláno {applied} změn stavu zpráv provedených offline."
+            if failed:
+                text += f" {failed} změn server nepřijal (zpráva už možná neexistuje)."
+            if payload.get("remaining"):
+                text += f" Čeká ještě {payload['remaining']} změn."
+            for m in self.all_messages:
+                m.pop("pending_flags", None)
+            self.list_messages.Refresh()
+            self.SetStatusText(text, 0)
+            return
+
+        if event_type == "folders.renamed":
+            self.on_folders_renamed(payload if isinstance(payload, dict) else {})
+            return
+
+        if event_type == "folders.removed":
+            self.on_folders_removed(payload if isinstance(payload, dict) else {})
+            return
+
+        if event_type == "folders.updated":
+            # Folders created or found on the server appear without a restart (§10.2).
+            account_id = str(payload.get("account_id") or getattr(evt, "account_id", "") or "")
+            if account_id:
+                self.add_server_folders_to_tree(account_id)
+            return
+
+        if event_type == "rule.target_missing":
+            names = ", ".join(f"„{r.get('name')}“" for r in payload.get("rules") or [] if isinstance(r, dict))
+            self.SetStatusText(f"Pravidlo {names} se neprovedlo: jeho cílová složka už neexistuje. "
+                               "Zvolte novou v Nástroje, Pravidla a filtry.", 0)
+            return
+
+        if event_type == "rule.applied":
+            self.on_rule_applied(payload if isinstance(payload, dict) else {})
+            return
+
+        if event_type.startswith("outbox."):
+            self.on_outbox_event(event_type, payload if isinstance(payload, dict) else {})
+            return
+
+        if event_type in ("folder.sent_found", "folder.sent_not_found"):
+            account_id = str(payload.get("account_id") or getattr(evt, "account_id", "") or "")
+            self.sent_folder_info[account_id] = dict(payload, found=(event_type == "folder.sent_found"))
+            if event_type == "folder.sent_not_found":
+                self.SetStatusText(self._sent_folder_explanation(account_id), 0)
+            if self._view_role == "sent" and self._view_account_id == account_id and not self.messages:
+                self.txt_preview_headers.SetLabel(self._sent_folder_explanation(account_id))
+            return
+
+        if event_type == "folder.sync_failed":
+            # Never swallow a failed sync silently (§6.3 "failed" state).
+            account_id = str(payload.get("account_id") or getattr(evt, "account_id", "") or "")
+            code = payload.get("code") or "INTERNAL_ERROR"
+            key = payload.get("message_key") or ""
+            self.last_sync_error = {"account_id": account_id, "code": code, "message_key": key}
+            self.SetStatusText(f"Synchronizace se nezdařila (kód chyby: {code} {key}).".replace(" )", ")"), 0)
+            if self._view_role == "sent" and not self.messages:
+                self.txt_preview_headers.SetLabel(self._sent_folder_explanation(self._view_account_id))
+            return
+
+        if event_type == "sync.completed":
+            if getattr(self, "last_sync_error", None):
+                return  # keep the error visible
+            parts = [f"Synchronizace dokončena. {self._view_label()}: {len(self.messages)} zpráv."]
+            if self._view_role == "sent":
+                parts.append(self._sent_folder_explanation(self._view_account_id))
+            self.SetStatusText(" ".join(parts), 0)
             return
 
         if event_type == "account.reauth_required":
@@ -910,7 +1713,7 @@ class EasyMailMainWindow(wx.Frame):
 
             inbox_msgs = payload.get("messages", [])
             if inbox_msgs:
-                self._merge_incoming_messages(inbox_msgs)
+                self._merge_incoming_messages(inbox_msgs, payload.get("id") or getattr(evt, "account_id", None))
                 msg_count = len(self.messages)
                 self.SetStatusText(f"Počet zpráv: {msg_count}", 0)
             else:
@@ -931,12 +1734,17 @@ class EasyMailMainWindow(wx.Frame):
         elif event_type == "folder.synced":
             synced_msgs = payload.get("messages", [])
             has_more = payload.get("has_more", False)
+            before = {str(m.get("id")) for m in self.all_messages}
             if synced_msgs:
-                self._merge_incoming_messages(synced_msgs)
+                self._merge_incoming_messages(
+                    synced_msgs, payload.get("account_id") or getattr(evt, "account_id", None)
+                )
+                self.prefetch_new_bodies([m for m in self.all_messages if str(m.get("id")) not in before])
 
             msg_count = len(self.messages)
             if has_more:
-                self.SetStatusText(f"Synchronizuji poštu... Počet zpráv: {msg_count}", 0)
+                if self.settings.get("accessibility.announce_progress"):
+                    self.SetStatusText(f"Synchronizuji poštu... Počet zpráv: {msg_count}", 0)
             else:
                 self.SetStatusText(f"Synchronizace dokončena. Počet zpráv: {msg_count}", 0)
 
@@ -948,28 +1756,9 @@ class EasyMailMainWindow(wx.Frame):
             count = payload.get("imported_count", 0)
             self.SetStatusText(f"Importováno {count} zpráv z MBOX", 0)
 
-        elif event_type == "message.moved":
-            msg_id = payload.get("message_id")
-            target = payload.get("target_folder", "")
-            self.SetStatusText(f"Zpráva byla přesunuta do složky '{target}'", 0)
-            self._remove_message_from_list_and_refocus(msg_id)
-
-        elif event_type == "message.copied":
-            target = payload.get("target_folder", "")
-            self.SetStatusText(f"Zpráva byla zkopírována do složky '{target}'", 0)
-
-        elif event_type == "message.moved_to_trash":
-            msg_id = payload.get("message_id")
-            self.SetStatusText("Zpráva byla přesunuta do koše", 0)
-            self._remove_message_from_list_and_refocus(msg_id)
-
-        elif event_type == "message.deleted_permanent":
-            msg_id = payload.get("message_id")
-            self.SetStatusText("Zpráva byla trvale smazána", 0)
-            self._remove_message_from_list_and_refocus(msg_id)
-
         elif event_type == "message.body_loaded":
             msg_id = payload.get("message_id", "")
+            self._body_requests_in_flight.discard(str(msg_id))
             text_body = clean_display_text(payload.get("text_body", ""))
             attachments = payload.get("attachments", [])
 
@@ -996,6 +1785,7 @@ class EasyMailMainWindow(wx.Frame):
 
         elif event_type == "message.body_failed":
             msg_id = payload.get("message_id", "")
+            self._body_requests_in_flight.discard(str(msg_id))
             err_msg = payload.get("error", "Chyba při stahování textu zprávy.")
             idx = self.list_messages.GetFirstSelected()
             if 0 <= idx < len(self.messages):
@@ -1042,61 +1832,184 @@ class EasyMailMainWindow(wx.Frame):
         display = account_data.get("display_name") or account_data.get("email_address", "Účet")
         acct_node = self.tree_folders.AppendItem(self.tree_root, display)
 
-        self.tree_folders.AppendItem(acct_node, "Doručená pošta")
-        self.tree_folders.AppendItem(acct_node, "Odeslaná pošta")
-        self.tree_folders.AppendItem(acct_node, "Koncepty")
-        self.tree_folders.AppendItem(acct_node, "Koš")
-        self.tree_folders.AppendItem(acct_node, "Nevyžádaná pošta (Spam)")
+        acct_key = str(account_data.get("id") or "")
+        self.tree_folders.SetItemData(acct_node, {"account_id": acct_key, "role": "inbox"})
+        for label, role in (
+            ("Doručená pošta", "inbox"),
+            ("Odeslaná pošta", "sent"),
+            ("Koncepty", "drafts"),
+            ("K odeslání", "outbox"),
+            ("Koš", "trash"),
+            ("Nevyžádaná pošta (Spam)", "junk"),
+        ):
+            node = self.tree_folders.AppendItem(acct_node, label)
+            self.tree_folders.SetItemData(node, {"account_id": acct_key, "role": role})
 
+        self.add_server_folders_to_tree(acct_key)
         self.tree_folders.Expand(acct_node)
         return acct_node
 
-    def _merge_incoming_messages(self, incoming: List[Dict[str, Any]]) -> int:
-        """Merge incoming sync messages and return number of newly added messages."""
-        if not incoming:
-            return 0
+    @staticmethod
+    def message_role(item: Dict[str, Any]) -> str:
+        """Folder role of a message: from the sync header or from its id
+        (`acc:…:INBOX|SENT|M<hex>:uid`)."""
+        role = item.get("folder_role")
+        if role in ("inbox", "sent", "folder"):
+            return role
+        key = id_folder_key(str(item.get("id") or ""))
+        if key == "SENT":
+            return "sent"
+        return "folder" if key.startswith("M") and key != "M" else "inbox"
 
+    def _view_snapshot(self) -> tuple:
+        """(role, account, folder) of the open view; plain values, safe to read from a worker."""
+        folder = getattr(self, "_view_folder", None) or {}
+        return (self._view_role, str(self._view_account_id or ""), str(folder.get("remote_name") or ""))
+
+    def _order_state(self) -> tuple:
+        if not hasattr(self, "_sort_key"):
+            self._init_view_state()
+        return (self._sort_key, self._sort_descending, self._filter, self._threads)
+
+    @staticmethod
+    def _message_key(m: Dict[str, Any]) -> str:
+        return str(m.get("id") or m.get("uid") or "")
+
+    def _matches_view(self, item: Dict[str, Any], view: Optional[tuple] = None) -> bool:
+        role, account, folder = view or self._view_snapshot()
+        if self.message_role(item) != role:
+            return False
+        if role == "sent":
+            return str(item.get("account_id") or "") == account
+        if role == "folder":
+            return str(item.get("account_id") or "") == account and str(item.get("folder") or "") == folder
+        return True
+
+    def _prepare_messages(self, incoming: List[Dict[str, Any]], account_id: Optional[str] = None,
+                          view: Optional[tuple] = None) -> List[Dict[str, Any]]:
+        """Rows of the view from stored or synced headers: local ids, decoded
+        header texts. Pure (no wx), so it can run on a worker thread."""
+        view = view or self._view_snapshot()
         cleaned_incoming = []
         for m in incoming:
             item = dict(m)
+            if account_id and not item.get("account_id"):
+                item["account_id"] = account_id
             uid_val = item.get("uid")
-            if not item.get("id") and uid_val is not None:
-                item["id"] = str(uid_val)
+            role = self.message_role(item)
+            if uid_val is not None and (not item.get("id") or str(item.get("id")).isdigit()):
+                acct = item.get("account_id")
+                key = {"sent": "SENT", "folder": folder_message_key(str(item.get("folder") or ""))}.get(role, "INBOX")
+                item["id"] = f"{acct}:{key}:{uid_val}" if acct else str(uid_val)
+            item["folder_role"] = role
+            if not self._matches_view(item, view):
+                continue
             item["subject"] = clean_header_text(item.get("subject", ""))
-            item["sender"] = clean_header_text(item.get("sender", ""))
+            if role == "sent":
+                to = clean_header_text(item.get("recipients", "")) or "(bez příjemce)"
+                item["sender"] = to if str(to).startswith("Komu:") else f"Komu: {to}"
+            else:
+                item["sender"] = clean_header_text(item.get("sender", ""))
             item["date"] = clean_header_text(item.get("date", ""))
+            message_timestamp(item)  # computed once, cached on the row
             cleaned_incoming.append(item)
+        return cleaned_incoming
 
-        existing_ids = {str(m.get("id") or m.get("uid") or "") for m in self.all_messages if (m.get("id") or m.get("uid"))}
-        new_items = [
-            m for m in cleaned_incoming
-            if str(m.get("id") or m.get("uid") or "") not in existing_ids
-        ]
+    def _prepare_loaded_view(self, incoming: List[Dict[str, Any]], view: tuple, order_state: tuple,
+                             known: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+        """Worker part of a folder load: the complete, ordered view. Rows already
+        shown keep their dict (reader windows and the list share it); status
+        changes are only recorded here and applied on the GUI thread."""
+        rows: List[Dict[str, Any]] = []
+        status_updates = []
+        for item in self._prepare_messages(incoming, None, view):
+            old = known.get(self._message_key(item))
+            if old is None:
+                rows.append(item)
+                continue
+            if item.get("status") and old.get("status") != item.get("status"):
+                status_updates.append((old, item["status"]))
+            rows.append(old)
+        rows.sort(key=lambda x: int(x.get("uid") or 0), reverse=True)
+        ordered = self.ordered_view(rows, order_state)
+        return {"view": view, "order": order_state, "rows": rows, "ordered": ordered,
+                "ids": {self._message_key(m) for m in rows}, "status": status_updates}
+
+    def _apply_loaded_view(self, prepared: Dict[str, Any]) -> None:
+        """GUI part of a folder load: swap the prepared view in. Live headers
+        that arrived meanwhile and are not stored yet are kept."""
+        for row, status in prepared["status"]:
+            row["status"] = status
+        rows, ordered = prepared["rows"], prepared["ordered"]
+        ids = prepared["ids"]
+        extras = [m for m in self.all_messages if self._message_key(m) not in ids]
+        if extras:
+            rows = sorted(rows + extras, key=lambda x: int(x.get("uid") or 0), reverse=True)
+            ordered = self.ordered_view(rows)
+        elif prepared["order"] != self._order_state():
+            ordered = self.ordered_view(rows)
+        self.all_messages = rows
+        self.messages = ordered
+        self._populate_message_list()
+
+    def _merge_incoming_messages(self, incoming: List[Dict[str, Any]], account_id: Optional[str] = None) -> int:
+        """Merge messages of the current folder view and return the number of new ones.
+
+        Live sync headers get the same id as stored messages (`acc:…:INBOX|SENT:uid`),
+        so a message is never listed twice; headers of other folders are ignored here
+        (the backend stores them). Lookups go through an id index, so a batch
+        costs O(n) even in a folder with 100,000 messages.
+        """
+        if not incoming:
+            return 0
+        cleaned_incoming = self._prepare_messages(incoming, account_id)
+        if not cleaned_incoming:
+            return 0
+
+        index = {str(m.get("id") or m.get("uid") or ""): m for m in self.all_messages}
+        index.pop("", None)
+        new_items = []
+        changed = False
+        for c_item in cleaned_incoming:
+            old = index.get(self._message_key(c_item))
+            if old is None:
+                new_items.append(c_item)
+            elif c_item.get("status") and old.get("status") != c_item.get("status"):
+                old["status"] = c_item["status"]
+                changed = True
 
         if not new_items:
-            # Still update status or subject in existing items
-            changed = False
-            for c_item in cleaned_incoming:
-                cid = str(c_item.get("id") or c_item.get("uid") or "")
-                for m in self.all_messages:
-                    if str(m.get("id") or m.get("uid") or "") == cid:
-                        if c_item.get("status") and m.get("status") != c_item.get("status"):
-                            m["status"] = c_item["status"]
-                            changed = True
             if changed:
                 self._populate_message_list()
             return 0
 
-        combined = list(self.all_messages) + new_items
-        combined.sort(
-            key=lambda x: int(x.get("uid") or 0),
-            reverse=True,
-        )
+        uid = lambda x: int(x.get("uid") or 0)  # noqa: E731
+        new_items.sort(key=uid, reverse=True)
+        if not self.all_messages or uid(new_items[-1]) > uid(self.all_messages[0]):
+            combined = new_items + list(self.all_messages)  # newer mail: no re-sort needed
+        else:
+            combined = sorted(list(self.all_messages) + new_items, key=uid, reverse=True)
         self.all_messages = combined
-        self.messages = list(combined)
+        self.messages = self._ordered_with(new_items, combined)
         self._populate_message_list()
 
         return len(new_items)
+
+    def _ordered_with(self, new_items: List[Dict[str, Any]], combined: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """View order after adding `new_items`. When the new rows all sort
+        before the current view (new mail, sorted by date), they are put in
+        front instead of sorting the whole folder again (§10.5)."""
+        sort_key, descending, _filter, threads = self._order_state()
+        if threads or not self.messages:
+            return self.ordered_view(combined)
+        ordered_new = self.ordered_view(new_items)
+        if not ordered_new:
+            return list(self.messages)
+        key, reverse = self.order_key(sort_key, descending)
+        last_new, first_old = key(ordered_new[-1]), key(self.messages[0])
+        if (last_new >= first_old) if reverse else (last_new <= first_old):
+            return ordered_new + self.messages
+        return self.ordered_view(combined)
 
     def _populate_message_list(self, preferred_index: int = 0) -> None:
         """Update virtual ListCtrl count and preserve screen reader focus and selection (§10.1)."""
@@ -1149,29 +2062,74 @@ class EasyMailMainWindow(wx.Frame):
             self._populate_message_list(preferred_index=target_idx)
             self.list_messages.SetFocus()
 
+    def _on_tree_selection_changed(self, event: wx.TreeEvent) -> None:
+        """Open the selected folder once the selection rests (see FOLDER_SELECT_DELAY_MS)."""
+        item = event.GetItem()
+        if not item.IsOk():
+            return
+        self._pending_folder_item = item
+        timer = getattr(self, "_folder_select_timer", None)
+        if timer is not None and timer.IsRunning():
+            timer.Restart(self.FOLDER_SELECT_DELAY_MS)
+        else:
+            self._folder_select_timer = wx.CallLater(self.FOLDER_SELECT_DELAY_MS, self._open_pending_folder)
+
+    def _on_destroy_stop_timers(self, event: wx.WindowDestroyEvent) -> None:
+        """A pending folder-selection timer must not fire into a destroyed window."""
+        if event.GetEventObject() is self:
+            timer = getattr(self, "_folder_select_timer", None)
+            if timer is not None:
+                timer.Stop()
+                self._folder_select_timer = None
+        event.Skip()
+
+    def _open_pending_folder(self) -> None:
+        item = getattr(self, "_pending_folder_item", None)
+        self._pending_folder_item = None
+        if item is None or not item.IsOk() or item != self.tree_folders.GetSelection():
+            return
+        self.on_folder_selected(_TreeSelection(item))
+
     def on_folder_selected(self, event: wx.TreeEvent) -> None:
         item = event.GetItem()
         if not item.IsOk():
             return
         folder_name = self.tree_folders.GetItemText(item)
+        data = self.tree_folders.GetItemData(item) or {}
+        role = data.get("role") if isinstance(data, dict) else None
+        account_id = data.get("account_id") if isinstance(data, dict) else None
         self.SetStatusText(f"Složka: {folder_name}", 0)
 
-        # Treat both "Doručená pošta" and any Account header as Inbox
-        is_inbox = "Doručená pošta" in folder_name or "@" in folder_name
-        self._current_folder_id = "INBOX" if is_inbox else folder_name
+        if role in ("inbox", "sent"):
+            self.show_folder_view(role, account_id)
+            return
+        if role == "drafts":
+            self.show_drafts_view(account_id)
+            return
+        if role == "outbox":
+            self.show_outbox_view(account_id)
+            return
+        if role in ("trash", "junk") or (isinstance(data, dict) and data.get("remote_name")):
+            folder = self.server_folder_for_node(str(account_id or ""), data)
+            if folder:
+                self.show_server_folder_view(str(account_id or ""), folder)
+                return
+            text = {"trash": "Na serveru nebyl nalezen koš tohoto účtu.",
+                    "junk": "Na serveru nebyla nalezena složka nevyžádané pošty."}.get(
+                str(role), f"Složka {folder_name} na serveru není známá.") + " Spusťte synchronizaci (F5)."
+            self._show_empty_view(text)
+            return
 
-        if is_inbox:
-            # Query from SQLite to ensure we display all stored messages
-            self._load_cached_messages_sync()
-            self.messages = list(self.all_messages)
-            self._populate_message_list()
-            self.SetStatusText(f"Doručená pošta. Počet zpráv: {len(self.messages)}", 0)
-        else:
-            self.messages = []
-            self.list_messages.set_items([])
-            self.txt_preview.Clear()
-            self._update_preview_attachments([])
-            self.txt_preview_headers.SetLabel("Složka je prázdná.")
+        # Folders that are not synchronised yet: say so instead of pretending to be empty.
+        self._view_role = "unsynced"
+        self._list_generation += 1
+        self.all_messages = []
+        self.messages = []
+        self.list_messages.set_items([])
+        self.txt_preview.Clear()
+        self._update_preview_attachments([])
+        self.txt_preview_headers.SetLabel(f"Složka {folder_name} se zatím nesynchronizuje.")
+        self.SetStatusText(f"Složka {folder_name} se zatím nesynchronizuje.", 0)
 
     def on_message_selected(self, event: Any) -> None:
         idx = event.GetIndex()
@@ -1183,6 +2141,26 @@ class EasyMailMainWindow(wx.Frame):
             body = msg.get("body")
             msg_id = str(msg.get("id") or msg.get("uid") or "")
             self._current_selected_msg_id = msg_id
+
+            if isinstance(msg.get("outbox"), dict):
+                item = msg["outbox"]
+                self.txt_preview_headers.SetLabel(
+                    f"{msg.get('status')} | {clean_sender} | Předmět: {clean_subj} | Zařazeno: {clean_date}"
+                )
+                self._update_preview_attachments([])
+                self.txt_preview.SetValue(outbox_state_explanation(item))
+                self.SetStatusText(f"{msg.get('status')}: {clean_subj}. Enter otevře možnosti.", 0)
+                return
+
+            if isinstance(msg.get("draft"), dict):
+                # Local draft: its text is already here; nothing to fetch from a server.
+                self.txt_preview_headers.SetLabel(
+                    f"Koncept | {clean_sender} | Předmět: {clean_subj} | Uloženo: {clean_date}"
+                )
+                self._update_preview_attachments([])
+                self.txt_preview.SetValue(body or "")
+                self.SetStatusText(f"Koncept: {clean_subj}, {clean_sender}. Enter koncept otevře.", 0)
+                return
 
             headers_info = f"Od: {clean_sender} | Předmět: {clean_subj} | Datum: {clean_date}"
             self.txt_preview_headers.SetLabel(headers_info)
@@ -1213,19 +2191,21 @@ class EasyMailMainWindow(wx.Frame):
             if 0 <= idx < len(self.messages):
                 self.open_message_reader(self.messages[idx])
                 return
-        elif kc == wx.WXK_DELETE:
-            permanent = event.ShiftDown()
-            self.delete_selected_message(permanent=permanent)
-            return
-        elif kc in (ord("M"), ord("m")) and not event.ControlDown() and not event.AltDown():
-            self.toggle_current_read_state()
-            return
-        elif kc in (ord("S"), ord("s")) and not event.ControlDown() and not event.AltDown():
-            self.toggle_current_flagged_state()
-            return
+        elif not (event.ControlDown() or event.AltDown() or event.ShiftDown()) and 32 < kc < 127:
+            # Single-letter shortcuts: off by default, enabled one by one (§11.1, §13).
+            action_id = self.registry.single_letter_action(chr(kc), ActionScope.MESSAGE_LIST)
+            if action_id:
+                self.on_action(action_id)
+                return
         event.Skip()
 
     def open_message_reader(self, msg: Dict[str, Any]) -> None:
+        if isinstance(msg.get("draft"), dict):
+            self.open_selected_draft(msg)
+            return
+        if isinstance(msg.get("outbox"), dict):
+            self.handle_outbox_item(msg["outbox"])
+            return
         reader = MessageReaderWindow(self, msg, core=self.core, accounts=self.accounts)
         self.open_readers.append(reader)
         reader.Bind(wx.EVT_CLOSE, lambda evt, r=reader: self._on_reader_closed(evt, r))
@@ -1244,6 +2224,7 @@ class EasyMailMainWindow(wx.Frame):
             accounts=self.accounts,
             initial_draft=initial_draft,
             title=title,
+            settings=self.settings,
         )
         self.open_composers.append(composer)
         composer.Bind(wx.EVT_CLOSE, lambda evt, c=composer: self._on_composer_closed(evt, c))
@@ -1260,31 +2241,88 @@ class EasyMailMainWindow(wx.Frame):
             return self.messages[idx]
         return None
 
+    def _list_account_folders(self, account_id: str) -> List[Dict[str, Any]]:
+        if not self.core or not hasattr(self.core, "list_folders"):
+            return []
+        try:
+            parsed = json.loads(self.core.list_folders(account_id))
+        except Exception:
+            return []
+        return parsed if isinstance(parsed, list) else []
+
+    def _run_remote_message_op(
+        self,
+        msg: Dict[str, Any],
+        call: Any,
+        progress: str,
+        success: str,
+        removes_from_list: bool,
+    ) -> None:
+        """Run a server operation off the GUI thread; the list changes only
+        after the server confirmed it (§4.3). Failures keep the message."""
+        msg_id = str(msg.get("id") or msg.get("uid") or "")
+        self.SetStatusText(progress, 0)
+
+        def _worker() -> None:
+            try:
+                outcome = json.loads(call()).get("outcome")
+                wx.CallAfter(self._on_remote_message_op_done, msg_id, outcome, None, success, removes_from_list)
+            except Exception as e:  # stable code/message_key from the core
+                wx.CallAfter(self._on_remote_message_op_done, msg_id, None, e, success, removes_from_list)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_remote_message_op_done(
+        self,
+        msg_id: str,
+        outcome: Optional[str],
+        error: Optional[Exception],
+        success: str,
+        removes_from_list: bool,
+    ) -> None:
+        if error is not None:
+            text = remote_error_text(error)
+            self.SetStatusText(text, 0)
+            wx.MessageBox(text, "Operace se zprávou se nezdařila", wx.OK | wx.ICON_WARNING, self)
+            return
+        if outcome == "marked_deleted":
+            success += (" Server nepodporuje přesun, proto byla zpráva zkopírována a původní označena ke smazání; "
+                        "zmizí při příštím úklidu složky.")
+        if removes_from_list:
+            self._remove_message_from_list_and_refocus(msg_id)
+        self.SetStatusText(success, 0)
+
     def move_selected_message(self, is_copy: bool = False) -> None:
-        """Move or copy message to folder (§4.3, §13)."""
+        """Move or copy the selected message to a server folder (§4.3, §13)."""
         msg = self._get_selected_message()
         if not msg:
             wx.MessageBox("Vyberte zprávu k přesunutí nebo kopírování.", "Přesunout zprávu", wx.OK | wx.ICON_INFORMATION, self)
             return
-
-        dlg = MoveMessageDialog(self, is_copy=is_copy)
+        if not self.core:
+            self.SetStatusText("Zprávu nelze přesunout: jádro aplikace neběží.", 0)
+            return
+        account_id = str(msg.get("account_id") or "")
+        dlg = MoveMessageDialog(
+            self,
+            is_copy=is_copy,
+            folders=self._list_account_folders(account_id),
+            source_remote_name=message_source_folder(msg),
+        )
         try:
-            if dlg.ShowModal() == wx.ID_OK and dlg.selected_folder:
-                target = dlg.selected_folder
-                msg_id = msg.get("id") or str(msg.get("uid", ""))
-                if self.core:
-                    try:
-                        self.core.execute(
-                            "message.move",
-                            json.dumps({"message_id": msg_id, "target_folder": target, "is_copy": is_copy}),
-                        )
-                    except Exception as e:
-                        wx.MessageBox(f"Chyba při přesunu zprávy:\n{e}", "Chyba", wx.OK | wx.ICON_ERROR, self)
-                else:
-                    action_txt = "zkopírována do" if is_copy else "přesunuta do"
-                    self.SetStatusText(f"Zpráva byla {action_txt} '{target}'", 0)
+            if dlg.ShowModal() != wx.ID_OK or not dlg.selected_folder:
+                return
+            target, label = dlg.selected_folder, dlg.selected_label or dlg.selected_folder
         finally:
             dlg.Destroy()
+        msg_id = str(msg.get("id") or msg.get("uid") or "")
+        verb = "zkopírována do" if is_copy else "přesunuta do"
+        self._run_remote_message_op(
+            msg,
+            lambda: self.core.move_message(msg_id, target, is_copy),
+            f"{'Kopíruji' if is_copy else 'Přesouvám'} zprávu do složky {label}…",
+            f"Zpráva byla {verb} složky {label}.",
+            removes_from_list=not is_copy,
+        )
 
     def delete_selected_message(self, permanent: bool = False) -> None:
         """Delete message to Trash or permanently with confirmation (§4.3, §13, §26.2)."""
@@ -1294,43 +2332,37 @@ class EasyMailMainWindow(wx.Frame):
             return
 
         msg = self.messages[idx]
-        subj = clean_header_text(msg.get("subject", "(Bez předmětu)"))
+        if isinstance(msg.get("draft"), dict):
+            self.delete_selected_draft(msg)
+            return
+        if isinstance(msg.get("outbox"), dict):
+            self.handle_outbox_item(msg["outbox"])
+            return
+        subj = clean_header_text(msg.get("subject", "")) or "(bez předmětu)"
+        if not permanent and self.view_folder_special_use() == "\\trash":
+            permanent = True  # already in Trash: Delete means permanent delete, always confirmed
         if permanent:
+            # Always confirmed; cannot be disabled (§26.2, §28).
             confirm = wx.MessageBox(
-                "Opravdu chcete zprávu trvale odstranit?",
-                "Potvrzení smazání",
-                wx.YES_NO | wx.ICON_WARNING,
+                f"Opravdu chcete zprávu „{subj}“ trvale odstranit ze serveru? Tuto akci nelze vrátit.",
+                "Trvale smazat zprávu",
+                wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
                 self,
             )
             if confirm != wx.YES:
                 return
+        if not self.core:
+            self.SetStatusText("Zprávu nelze smazat: jádro aplikace neběží.", 0)
+            return
 
         msg_id = str(msg.get("id") or msg.get("uid") or "")
-
-        self.messages.pop(idx)
-        self.all_messages = [
-            m for m in self.all_messages
-            if str(m.get("id") or m.get("uid") or "") != msg_id
-        ]
-        self._populate_message_list(preferred_index=idx)
-        self.list_messages.SetFocus()
-
-        self.SetStatusText("Zpráva byla smazána", 0)
-
-        if self.core:
-            def _delete_worker() -> None:
-                try:
-                    if hasattr(self.core, "delete_message"):
-                        self.core.delete_message(msg_id)
-                    else:
-                        self.core.execute(
-                            "message.delete",
-                            json.dumps({"message_id": msg_id, "is_permanent": permanent}),
-                        )
-                except Exception as ex:
-                    wx.CallAfter(self.SetStatusText, f"Chyba při mazání zprávy: {ex}", 0)
-
-            threading.Thread(target=_delete_worker, daemon=True).start()
+        self._run_remote_message_op(
+            msg,
+            lambda: self.core.delete_message(msg_id, permanent),
+            "Mažu zprávu…" if permanent else "Přesouvám zprávu do koše…",
+            f"Zpráva „{subj}“ byla trvale smazána." if permanent else f"Zpráva „{subj}“ byla přesunuta do koše.",
+            removes_from_list=True,
+        )
 
     def quick_filter(self) -> None:
         """Quick filter dialog for message list (Ctrl+K, §13, §26.2)."""
@@ -1356,65 +2388,140 @@ class EasyMailMainWindow(wx.Frame):
         self.focus_search()
 
     def on_search_enter(self, _event: wx.CommandEvent) -> None:
-        """Handle Enter key pressed in search box."""
+        """Run a full-text search in the core over the current view (§14).
+
+        The database is read on a worker thread; a newer search, Escape or a
+        folder switch supersedes a running one and its result is dropped.
+        """
         term = self.txt_search.GetValue().strip()
         if not term:
             self.restore_current_folder_messages()
             return
+        if self._view_role in ("drafts", "outbox"):
+            self.search_local_items(term)
+            return
+        if not self.core or not hasattr(self.core, "search_messages"):
+            self.SetStatusText("Vyhledávání není k dispozici: jádro aplikace neběží.", 0)
+            return
 
-        self.SetStatusText(f"Vyhledávám '{term}'...", 0)
+        self._search_generation += 1
+        generation = self._search_generation
+        folder_target = self._current_folder_id
+        scope_label = self._view_label()
+        self.SetStatusText(f"Vyhledávám „{term}“ v rozsahu {scope_label}…", 0)
 
         def _search_worker() -> None:
-            found_msgs = None
-            if self.core:
-                try:
-                    if hasattr(self.core, "search_messages"):
-                        raw_res = self.core.search_messages(term, folder_id=self._current_folder_id, limit=50000)
-                    else:
-                        raw_res = self.core.query("message.search", json.dumps({"query": term, "folder_id": self._current_folder_id}))
-                    parsed_res = json.loads(raw_res) if isinstance(raw_res, str) else raw_res
-                    if isinstance(parsed_res, list):
-                        found_msgs = parsed_res
-                except Exception:
-                    pass
-
-            wx.CallAfter(self._on_search_completed, term, found_msgs)
+            result: Optional[Dict[str, Any]] = None
+            error: Optional[str] = None
+            try:
+                # First page at once; the counts (all matches, unsearched
+                # bodies) follow in a second step (§10.5, §14).
+                raw = self.core.search_messages(term, folder_id=folder_target, limit=self.SEARCH_RESULT_LIMIT,
+                                                with_counts=False)
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(parsed, dict):
+                    result = parsed
+                else:
+                    error = "neočekávaná odpověď jádra"
+            except Exception as exc:  # error code only; never the search text
+                error = str(getattr(exc, "code", "") or type(exc).__name__)
+            wx.CallAfter(self._on_search_completed, generation, folder_target, term, scope_label, result, error)
+            if result is None or not result.get("counts_pending") or not hasattr(self.core, "search_counts"):
+                return
+            counts: Optional[Dict[str, Any]] = None
+            try:
+                raw_counts = self.core.search_counts(term, folder_id=folder_target)
+                parsed_counts = json.loads(raw_counts) if isinstance(raw_counts, str) else raw_counts
+                counts = parsed_counts if isinstance(parsed_counts, dict) else None
+            except Exception:
+                counts = None
+            wx.CallAfter(self._on_search_counts, generation, folder_target, term, scope_label, result, counts)
 
         threading.Thread(target=_search_worker, daemon=True).start()
 
-    def _on_search_completed(self, term: str, server_results: Optional[List[Dict[str, Any]]]) -> None:
-        t = term.lower().strip()
-        local_results = [
-            m for m in self.all_messages
-            if t in clean_header_text(m.get("subject", "")).lower()
-            or t in clean_header_text(m.get("sender", "")).lower()
-            or t in str(m.get("body", "")).lower()
-        ]
-
-        if server_results:
-            existing_ids = {str(m.get("id") or m.get("uid") or "") for m in local_results}
-            for sm in server_results:
-                sid = str(sm.get("id") or sm.get("uid") or "")
-                if sid not in existing_ids:
-                    local_results.append(sm)
-
-        self.messages = local_results
+    def _on_search_completed(
+        self,
+        generation: int,
+        folder_target: str,
+        term: str,
+        scope_label: str,
+        result: Optional[Dict[str, Any]],
+        error: Optional[str],
+    ) -> None:
+        """Show a search result on the GUI thread unless it was superseded."""
+        if generation != self._search_generation or folder_target != self._current_folder_id:
+            return
+        if result is None:
+            self.SetStatusText(f"Vyhledávání se nezdařilo ({error}).", 0)
+            return
+        self.messages = list(result.get("messages") or [])
+        self.last_search_summary = search_summary_text(term, scope_label, result)
         self._populate_message_list()
         self.list_messages.SetFocus()
-        self.SetStatusText(f"Nalezeno zpráv: {len(self.messages)}", 0)
+        self.SetStatusText(self.last_search_summary, 0)
+
+    def _on_search_counts(
+        self,
+        generation: int,
+        folder_target: str,
+        term: str,
+        scope_label: str,
+        result: Dict[str, Any],
+        counts: Optional[Dict[str, Any]],
+    ) -> None:
+        """Second step of a search: announce the complete summary, unless the
+        search was superseded meanwhile."""
+        if generation != self._search_generation or folder_target != self._current_folder_id:
+            return
+        if counts is None:
+            self.last_search_summary = (search_summary_text(term, scope_label, result).rstrip(".")
+                                        .replace(", celkový počet se zjišťuje", "")
+                                        + ", celkový počet se nepodařilo zjistit.")
+        else:
+            self.last_search_summary = search_summary_text(term, scope_label,
+                                                           dict(result, **counts, counts_pending=False))
+        self.SetStatusText(self.last_search_summary, 0)
 
     def on_search_key_down(self, event: wx.KeyEvent) -> None:
-        """Handle Escape key to clear search and restore current folder messages."""
+        """Escape cancels a running search, clears it and restores the folder."""
         if event.GetKeyCode() == wx.WXK_ESCAPE:
-            self.restore_current_folder_messages()
+            self.cancel_search()
             self.list_messages.SetFocus()
             return
         event.Skip()
 
+    def cancel_search(self) -> None:
+        """Drop any running search and show the current folder again."""
+        self._search_generation += 1
+        self.last_search_summary = ""
+        self.restore_current_folder_messages()
+
+    def search_local_items(self, term: str) -> None:
+        """Drafts and queued messages are local: search their own fields (subject,
+        recipients, draft text) instead of the server-message index (§14)."""
+        needle = term.lower()
+
+        def text_of(row: Dict[str, Any]) -> str:
+            item = row.get("draft") or row.get("outbox") or {}
+            parts = [row.get("subject"), row.get("sender"), item.get("body"),
+                     " ".join(str(r) for r in (item.get("to") or item.get("recipients") or []))]
+            return " ".join(str(p or "") for p in parts).lower()
+
+        self.messages = [m for m in self.all_messages if needle in text_of(m)]
+        self._populate_message_list()
+        where = "v Konceptech" if self._view_role == "drafts" else "ve frontě K odeslání"
+        self.last_search_summary = (f"Hledání „{term}“ {where}: "
+                                    + czech_count(len(self.messages), "výsledek", "výsledky", "výsledků")
+                                    + f" z {len(self.all_messages)}. Escape hledání zruší.")
+        self.SetStatusText(self.last_search_summary, 0)
+        if self.messages:
+            self.list_messages.SetFocus()
+
     def restore_current_folder_messages(self) -> None:
         """Restore full message list for current folder."""
         self.txt_search.Clear()
-        self.messages = list(self.all_messages)
+        local = self._view_role in ("drafts", "outbox")
+        self.messages = list(self.all_messages) if local else self.ordered_view(self.all_messages)
         self._populate_message_list()
         self.SetStatusText(f"Nalezeno zpráv: {len(self.messages)}", 0)
 
@@ -1508,60 +2615,84 @@ class EasyMailMainWindow(wx.Frame):
         self.open_new_composer(initial_draft=draft, title="Přeposlat zprávu")
 
     def _request_message_body(self, msg: Dict[str, Any]) -> None:
-        """Fetch message body via background thread using direct get_or_fetch_message_body or command fallback."""
+        """Show the body from the local encrypted cache at once; otherwise ask the
+        backend once, asynchronously. The GUI thread never waits for the network."""
         msg_id = str(msg.get("id") or msg.get("uid") or "")
-        target_uid = msg.get("uid", 0)
+        if hasattr(self.core, "get_cached_message_body"):
+            try:
+                cached = self.core.get_cached_message_body(msg_id)
+            except Exception:
+                cached = None
+            if cached:
+                self._on_body_fetched_direct(msg_id, cached, None)
+                return
+
+        # Re-selecting the same message (e.g. list refresh during sync) must not
+        # download the same body again while a request is still running.
+        if msg_id in self._body_requests_in_flight:
+            return
+        self._body_requests_in_flight.add(msg_id)
 
         params = {
             "message_id": msg_id,
             "account_id": msg.get("account_id", ""),
-            "uid": target_uid,
-            "folder": msg.get("folder", "INBOX"),
+            "uid": msg.get("uid", 0),
+            "folder": msg.get("folder", ""),
         }
         try:
             self.core.execute("message.get_body", json.dumps(params))
-        except Exception:
-            pass
+        except Exception as ex:
+            self._body_requests_in_flight.discard(msg_id)
+            self._on_body_fetched_direct(msg_id, f"Chyba při načítání textu zprávy: {ex}", [])
 
-        def _fetch_worker() -> None:
-            body_text = None
-            atts = None
-            if hasattr(self.core, "get_or_fetch_message_body"):
-                try:
-                    body_text = self.core.get_or_fetch_message_body(msg_id)
-                except Exception as ex:
-                    err_txt = f"Chyba při načítání textu zprávy: {ex}"
-                    wx.CallAfter(self._on_body_fetched_direct, msg_id, err_txt, [])
-                    return
+    def _message_index(self, msg_id: str) -> Optional[int]:
+        """Row of a message in the list. The selected row is checked first (it
+        is the usual case: body of the message the user is on), so moving
+        through a 100,000-row folder never scans the whole list (§10.5)."""
+        def matches(m: Dict[str, Any]) -> bool:
+            return str(m.get("id", "")) == msg_id or str(m.get("uid", "")) == msg_id
 
-            if hasattr(self.core, "list_message_attachments"):
-                try:
-                    raw_att = self.core.list_message_attachments(msg_id)
-                    atts = json.loads(raw_att) if isinstance(raw_att, str) else raw_att
-                except Exception:
-                    pass
-
-            wx.CallAfter(self._on_body_fetched_direct, msg_id, body_text, atts)
-
-        t = threading.Thread(target=_fetch_worker, daemon=True)
-        t.start()
+        sel = self.list_messages.GetFirstSelected()
+        if 0 <= sel < len(self.messages) and matches(self.messages[sel]):
+            return sel
+        return next((i for i, m in enumerate(self.messages) if matches(m)), None)
 
     def _on_body_fetched_direct(self, msg_id: str, body_text: Optional[str], attachments: Optional[List[Dict[str, Any]]]) -> None:
         """Update message list cache and preview if the selection still matches."""
-        for idx, m in enumerate(self.messages):
-            if str(m.get("uid", "")) == msg_id or str(m.get("id", "")) == msg_id:
-                if body_text is not None:
-                    m["body"] = body_text
-                    m["body_loaded"] = True
-                if attachments is not None:
-                    m["attachments"] = attachments
-                self.list_messages.RefreshItem(idx)
+        idx = self._message_index(msg_id)
+        if idx is not None:
+            m = self.messages[idx]
+            if body_text is not None:
+                m["body"] = body_text
+                m["body_loaded"] = True
+            if attachments is not None:
+                m["attachments"] = attachments
+            self.list_messages.RefreshItem(idx)
 
         if self._current_selected_msg_id == msg_id:
             if body_text is not None:
                 self.txt_preview.SetValue(clean_display_text(body_text))
             if attachments is not None:
                 self._update_preview_attachments(attachments)
+
+    def _on_attachment_saved(self, filename: str, path: str, err: Optional[Exception]) -> None:
+        """Result of a background attachment save (GUI thread)."""
+        if err is None:
+            self.SetStatusText(f"Příloha '{filename}' byla uložena", 0)
+            wx.MessageBox(
+                f"Příloha '{filename}' byla bezpečně uložena do:\n{path}",
+                "Příloha uložena",
+                wx.OK | wx.ICON_INFORMATION,
+                self,
+            )
+        else:
+            self.SetStatusText("Chyba při ukládání přílohy", 0)
+            wx.MessageBox(
+                f"Přílohu '{filename}' se nepodařilo uložit:\n{err}",
+                "Chyba při ukládání přílohy",
+                wx.OK | wx.ICON_ERROR,
+                self,
+            )
 
     def _update_preview_attachments(self, attachments: List[Dict[str, Any]] | None) -> None:
         """Show or hide attachment box in preview pane with Czech labels."""
@@ -1608,23 +2739,17 @@ class EasyMailMainWindow(wx.Frame):
             if dlg.ShowModal() == wx.ID_OK:
                 path = dlg.GetPath()
                 if self.core and hasattr(self.core, "save_message_attachment"):
-                    try:
-                        self.core.save_message_attachment(msg_id, att_idx, path)
-                        self.SetStatusText(f"Příloha '{filename}' byla uložena", 0)
-                        wx.MessageBox(
-                            f"Příloha '{filename}' byla bezpečně uložena do:\n{path}",
-                            "Příloha uložena",
-                            wx.OK | wx.ICON_INFORMATION,
-                            self,
-                        )
-                    except Exception as err:
-                        self.SetStatusText("Chyba při ukládání přílohy", 0)
-                        wx.MessageBox(
-                            f"Přílohu '{filename}' se nepodařilo uložit:\n{err}",
-                            "Chyba při ukládání přílohy",
-                            wx.OK | wx.ICON_ERROR,
-                            self,
-                        )
+                    # May download from the server: never on the GUI thread (§3.2).
+                    self.SetStatusText(f"Ukládám přílohu '{filename}'…", 0)
+
+                    def _save_worker(m_id=msg_id, idx=att_idx, target=path, name=filename) -> None:
+                        try:
+                            self.core.save_message_attachment(m_id, idx, target)
+                            wx.CallAfter(self._on_attachment_saved, name, target, None)
+                        except Exception as err:
+                            wx.CallAfter(self._on_attachment_saved, name, target, err)
+
+                    threading.Thread(target=_save_worker, daemon=True).start()
                 else:
                     self.SetStatusText(f"Příloha '{filename}' byla uložena", 0)
                     wx.MessageBox(
@@ -1637,62 +2762,49 @@ class EasyMailMainWindow(wx.Frame):
             dlg.Destroy()
 
     def toggle_current_read_state(self) -> None:
-        idx = self.list_messages.GetFirstSelected()
-        if 0 <= idx < len(self.messages):
-            msg = self.messages[idx]
-            cur = msg.get("status", "Nová")
-            is_currently_read = (cur in ["Přečteno", "Viděno"])
-            new_is_read = not is_currently_read
-            # Explicit user toggle: "Nepřečteno" (consistent with ReaderWindow).
-            new_status = "Přečteno" if new_is_read else "Nepřečteno"
-            msg["status"] = new_status
-            self.list_messages.RefreshItem(idx)
-            self.SetStatusText(f"Zpráva označena jako {new_status.lower()}", 0)
-
-            msg_id = str(msg.get("id") or msg.get("uid") or "")
-            if self.core:
-                def _toggle_worker(m_id: str, flag: bool) -> None:
-                    try:
-                        if hasattr(self.core, "mark_message_read"):
-                            self.core.mark_message_read(m_id, flag)
-                        else:
-                            self.core.execute(
-                                "message.mark_read",
-                                json.dumps({"message_id": m_id, "is_read": flag}),
-                            )
-                    except Exception:
-                        pass
-
-                threading.Thread(target=_toggle_worker, args=(msg_id, new_is_read), daemon=True).start()
+        msg = self._get_selected_message()
+        if msg is not None:
+            read_now = not is_unread(msg)
+            self.change_flag(msg, "seen", not read_now)
 
     def toggle_current_flagged_state(self) -> None:
-        """Toggle flagged / starred status for selected message (S key)."""
-        idx = self.list_messages.GetFirstSelected()
-        if 0 <= idx < len(self.messages):
-            msg = self.messages[idx]
-            cur_flagged = bool(msg.get("is_flagged") or msg.get("flagged", False))
-            new_flagged = not cur_flagged
-            msg["is_flagged"] = new_flagged
-            msg["flagged"] = new_flagged
-            self.list_messages.RefreshItem(idx)
-            status_txt = "s hvězdičkou" if new_flagged else "bez hvězdičky"
-            self.SetStatusText(f"Zpráva označena jako {status_txt}", 0)
+        """Add or remove the star of the selected message."""
+        msg = self._get_selected_message()
+        if msg is not None:
+            self.change_flag(msg, "flagged", not bool(msg.get("is_flagged") or msg.get("flagged")))
 
-            msg_id = str(msg.get("id") or msg.get("uid") or "")
-            if self.core:
-                def _flag_worker(m_id: str, flag: bool) -> None:
-                    try:
-                        if hasattr(self.core, "set_message_flagged"):
-                            self.core.set_message_flagged(m_id, flag)
-                        else:
-                            self.core.execute(
-                                "message.set_flagged",
-                                json.dumps({"message_id": m_id, "is_flagged": flag}),
-                            )
-                    except Exception:
-                        pass
+    def change_flag(self, msg: Dict[str, Any], flag: str, value: bool) -> None:
+        """Read / star change: shown only after the server confirmed it, or as
+        waiting for a connection when offline (§6.2, §6.4). A refusal keeps the
+        old state and is announced."""
+        if not self.core or not hasattr(self.core, "change_message_flag"):
+            self.SetStatusText("Stav zprávy nelze změnit: jádro aplikace neběží.", 0)
+            return
+        msg_id = str(msg.get("id") or msg.get("uid") or "")
+        label = {("seen", True): "přečtenou", ("seen", False): "nepřečtenou",
+                 ("flagged", True): "s hvězdičkou", ("flagged", False): "bez hvězdičky"}[(flag, value)]
+        self.SetStatusText(f"Označuji zprávu jako {label}…", 0)
+        self._in_background(
+            lambda: self.core.change_message_flag(msg_id, flag, value),
+            lambda status, error: self._on_flag_changed(msg, flag, value, label, status, error),
+        )
 
-                threading.Thread(target=_flag_worker, args=(msg_id, new_flagged), daemon=True).start()
+    def _on_flag_changed(self, msg: Dict[str, Any], flag: str, value: bool, label: str,
+                         status: Optional[str], error: Optional[Exception]) -> None:
+        if error is not None:
+            self.SetStatusText(f"Zprávu se nepodařilo označit jako {label}: {remote_error_text(error)}", 0)
+            return
+        if flag == "seen":
+            msg["is_read"] = value
+            msg["status"] = "Přečteno" if value else "Nepřečteno"
+        else:
+            msg["is_flagged"] = msg["flagged"] = value
+        msg["pending_flags"] = status == "pending"
+        self.list_messages.Refresh()
+        if status == "pending":
+            self.SetStatusText(f"Zpráva je označena jako {label}; změna se na server odešle po připojení.", 0)
+        else:
+            self.SetStatusText(f"Zpráva označena jako {label}.", 0)
 
     def focus_folders(self) -> None:
         self.tree_folders.SetFocus()
@@ -1720,14 +2832,32 @@ class EasyMailMainWindow(wx.Frame):
             self.SetStatusText("Náhled zprávy zobrazen", 0)
 
     def show_settings_dialog(self) -> None:
-        dlg = SettingsDialog(self)
+        """Settings (§27.4): stored in the encrypted database and applied at once."""
+        dlg = SettingsDialog(self, settings=self.settings, accounts=self.accounts)
         try:
-            if dlg.ShowModal() == wx.ID_OK:
-                self.SetStatusText("Nastavení uloženo", 0)
-            else:
+            if dlg.ShowModal() != wx.ID_OK or dlg.result is None:
                 self.SetStatusText("Změny nastavení zrušeny", 0)
+                return
+            updated = dlg.result
         finally:
             dlg.Destroy()
+        changed = updated.changed_keys(self.settings)
+        if not changed:
+            self.SetStatusText("Nastavení se nezměnilo.", 0)
+            return
+        try:
+            if not self.core:
+                raise RuntimeError("jádro aplikace neběží")
+            updated.save(self.core)
+        except Exception as e:
+            text = f"Nastavení se nepodařilo uložit ({getattr(e, 'code', e)}); nic se nezměnilo."
+            wx.MessageBox(text, "Nastavení", wx.OK | wx.ICON_ERROR, self)
+            self.SetStatusText(text, 0)
+            return
+        self.settings = updated
+        self.apply_settings(changed=changed)
+        restart = [k for k in changed if BY_KEY[k].restart]
+        self.SetStatusText("Nastavení uloženo." + (" Některé změny se projeví po restartu." if restart else ""), 0)
 
     def show_contacts_dialog(self) -> None:
         def _on_compose_to(email_addr: str) -> None:
@@ -1739,8 +2869,8 @@ class EasyMailMainWindow(wx.Frame):
         finally:
             dlg.Destroy()
 
-    def show_rules_dialog(self) -> None:
-        dlg = MessageRulesDialog(self, core=self.core)
+    def show_rules_dialog(self, prefill_sender: Optional[str] = None) -> None:
+        dlg = MessageRulesDialog(self, core=self.core, prefill_sender=prefill_sender, accounts=self.accounts)
         try:
             dlg.ShowModal()
         finally:
@@ -1753,6 +2883,7 @@ class EasyMailMainWindow(wx.Frame):
             core=self.core,
             current_message=cur_msg,
             current_messages=self.messages,
+            accounts=self.accounts,
         )
         try:
             dlg.ShowModal()
@@ -1760,19 +2891,99 @@ class EasyMailMainWindow(wx.Frame):
             dlg.Destroy()
 
     def show_event_log_dialog(self) -> None:
-        dlg = EventLogDialog(self)
+        dlg = EventLogDialog(self, events=list(self.event_log.lines))
+        try:
+            dlg.ShowModal()
+        finally:
+            dlg.Destroy()
+
+    def show_diagnostics_dialog(self) -> None:
+        """Diagnostic information (§16): the full report is shown before it is saved."""
+        from easymail.ui.diagnostics_dialog import DiagnosticsDialog
+        from easymail.ui.menu import APP_VERSION
+
+        if self.core is None or not hasattr(self.core, "diagnostic_report"):
+            wx.MessageBox("Diagnostické informace nejsou dostupné, protože jádro aplikace neběží.",
+                          "Diagnostické informace", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        report = self.core.diagnostic_report(APP_VERSION)
+        dlg = DiagnosticsDialog(self, report=report, save=self.core.save_text_file)
         try:
             dlg.ShowModal()
         finally:
             dlg.Destroy()
 
     def show_shortcuts_manager(self) -> None:
-        dlg = ShortcutManagerDialog(self, registry=self.registry)
+        """Shortcut manager (§27.3): saved shortcuts apply at once, without a restart."""
+        dlg = ShortcutManagerDialog(
+            self, registry=self.registry, safe_single_letter=bool(self.settings.get("accessibility.safe_single_letter"))
+        )
         try:
-            if dlg.ShowModal() == wx.ID_OK:
-                self.SetStatusText("Zkratky aktualizovány", 0)
+            if dlg.ShowModal() != wx.ID_OK or not dlg.saved:
+                self.SetStatusText("Změny zkratek zrušeny.", 0)
+                return
         finally:
             dlg.Destroy()
+        self.settings.values["accessibility.safe_single_letter"] = self.registry.safe_single_letter
+        try:
+            if self.core:
+                self.core.save_keybindings(json.dumps(keybinding_rows(self.registry)))
+                self.settings.save(self.core)
+            saved = "Zkratky byly uloženy a platí okamžitě."
+        except Exception as e:
+            saved = f"Zkratky platí do ukončení aplikace, ale nepodařilo se je uložit ({getattr(e, 'code', e)})."
+        self.rebuild_menus_and_shortcuts()
+        self.SetStatusText(saved, 0)
+
+    def apply_settings(self, initial: bool = False, changed: Optional[List[str]] = None) -> None:
+        """Apply settings to the window (on start and after the settings dialog)."""
+        st = self.settings
+        if changed is None or "display.show_preview" in changed:
+            if bool(st.get("display.show_preview")) != self.preview_visible:
+                self.toggle_preview()
+        if changed is None or "display.show_status_bar" in changed:
+            bar = self.GetStatusBar()
+            if bar.IsShown() != bool(st.get("display.show_status_bar")):
+                self.toggle_status_bar()
+        if changed is None or "display.compact_braille" in changed:
+            if self._compact_braille != bool(st.get("display.compact_braille")):
+                self.toggle_compact_braille()
+        self.registry.safe_single_letter = bool(st.get("accessibility.safe_single_letter"))
+        if changed is None or "sync.interval_minutes" in changed:
+            minutes = int(st.get("sync.interval_minutes"))
+            if self._sync_timer is None:
+                self._sync_timer = wx.Timer(self)
+                self.Bind(wx.EVT_TIMER, lambda _e: self._on_periodic_sync(), self._sync_timer)
+            self._sync_timer.Stop()
+            if minutes > 0:
+                self._sync_timer.Start(minutes * 60_000)
+        if initial and st.get("sync.start_offline") and self.core and hasattr(self.core, "set_offline"):
+            try:
+                self.core.set_offline(True)
+                self.SetStatusText("Offline", 1)
+            except Exception:
+                pass
+
+    def _on_periodic_sync(self) -> None:
+        if self.core and self.accounts and not self._core_offline():
+            self.sync_all_accounts()
+
+    def prefetch_new_bodies(self, messages: List[Dict[str, Any]]) -> None:
+        """Body prefetch (§1, opt-in): fetch bodies of newly synced messages."""
+        if not self.core or not self.settings.get("sync.prefetch_bodies") or self._core_offline():
+            return
+        for m in messages[:50]:
+            msg_id = str(m.get("id") or "")
+            if not msg_id or msg_id in self._body_requests_in_flight:
+                continue
+            self._body_requests_in_flight.add(msg_id)
+            try:
+                self.core.execute("message.get_body", json.dumps({
+                    "message_id": msg_id, "account_id": m.get("account_id", ""), "uid": m.get("uid", 0),
+                    "folder": m.get("folder", ""), "prefetch": True,
+                }))
+            except Exception:
+                self._body_requests_in_flight.discard(msg_id)
 
     def show_account_wizard(self, account_to_edit: Optional[Dict[str, Any]] = None) -> None:
         dlg = AddAccountDialog(self, core=self.core, account_to_edit=account_to_edit)
@@ -1818,78 +3029,160 @@ class EasyMailMainWindow(wx.Frame):
         finally:
             dlg.Destroy()
 
-    def on_action(self, action_id: str) -> None:
-        """Central action dispatcher."""
-        if action_id == "app.exit":
-            self.Close()
-        elif action_id == "help.about":
-            show_about_dialog(self)
-        elif action_id == "help.event_log":
-            self.show_event_log_dialog()
-        elif action_id == "file.import_export":
-            self.show_import_export_dialog()
-        elif action_id == "msg.new":
-            self.open_new_composer()
-        elif action_id == "msg.reply":
-            self.reply_to_selected(reply_all=False)
-        elif action_id == "msg.reply_all":
-            self.reply_to_selected(reply_all=True)
-        elif action_id == "msg.forward":
-            self.forward_selected()
-        elif action_id == "msg.move":
-            self.move_selected_message(is_copy=False)
-        elif action_id == "msg.copy":
-            self.move_selected_message(is_copy=True)
-        elif action_id == "msg.delete":
-            self.delete_selected_message(permanent=False)
-        elif action_id == "msg.delete_permanent":
-            self.delete_selected_message(permanent=True)
-        elif action_id in ("msg.flag", "msg.star", "msg.toggle_flag"):
-            self.toggle_current_flagged_state()
-        elif action_id == "edit.quick_filter":
-            self.quick_filter()
-        elif action_id == "edit.search_messages":
-            self.focus_search()
-        elif action_id in ("tools.contacts", "contacts.show"):
-            self.show_contacts_dialog()
-        elif action_id == "tools.rules":
-            self.show_rules_dialog()
-        elif action_id == "tools.shortcuts":
-            self.show_shortcuts_manager()
-        elif action_id == "tools.settings":
-            self.show_settings_dialog()
-        elif action_id == "tools.accounts":
-            self.show_account_manager()
-        elif action_id == "sync.all":
-            if self.core:
-                try:
-                    self.core.execute("sync.all")
-                    msg_count = len(self.messages)
-                    self.SetStatusText(
-                        f"Probíhá synchronizace zpráv... Počet zpráv: {msg_count}", 0
-                    )
-                except Exception as e:
-                    err_text = f"Chyba přihlášení nebo synchronizace: {e}"
-                    self.SetStatusText(err_text, 0)
-                    wx.MessageBox(err_text, "Chyba synchronizace", wx.OK | wx.ICON_ERROR, self)
-            else:
-                self.SetStatusText(f"Počet zpráv: {len(self.messages)}", 0)
-        elif action_id == "view.focus_folders":
-            self.focus_folders()
-        elif action_id == "view.focus_messages":
-            self.focus_messages()
-        elif action_id == "view.focus_preview":
-            self.focus_preview()
-        elif action_id == "view.toggle_preview":
-            self.toggle_preview()
-        elif action_id in ("msg.mark_read", "msg.mark_unread", "msg.toggle_read"):
-            self.toggle_current_read_state()
-        elif action_id in ("view.search", "edit.search", "edit.search_focus"):
-            self.focus_search()
+    def action_handlers(self) -> Dict[str, Any]:
+        """Every action the main window can perform (§13). Menus enable only
+        these; a test fails when an enabled menu action has no entry here."""
+        if getattr(self, "_handlers", None) is None:
+            self._handlers = {
+                "app.exit": self.Close,
+                "help.about": lambda: show_about_dialog(self),
+                "help.event_log": self.show_event_log_dialog,
+                "help.diagnostics": self.show_diagnostics_dialog,
+                "file.import_export": self.show_import_export_dialog,
+                "tools.accounts": self.show_account_manager,
+                "tools.contacts": self.show_contacts_dialog,
+                "tools.rules": self.show_rules_dialog,
+                "tools.shortcuts": self.show_shortcuts_manager,
+                "tools.settings": self.show_settings_dialog,
+                "msg.new": self.open_new_composer,
+                "msg.reply": lambda: self.reply_to_selected(reply_all=False),
+                "msg.reply_all": lambda: self.reply_to_selected(reply_all=True),
+                "msg.forward": self.forward_selected,
+                "msg.move": lambda: self.move_selected_message(is_copy=False),
+                "msg.copy": lambda: self.move_selected_message(is_copy=True),
+                "msg.delete": lambda: self.delete_selected_message(permanent=False),
+                "msg.delete_permanent": lambda: self.delete_selected_message(permanent=True),
+                "msg.mark_read": self.toggle_current_read_state,
+                "msg.undo_send": self.undo_last_send,
+                "sync.all": self.sync_all_accounts,
+                "sync.outbox": self.send_pending_outbox,
+                "edit.quick_filter": self.quick_filter,
+                "edit.search_messages": self.focus_search,
+                "edit.undo": lambda: self._text_command("Undo", "CanUndo", "Není co vrátit zpět."),
+                "edit.redo": lambda: self._text_command("Redo", "CanRedo", "Není co opakovat."),
+                "edit.cut": lambda: self._text_command("Cut", "CanCut", "Není vybrán text k vyjmutí."),
+                "edit.copy": lambda: self._text_command("Copy", "CanCopy", "Není vybrán text ke kopírování."),
+                "edit.paste": lambda: self._text_command("Paste", "CanPaste", "Ve schránce není text k vložení."),
+                "edit.select_all": lambda: self._text_command("SelectAll", None, "Kurzor není v textovém poli."),
+                "msg.toggle_star": self.toggle_current_flagged_state,
+                "view.focus_folders": self.focus_folders,
+                "view.focus_messages": self.focus_messages,
+                "view.focus_preview": self.focus_preview,
+                "view.toggle_preview": self.toggle_preview,
+            }
+            self._handlers.update(self.extra_action_handlers())
+        return self._handlers
+
+    def extra_action_handlers(self) -> Dict[str, Any]:
+        """Reading, view, folder and maintenance handlers (see main_actions.py)."""
+        return self.view_action_handlers()
+
+    def has_action(self, action_id: str) -> bool:
+        return action_id in self.action_handlers()
+
+    def _focused_text_control(self) -> Optional[wx.Window]:
+        focus = wx.Window.FindFocus()
+        if isinstance(focus, (wx.TextCtrl, wx.ComboBox, wx.SearchCtrl)):
+            return focus
+        return None
+
+    def _text_command(self, method: str, can: Optional[str], nothing: str) -> None:
+        """Standard editing command on the focused text field (§26.2)."""
+        ctrl = self._focused_text_control()
+        if ctrl is not None and (can is None or getattr(ctrl, can)()):
+            getattr(ctrl, method)()
         else:
+            self.SetStatusText(nothing, 0)
+
+    def _text_field_takes_precedence(self, action_id: str) -> bool:
+        """When a text field has focus, Delete / Shift+Delete edit text (§13)."""
+        ctrl = self._focused_text_control()
+        if ctrl is None or action_id not in ("msg.delete", "msg.delete_permanent"):
+            return False
+        if action_id == "msg.delete_permanent":
+            ctrl.Cut()
+            return True
+        start, end = ctrl.GetSelection()
+        if start == end:
+            end = min(start + 1, ctrl.GetLastPosition())
+        if end > start:
+            ctrl.Remove(start, end)
+        return True
+
+    def on_action(self, action_id: str) -> None:
+        """Central action dispatcher: menus, accelerators and keys all end here."""
+        if self._text_field_takes_precedence(action_id):
+            return
+        if self._view_role in ("drafts", "outbox") and action_id in self.SERVER_MESSAGE_ACTIONS:
+            # Drafts and queued messages exist only locally; server message actions do not apply.
+            what = "koncepty" if self._view_role == "drafts" else "zprávy ve frontě k odeslání"
+            self.SetStatusText(f"Tato akce není pro {what} dostupná. Možnosti otevřete klávesou Enter.", 0)
+            return
+        action_id = self.ACTION_ALIASES.get(action_id, action_id)
+        handler = self.action_handlers().get(action_id)
+        if handler is None:
+            # Never pretend: an action without a handler is reported as unavailable.
             action = self.registry.get(action_id)
-            desc = action.name_cs if action else action_id
-            self.SetStatusText(f"Vybrána akce: {desc}", 0)
+            self.SetStatusText(f"Akce {action.name_cs if action else action_id} zatím není k dispozici.", 0)
+            return
+        handler()
+
+    def sync_all_accounts(self) -> None:
+        if not self.core:
+            self.SetStatusText("Synchronizace není možná: jádro aplikace neběží.", 0)
+            return
+        try:
+            self.last_sync_error = None
+            # F5, the periodic timer and going online also refresh the open
+            # folder, in the same connection as Inbox and Sent.
+            folder = self._view_folder if self._view_role == "folder" else None
+            params: Dict[str, Any] = {}
+            if folder:
+                params["extra_folders"] = {str(self._view_account_id): [folder.get("remote_name")]}
+            if self.settings.get("sync.all_folders"):
+                # Every other folder too, after Inbox, Sent and the open folder.
+                params["all_folders"] = True
+            self.core.execute("sync.all", json.dumps(params)) if params else self.core.execute("sync.all")
+        except Exception as e:
+            err_text = f"Chyba přihlášení nebo synchronizace: {e}"
+            self.SetStatusText(err_text, 0)
+            wx.MessageBox(err_text, "Chyba synchronizace", wx.OK | wx.ICON_ERROR, self)
+            return
+        if folder:
+            self.SetStatusText(f"Probíhá synchronizace všech účtů a složky {self._view_label()}…", 0)
+        else:
+            self.SetStatusText("Probíhá synchronizace všech účtů…", 0)
+
+    def _setup_shortcuts(self) -> None:
+        """Accelerators from the Action Registry for actions not in a menu (§13).
+
+        Menu items carry their own shortcut (shown after a tab, so assistive
+        technology announces it); nothing here is hard-coded."""
+        in_menus = set(self.menu_bar.menu_item_map.values())
+        ids: Dict[str, int] = {}
+
+        def bind(action_id: str) -> int:
+            if action_id not in ids:
+                ids[action_id] = wx.NewIdRef()
+                self.Bind(wx.EVT_MENU, lambda _e, a=action_id: self.on_action(a), id=ids[action_id])
+            return ids[action_id]
+
+        candidates = [
+            a.action_id for a in self.registry.all_actions()
+            if a.action_id not in in_menus and self.has_action(a.action_id)
+        ]
+        self.SetAcceleratorTable(wx.AcceleratorTable(accelerator_entries(self.registry, candidates, bind)))
+
+    def rebuild_menus_and_shortcuts(self) -> None:
+        """Apply changed shortcuts without a restart (§27.3)."""
+        old = self.GetMenuBar()
+        self.menu_bar = EasyMailMenuBar(
+            self.registry, dispatcher=self.on_action, is_available=self.has_action, is_checked=self.is_action_checked
+        )
+        self.SetMenuBar(self.menu_bar)
+        if old is not None and old is not self.menu_bar:
+            old.Destroy()
+        self._setup_shortcuts()
 
     def on_close(self, event: wx.CloseEvent) -> None:
         """Safe shutdown."""

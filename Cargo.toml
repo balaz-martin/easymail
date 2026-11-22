@@ -7,9 +7,21 @@ members = [
 ]
 resolver = "2"
 
+# Lints for every crate (`[lints] workspace = true`). CI and
+# scripts/check.ps1 run clippy with `-D warnings`.
+[workspace.lints.clippy]
+# Protocol functions mirror the protocol's parameters (host, port, security,
+# user, credential, ...); bundling them into structs only for the lint would
+# not make the code clearer.
+too_many_arguments = "allow"
+# Callback and result types of the sync and persistence code; named aliases
+# are added where a type is used more than once.
+type_complexity = "allow"
+# The SMTP stream enum holds either a plain or a TLS stream; boxing the TLS
+# variant would add an allocation per connection for no benefit.
+large_enum_variant = "allow"
+
 [workspace.package]
-version = "0.1.0"
-edition = "2021"
+version = "1.0.0"
+edition = "2024"
 license = "MIT"
-# Poznámka: specifikace vyžaduje Rust 2024 edition. Používáme 2021 pro kompatibilitu
-# s širším spektrem toolchainů. Přechod na edition 2024 až po pinu toolchainu.

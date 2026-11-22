@@ -1,49 +1,110 @@
-"""Czech (cs-CZ) Menu bar generation from Action Registry (section 26)."""
+"""Czech (cs-CZ) menu bar generated from the Action Registry (section 26).
 
-from typing import Callable, Dict, Optional
+Every item comes from the registry. An item is enabled only when the window
+has a handler for its action (§26: an item MUST NOT appear functional without
+one); shortcuts are shown after a tab so screen readers announce them.
+"""
+
+from typing import Callable, Dict, List, Optional
+
 import wx
 
 from easymail.actions.registry import ActionRegistry, get_default_registry
 
+from easymail import __version__ as APP_VERSION  # noqa: E402
+
+THIRD_PARTY = (
+    "wxPython / wxWidgets (wxWindows Library Licence), Python (PSF License), "
+    "Rust, Tokio, PyO3 (MIT / Apache-2.0), SQLite (public domain), "
+    "SQLCipher (BSD-style), OpenSSL / native-tls (Apache-2.0 / MIT)"
+)
+
+# Menu layout (§26). None = separator.
+MENU_LAYOUT: List[tuple] = [
+    ("&Soubor", [
+        "msg.new", "folder.new", None,
+        "sync.all", "sync.outbox", "app.offline_toggle", None,
+        "file.open_eml", "file.save_as", "file.import_export", None,
+        "tools.accounts", "file.print", None,
+        "app.exit",
+    ]),
+    ("Ú&pravy", [
+        "edit.undo", "edit.redo", None,
+        "edit.cut", "edit.copy", "edit.paste", "edit.select_all", None,
+        "edit.find_in_msg", "edit.find_next", "edit.search_messages", "edit.quick_filter", None,
+        "msg.delete", "msg.delete_permanent", None,
+        "folder.properties",
+    ]),
+    ("&Zobrazit", [
+        "view.toggle_preview", "view.toggle_statusbar", "view.compact_braille", None,
+        ("Seřadit &podle", [
+            "view.sort_date", "view.sort_sender", "view.sort_subject", "view.sort_size", "view.sort_read",
+            None, "view.sort_descending",
+        ]),
+        "view.toggle_threads",
+        ("&Filtr", ["view.filter_all", "view.filter_unread", "view.filter_starred", "view.filter_attachments"]),
+        None,
+        "view.extract_links", "view.extract_attachments", "view.raw_source",
+    ]),
+    ("Zp&ráva", [
+        "msg.new", "msg.reply", "msg.reply_all", "msg.forward", "msg.undo_send", None,
+        "msg.move", "msg.copy", None,
+        "msg.mark_read", "msg.mark_all_read", "msg.toggle_star", "msg.mark_spam", "msg.not_spam", None,
+        "msg.add_sender_contact", "msg.rule_from_sender",
+    ]),
+    ("&Nástroje", [
+        "tools.contacts", "tools.shortcuts", "tools.rules", None,
+        "tools.empty_trash", "tools.db_maintenance", None,
+        "tools.settings",
+    ]),
+    ("Nápov&ěda", ["help.shortcuts", "help.audio_test", "help.event_log", "help.diagnostics", None, "help.about"]),
+]
+
 
 def show_about_dialog(parent: Optional[wx.Window] = None) -> None:
-    """Display the About EasyMail dialog per section 26.6."""
-    info = wx.adv.AboutDialogInfo() if hasattr(wx, "adv") and hasattr(wx.adv, "AboutDialogInfo") else None
-    
-    name = "EasyMail"
-    version = "3.0.0"
-    copyright_text = "© Martin Baláž, 2026"
-    description = (
-        "Přístupný, bezpečný a spolehlivý poštovní klient pro Windows a Linux.\n"
-        "Navrženo s důrazem na špičkovou ovladatelnost z klávesnice a podporu odečítačů obrazovky."
+    """About EasyMail (§26.6): name, version, licence, copyright and third-party components."""
+    text = (
+        f"EasyMail {APP_VERSION}\n\n"
+        "© Martin Baláž, 2026\n\n"
+        "Přístupný, bezpečný a spolehlivý poštovní klient pro Windows a Linux, "
+        "ovladatelný z klávesnice a s podporou odečítačů obrazovky a Braillských řádků.\n\n"
+        "Licence: proprietární software, všechna práva vyhrazena.\n\n"
+        f"Komponenty třetích stran: {THIRD_PARTY}."
     )
-
-    if info:
-        info.SetName(name)
-        info.SetVersion(version)
-        info.SetCopyright(copyright_text)
-        info.SetDescription(description)
-        wx.adv.AboutBox(info, parent)
-    else:
-        msg = f"{name} {version}\n\n{copyright_text}\n\n{description}"
-        wx.MessageBox(msg, "O aplikaci EasyMail", wx.OK | wx.ICON_INFORMATION, parent)
+    # A plain message box: its text is fully readable by screen readers.
+    wx.MessageBox(text, "O aplikaci EasyMail", wx.OK | wx.ICON_INFORMATION, parent)
 
 
 class EasyMailMenuBar(wx.MenuBar):
     """Accessible menu bar configured from the central Action Registry."""
 
-    def __init__(self, registry: Optional[ActionRegistry] = None, dispatcher: Optional[Callable[[str], None]] = None):
+    def __init__(
+        self,
+        registry: Optional[ActionRegistry] = None,
+        dispatcher: Optional[Callable[[str], None]] = None,
+        is_available: Optional[Callable[[str], bool]] = None,
+        is_checked: Optional[Callable[[str], bool]] = None,
+    ):
         super().__init__()
         self.registry = registry or get_default_registry()
         self.dispatcher = dispatcher
+        self.is_available = is_available or (lambda _aid: dispatcher is not None)
+        self.is_checked = is_checked or (lambda _aid: False)
         self.menu_item_map: Dict[int, str] = {}
+        self.items_by_action: Dict[str, List[wx.MenuItem]] = {}
+        for title, entries in MENU_LAYOUT:
+            self.Append(self._build_menu(entries), title)
 
-        self._build_file_menu()
-        self._build_edit_menu()
-        self._build_view_menu()
-        self._build_message_menu()
-        self._build_tools_menu()
-        self._build_help_menu()
+    def _build_menu(self, entries: list) -> wx.Menu:
+        menu = wx.Menu()
+        for entry in entries:
+            if entry is None:
+                menu.AppendSeparator()
+            elif isinstance(entry, tuple):
+                menu.AppendSubMenu(self._build_menu(entry[1]), entry[0])
+            else:
+                self._append_action(menu, entry)
+        return menu
 
     def _append_action(self, menu: wx.Menu, action_id: str, is_check: bool = False) -> Optional[wx.MenuItem]:
         action = self.registry.get(action_id)
@@ -51,100 +112,27 @@ class EasyMailMenuBar(wx.MenuBar):
             return None
 
         text = action.name_cs
-        if action.current_shortcut:
+        if action.current_shortcut and action.is_enabled:
             text = f"{text}\t{action.current_shortcut}"
 
         item_id = wx.NewIdRef()
-        kind = wx.ITEM_CHECK if is_check else wx.ITEM_NORMAL
+        kind = wx.ITEM_CHECK if (is_check or action.checkable) else wx.ITEM_NORMAL
         item = wx.MenuItem(menu, item_id, text, action.description_cs, kind)
         menu.Append(item)
         self.menu_item_map[item_id] = action_id
+        self.items_by_action.setdefault(action_id, []).append(item)
+        item.Enable(bool(action.is_enabled and self.is_available(action_id)))
+        if kind == wx.ITEM_CHECK:
+            item.Check(bool(self.is_checked(action_id)))
 
         if self.dispatcher:
-            wx.GetApp().Bind(
-                wx.EVT_MENU,
-                lambda evt, aid=action_id: self.dispatcher(aid),
-                id=item_id,
-            )
-
+            wx.GetApp().Bind(wx.EVT_MENU, lambda evt, aid=action_id: self.dispatcher(aid), id=item_id)
         return item
 
-    def _build_file_menu(self) -> None:
-        menu = wx.Menu()
-        self._append_action(menu, "msg.new")
-        self._append_action(menu, "folder.new")
-        menu.AppendSeparator()
-        self._append_action(menu, "sync.all")
-        self._append_action(menu, "sync.outbox")
-        self._append_action(menu, "app.offline_toggle", is_check=True)
-        menu.AppendSeparator()
-        self._append_action(menu, "file.open_eml")
-        self._append_action(menu, "file.save_as")
-        self._append_action(menu, "file.import_export")
-        menu.AppendSeparator()
-        self._append_action(menu, "tools.accounts")
-        self._append_action(menu, "file.print")
-        menu.AppendSeparator()
-        self._append_action(menu, "app.exit")
-        self.Append(menu, "&Soubor")
+    def set_checked(self, action_id: str, checked: bool) -> None:
+        for item in self.items_by_action.get(action_id, []):
+            if item.IsCheckable():
+                item.Check(checked)
 
-    def _build_edit_menu(self) -> None:
-        menu = wx.Menu()
-        self._append_action(menu, "edit.undo")
-        self._append_action(menu, "edit.redo")
-        menu.AppendSeparator()
-        self._append_action(menu, "edit.find_in_msg")
-        self._append_action(menu, "edit.find_next")
-        self._append_action(menu, "edit.search_messages")
-        self._append_action(menu, "edit.quick_filter")
-        menu.AppendSeparator()
-        self._append_action(menu, "msg.delete")
-        self._append_action(menu, "msg.delete_permanent")
-        menu.AppendSeparator()
-        self._append_action(menu, "folder.properties")
-        self.Append(menu, "&Úpravy")
-
-    def _build_view_menu(self) -> None:
-        menu = wx.Menu()
-        self._append_action(menu, "view.toggle_preview")
-        self._append_action(menu, "view.sort_date")
-        self._append_action(menu, "view.toggle_threads", is_check=True)
-        menu.AppendSeparator()
-        self._append_action(menu, "view.extract_links")
-        self._append_action(menu, "view.extract_attachments")
-        self._append_action(menu, "view.raw_source")
-        self.Append(menu, "&Zobrazit")
-
-    def _build_message_menu(self) -> None:
-        menu = wx.Menu()
-        self._append_action(menu, "msg.new")
-        self._append_action(menu, "msg.reply")
-        self._append_action(menu, "msg.reply_all")
-        self._append_action(menu, "msg.forward")
-        menu.AppendSeparator()
-        self._append_action(menu, "msg.move")
-        self._append_action(menu, "msg.copy")
-        menu.AppendSeparator()
-        self._append_action(menu, "msg.mark_read")
-        self.Append(menu, "Zp&ráva")
-
-    def _build_tools_menu(self) -> None:
-        menu = wx.Menu()
-        self._append_action(menu, "tools.contacts")
-        self._append_action(menu, "tools.shortcuts")
-        self._append_action(menu, "tools.rules")
-        menu.AppendSeparator()
-        self._append_action(menu, "tools.empty_trash")
-        self._append_action(menu, "tools.db_maintenance")
-        menu.AppendSeparator()
-        self._append_action(menu, "tools.settings")
-        self.Append(menu, "&Nástroje")
-
-    def _build_help_menu(self) -> None:
-        menu = wx.Menu()
-        self._append_action(menu, "help.shortcuts")
-        self._append_action(menu, "help.audio_test")
-        self._append_action(menu, "help.event_log")
-        menu.AppendSeparator()
-        self._append_action(menu, "help.about")
-        self.Append(menu, "Nápov&ěda")
+    def enabled_action_ids(self) -> List[str]:
+        return [aid for aid, items in self.items_by_action.items() if any(i.IsEnabled() for i in items)]

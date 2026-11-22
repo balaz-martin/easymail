@@ -56,11 +56,20 @@ def test_default_registry_has_required_actions():
 
 def test_single_letter_shortcuts_disabled_by_default():
     registry = get_default_registry()
-    threads = registry.get("view.toggle_threads")
-    assert threads is not None
-    assert threads.default_shortcut == "G"
-    assert threads.is_single_letter is True
-    assert threads.is_enabled is False, "Single-letter shortcut G must be disabled by default (§13)"
+    from easymail.actions.registry import ActionScope as Scope
+
+    fresh = type(registry)()
+    letters = {a.action_id: a.single_letter for a in fresh.all_actions() if a.single_letter}
+    assert letters == {
+        "view.toggle_threads": "G", "msg.mark_read": "M", "msg.toggle_star": "S", "msg.mark_spam": "J",
+    }
+    assert all(not fresh.get(a).single_letter_enabled for a in letters), "disabled by default (§13, §28)"
+    assert fresh.get("view.toggle_threads").default_shortcut is None, "G is only a single-letter alternative"
+    assert fresh.single_letter_action("G", Scope.MESSAGE_LIST) is None
+    fresh.get("view.toggle_threads").single_letter_enabled = True
+    assert fresh.single_letter_action("G", Scope.MESSAGE_LIST) is None, "safe mode still on"
+    fresh.safe_single_letter = False
+    assert fresh.single_letter_action("g", Scope.MESSAGE_LIST) == "view.toggle_threads"
 
 
 def test_no_duplicate_action_ids():

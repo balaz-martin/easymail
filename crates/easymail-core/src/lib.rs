@@ -9,39 +9,41 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use easymail_crypto::{
-    account_credential_key, create_default_secret_store, deterministic_account_id,
-    deterministic_folder_id, get_default_database_path, SecretStore,
+    SecretStore, account_credential_key, create_default_secret_store, deterministic_account_id,
+    get_default_database_path,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod dto;
+pub mod imap_folders;
+pub mod imap_ops;
 pub mod logging;
 pub mod mime;
 pub mod oauth;
 pub mod outbox;
+pub mod outbox_service;
+pub mod rules;
 pub mod smtp;
+pub mod transfer;
 
 pub use dto::{CommandDto, QueryDto};
-pub use mime::{
-    clean_header_value, decode_base64_safely, decode_rfc2047, parse_raw_mime, ParsedMessage,
-};
+pub use mime::{ParsedMessage, clean_header_value, decode_base64_safely, decode_rfc2047, parse_raw_mime};
 pub use outbox::{
-    build_outgoing_mime_message, encode_base64_mime, extract_pure_email_address,
-    format_rfc5322_message, prepare_forward, prepare_reply, prepare_reply_all,
-    sanitize_attachment_filename, split_and_extract_email_addresses,
-    validate_safe_save_path, DraftAttachment, DraftItem, OutboxItem, OutboxState,
+    DraftAttachment, DraftItem, OutboxItem, OutboxState, build_outgoing_mime_message, encode_base64_mime,
+    extract_pure_email_address, format_rfc5322_message, prepare_forward, prepare_reply, prepare_reply_all,
+    sanitize_attachment_filename, split_and_extract_email_addresses, validate_safe_save_path,
 };
-pub use smtp::{send_smtp_message, test_smtp_login, MailSecurity, SmtpDeliveryResult};
+pub use smtp::{MailSecurity, SmtpDeliveryResult, send_smtp_message, test_smtp_login};
 
 /// Event envelope — specification section 3.4.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +78,14 @@ impl EventEnvelope {
 
     pub fn with_payload(mut self, payload: serde_json::Value) -> Self {
         self.payload = payload;
+        self
+    }
+
+    /// Add or replace one field of an object payload.
+    pub fn with_payload_field(mut self, key: &str, value: serde_json::Value) -> Self {
+        if let Some(obj) = self.payload.as_object_mut() {
+            obj.insert(key.to_string(), value);
+        }
         self
     }
 }
@@ -195,37 +205,78 @@ pub struct CoreConfig {
 
 impl Default for CoreConfig {
     fn default() -> Self {
-        Self {
-            database_path: get_default_database_path().to_string_lossy().to_string(),
-        }
+        Self { database_path: get_default_database_path().to_string_lossy().to_string() }
     }
 }
 
 struct EventQueue {
     queue: Mutex<VecDeque<EventEnvelope>>,
     notify: Condvar,
+    /// Structured log of every event (§16); `None` until the application sets one.
+    logger: std::sync::RwLock<Option<Arc<logging::Logger>>>,
+}
+
+/// Payload fields recorded in the log: states, codes and counts, never
+/// content (no subjects, bodies, addresses, server texts or secrets).
+const LOGGED_EVENT_FIELDS: &[&str] = &[
+    "status",
+    "state",
+    "code",
+    "message_key",
+    "phase",
+    "count",
+    "attempt_count",
+    "remaining_count",
+    "has_more",
+    "imported",
+    "failed",
+    "aborted",
+    "complete",
+    "reconciled",
+    "retryable",
+];
+
+/// The log record for one backend event (§16): severity from the event,
+/// the event type as code, the request id as correlation id, safe fields only.
+pub fn log_event_for(evt: &EventEnvelope) -> logging::LogEvent {
+    let t = evt.event_type.as_str();
+    let has_code = evt.payload.get("code").is_some_and(|c| !c.is_null() && c != "");
+    let severity = if t.contains("failed") || t.contains("error") || has_code {
+        logging::LogLevel::Error
+    } else if t.contains("delivery_unknown") || t.contains("removed") || t.contains("target_missing") {
+        logging::LogLevel::Warn
+    } else {
+        logging::LogLevel::Info
+    };
+    let component = t.split('.').next().unwrap_or("core").to_string();
+    let correlation = evt.request_id.clone().unwrap_or_else(|| evt.event_id.clone());
+    let mut record = logging::LogEvent::new(severity, component, t, correlation, "");
+    for key in LOGGED_EVENT_FIELDS {
+        if let Some(v) = evt.payload.get(*key).filter(|v| !v.is_null() && !v.is_object() && !v.is_array()) {
+            let _ = record.add_param(*key, v);
+        }
+    }
+    if let Some(acct) = evt.account_id.as_deref().or_else(|| evt.payload.get("account_id").and_then(|v| v.as_str())) {
+        let _ = record.add_param("account", logging::mask_emails(acct));
+    }
+    record
 }
 
 impl EventQueue {
     fn new() -> Self {
-        Self {
-            queue: Mutex::new(VecDeque::new()),
-            notify: Condvar::new(),
-        }
+        Self { queue: Mutex::new(VecDeque::new()), notify: Condvar::new(), logger: std::sync::RwLock::new(None) }
     }
 
     fn push(&self, evt: EventEnvelope) {
+        if let Some(logger) = self.logger.read().ok().and_then(|l| l.clone()) {
+            logger.log(&log_event_for(&evt));
+        }
         let mut q = self.queue.lock().unwrap();
         q.push_back(evt);
         self.notify.notify_one();
     }
 
-    fn poll(
-        &self,
-        max_items: usize,
-        timeout_ms: u64,
-        shutdown: &AtomicBool,
-    ) -> Vec<EventEnvelope> {
+    fn poll(&self, max_items: usize, timeout_ms: u64, shutdown: &AtomicBool) -> Vec<EventEnvelope> {
         if max_items == 0 {
             return Vec::new();
         }
@@ -244,10 +295,7 @@ impl EventQueue {
             if shutdown.load(Ordering::SeqCst) || timeout_ms == 0 {
                 return Vec::new();
             }
-            let (guard, waited) = self
-                .notify
-                .wait_timeout(q, Duration::from_millis(timeout_ms))
-                .unwrap();
+            let (guard, waited) = self.notify.wait_timeout(q, Duration::from_millis(timeout_ms)).unwrap();
             q = guard;
             if waited.timed_out() {
                 return Vec::new();
@@ -267,10 +315,7 @@ struct InFlight {
 
 impl InFlight {
     fn new() -> Self {
-        Self {
-            count: Mutex::new(0),
-            notify: Condvar::new(),
-        }
+        Self { count: Mutex::new(0), notify: Condvar::new() }
     }
 
     fn increment(&self) {
@@ -291,10 +336,7 @@ impl InFlight {
             if now >= deadline {
                 break;
             }
-            let (guard, waited) = self
-                .notify
-                .wait_timeout(n, deadline - now)
-                .unwrap();
+            let (guard, waited) = self.notify.wait_timeout(n, deadline - now).unwrap();
             n = guard;
             if waited.timed_out() {
                 break;
@@ -364,8 +406,25 @@ impl AccountItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredFolder {
+    /// Raw (modified UTF-7) name, used for SELECT.
     pub remote_name: String,
     pub special_use: Option<String>,
+    /// Decoded name for display.
+    #[serde(default)]
+    pub display_name: String,
+    /// `inbox` / `sent` for synchronised folders.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Hierarchy delimiter reported by LIST (`None`: flat namespace).
+    #[serde(default)]
+    pub delimiter: Option<String>,
+    /// False for `\Noselect` folders, which only contain other folders.
+    #[serde(default = "selectable_default")]
+    pub selectable: bool,
+}
+
+fn selectable_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -379,6 +438,23 @@ pub struct FetchedHeader {
     pub flags: Vec<String>,
     pub message_id: Option<String>,
     pub body_preview: Option<String>,
+    /// `To:` header (shown instead of the sender for sent mail).
+    #[serde(default)]
+    pub recipients: String,
+    /// Raw remote mailbox the header was fetched from.
+    #[serde(default)]
+    pub folder: String,
+    /// `inbox` / `sent`.
+    #[serde(default)]
+    pub folder_role: String,
+    /// Top-level `Content-Type` (attachment indicator for the list filter).
+    #[serde(default)]
+    pub content_type: String,
+    /// Threading headers (§14).
+    #[serde(default)]
+    pub in_reply_to: String,
+    #[serde(default)]
+    pub references: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,19 +510,20 @@ pub fn analyze_link_security(display_text: &str, destination_url: &str) -> LinkS
         .next()
         .unwrap_or("");
 
-    let is_ip = host_part.split('.').count() == 4
-        && host_part
-            .split('.')
-            .all(|seg| seg.parse::<u8>().is_ok());
+    let is_ip = host_part.split('.').count() == 4 && host_part.split('.').all(|seg| seg.parse::<u8>().is_ok());
     if is_ip {
         reasons.push("Cílová adresa odkazu je přímá číselná IP adresa namísto doménového jména".to_string());
     }
 
     if host_part.starts_with("xn--") || host_part.contains(".xn--") {
-        reasons.push("Odkaz používá mezinárodní doménu (IDN / Punycode), což může maskovat podvrženou doménu".to_string());
+        reasons
+            .push("Odkaz používá mezinárodní doménu (IDN / Punycode), což může maskovat podvrženou doménu".to_string());
     }
 
-    if (display_lower.contains("http://") || display_lower.contains("https://") || display_lower.contains(".cz") || display_lower.contains(".com"))
+    if (display_lower.contains("http://")
+        || display_lower.contains("https://")
+        || display_lower.contains(".cz")
+        || display_lower.contains(".com"))
         && !display_lower.is_empty()
     {
         let disp_host = display_lower
@@ -468,12 +545,7 @@ pub fn analyze_link_security(display_text: &str, destination_url: &str) -> LinkS
     }
 
     let is_suspicious = !reasons.is_empty();
-    LinkSecurityResult {
-        url: dest_trim.to_string(),
-        display_text: display_trim.to_string(),
-        is_suspicious,
-        reasons,
-    }
+    LinkSecurityResult { url: dest_trim.to_string(), display_text: display_trim.to_string(), is_suspicious, reasons }
 }
 
 pub fn parse_vcf_contacts(vcf_content: &str) -> Vec<ContactItem> {
@@ -492,11 +564,7 @@ pub fn parse_vcf_contacts(vcf_content: &str) -> Vec<ContactItem> {
             current_email.clear();
         } else if upper == "END:VCARD" {
             if in_vcard && !current_email.is_empty() {
-                let name = if current_name.is_empty() {
-                    current_email.clone()
-                } else {
-                    current_name.clone()
-                };
+                let name = if current_name.is_empty() { current_email.clone() } else { current_name.clone() };
                 contacts.push(ContactItem {
                     id: Uuid::new_v4().to_string(),
                     email_address: current_email.clone(),
@@ -512,10 +580,10 @@ pub fn parse_vcf_contacts(vcf_content: &str) -> Vec<ContactItem> {
                 if let Some(pos) = line_trimmed.find(':') {
                     current_name = clean_header_value(line_trimmed[pos + 1..].trim());
                 }
-            } else if upper.starts_with("EMAIL:") || upper.starts_with("EMAIL;") {
-                if let Some(pos) = line_trimmed.find(':') {
-                    current_email = line_trimmed[pos + 1..].trim().to_string();
-                }
+            } else if (upper.starts_with("EMAIL:") || upper.starts_with("EMAIL;"))
+                && let Some(pos) = line_trimmed.find(':')
+            {
+                current_email = line_trimmed[pos + 1..].trim().to_string();
             }
         }
     }
@@ -597,6 +665,86 @@ impl std::fmt::Debug for MailAuth {
 
 /// Resolve the credential for an account: an OAuth access token (refreshed
 /// when needed) for `oauth2` accounts, otherwise the stored password.
+/// Default undo-send delay (§7.2, §28).
+pub const DEFAULT_SEND_DELAY_SECONDS: u32 = 5;
+/// Minimum wait before sending restored messages after a start.
+const RESTORE_MIN_DELAY: Duration = Duration::from_secs(3);
+
+fn outbox_emitter(queue: Arc<EventQueue>) -> Arc<dyn Fn(EventEnvelope) + Send + Sync> {
+    Arc::new(move |evt| queue.push(evt))
+}
+
+/// Outbox item for the UI: queue state and envelope, never the message bytes.
+fn outbox_item_json(item: &OutboxItem) -> serde_json::Value {
+    serde_json::json!({
+        "id": item.id,
+        "account_id": item.account_id,
+        "recipients": item.recipients,
+        "subject": item.subject,
+        "status": item.state.as_str(),
+        "attempt_count": item.attempt_count,
+        "next_retry_at": item.next_retry_at,
+        "last_error": item.last_error,
+        "send_delay_seconds": item.send_delay_seconds,
+        "draft_id": item.draft_id,
+        "created_at": item.created_at,
+        "updated_at": item.updated_at,
+    })
+}
+
+/// One SMTP delivery of a stored outbox item (runs on a blocking thread).
+/// A missing account or credential is reported, never "sent"; a credential
+/// problem is not retried automatically (the user must sign in again).
+fn deliver_outbox_item(
+    accounts: &Mutex<HashMap<String, AccountItem>>,
+    secrets: &dyn SecretStore,
+    oauth_rt: &oauth::OAuthRuntime,
+    item: &OutboxItem,
+) -> SmtpDeliveryResult {
+    let Some(acct) = accounts.lock().unwrap().get(&item.account_id).cloned() else {
+        return SmtpDeliveryResult::Permanent("Účet, ze kterého se měla zpráva odeslat, není nastaven.".to_string());
+    };
+    let auth = match mail_auth_for(secrets, oauth_rt, &acct) {
+        Ok(auth) => auth,
+        Err(e) if e.retryable => {
+            return SmtpDeliveryResult::Retryable(format!("Přihlášení se dočasně nezdařilo ({}).", e.code));
+        }
+        Err(e) => {
+            return SmtpDeliveryResult::Permanent(format!(
+                "K účtu chybí platné přihlášení ({}). Přihlaste se znovu a zprávu odešlete znovu.",
+                e.code
+            ));
+        }
+    };
+    send_smtp_message(
+        &acct.smtp_host,
+        acct.smtp_port,
+        acct.smtp_security(),
+        acct.login_name(),
+        &auth,
+        &item.sender,
+        &item.recipients,
+        &item.serialized_message,
+    )
+}
+
+/// Server-side operation on one message (§4.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteMessageOp {
+    Move {
+        target: String,
+    },
+    Copy {
+        target: String,
+    },
+    /// Move to the account's Trash folder (`None`: no Trash known, refused).
+    Trash {
+        trash: Option<String>,
+    },
+    /// Expunge only this message (confirmed by the user).
+    Permanent,
+}
+
 pub(crate) fn mail_auth_for(
     store: &dyn SecretStore,
     oauth_rt: &oauth::OAuthRuntime,
@@ -614,17 +762,72 @@ pub(crate) fn mail_auth_for(
             .map(|(user, access_token)| MailAuth::XOAuth2 { user, access_token })
             .map_err(|f| f.to_core_error());
     }
-    let lookup = |k: &str| {
-        store
-            .retrieve(&account_credential_key(k))
-            .ok()
-            .flatten()
-            .filter(|b| !b.is_empty())
-    };
+    let lookup = |k: &str| store.retrieve(&account_credential_key(k)).ok().flatten().filter(|b| !b.is_empty());
     lookup(&acct.id)
         .or_else(|| lookup(&acct.email_address.to_ascii_lowercase()))
         .map(|b| MailAuth::Password(String::from_utf8_lossy(&b).to_string()))
         .ok_or_else(|| CoreError::new_code(ErrorCode::AuthRequired, "account.no_password"))
+}
+
+/// Account a local message belongs to (from its id). Without an account in the
+/// id (legacy ids) the only configured account is used; with several accounts
+/// nothing is guessed.
+fn account_for_message(
+    accounts: &Mutex<HashMap<String, AccountItem>>,
+    msg_ref: &imap_folders::MessageRef,
+) -> Option<AccountItem> {
+    let map = accounts.lock().unwrap();
+    match &msg_ref.account_id {
+        Some(id) => map.get(id).cloned(),
+        None if map.len() == 1 => map.values().next().cloned(),
+        None => None,
+    }
+}
+
+/// Account and remote mailbox for a message operation. Errors instead of
+/// falling back to INBOX, which would change a different message (§4.2).
+fn resolve_message_target(
+    accounts: &Mutex<HashMap<String, AccountItem>>,
+    folder_names: &imap_folders::FolderNames,
+    message_id: &str,
+) -> Result<(AccountItem, String, u32), CoreError> {
+    let msg_ref = imap_folders::parse_message_ref(message_id);
+    if msg_ref.uid == 0 {
+        return Err(CoreError::new_code(ErrorCode::MessageNotFound, "message.invalid_uid"));
+    }
+    let acct = account_for_message(accounts, &msg_ref)
+        .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"))?;
+    let mailbox = folder_names
+        .mailbox_for(&acct.id, &msg_ref)
+        .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "folder.unknown_mailbox"))?;
+    Ok((acct, mailbox, msg_ref.uid))
+}
+
+fn remote_failed_event(message_id: &str, err: &CoreError, request_id: &str) -> EventEnvelope {
+    EventEnvelope::new("message.remote_update_failed", Some(request_id.to_string()))
+        .with_payload(serde_json::json!({ "message_id": message_id, "code": err.code, "message_key": err.message_key }))
+}
+
+/// Remember the remote names of synchronised folders (e.g. the real Sent folder).
+fn remember_folder_names(names: &imap_folders::FolderNames, account_id: &str, folders: &[DiscoveredFolder]) {
+    if let Some(sent) = folders.iter().find(|f| f.role.as_deref() == Some(imap_folders::ROLE_SENT)) {
+        names.set(account_id, imap_folders::ROLE_SENT, &sent.remote_name);
+    }
+}
+
+/// Tell the UI which folder is synchronised as "Sent", or that none was found
+/// (with the discovered folder names, so the user can see what the server offers).
+fn sent_folder_report(account_id: &str, folders: &[DiscoveredFolder], request_id: &str) -> Option<EventEnvelope> {
+    let names: Vec<&str> = folders.iter().map(|f| f.display_name.as_str()).collect();
+    let (event_type, sent) = match folders.iter().find(|f| f.role.as_deref() == Some(imap_folders::ROLE_SENT)) {
+        Some(sent) => ("folder.sent_found", Some(sent.display_name.clone())),
+        None => ("folder.sent_not_found", None),
+    };
+    Some(
+        EventEnvelope::new(event_type, Some(request_id.to_string()))
+            .with_account_id(account_id.to_string())
+            .with_payload(serde_json::json!({ "account_id": account_id, "sent_folder": sent, "folders": names })),
+    )
 }
 
 /// Event telling the UI that an OAuth account must be signed in again.
@@ -681,26 +884,15 @@ fn connect_and_login_imap(
     email: &str,
     auth: &MailAuth,
 ) -> Result<BufReader<native_tls::TlsStream<TcpStream>>, CoreError> {
-    let tcp = TcpStream::connect_timeout(
-        &format!("{}:{}", host, port)
-            .parse()
-            .or_else(|_| {
-                use std::net::ToSocketAddrs;
-                format!("{}:{}", host, port)
-                    .to_socket_addrs()
-                    .map_err(|_| ())
-                    .and_then(|mut addrs| addrs.next().ok_or(()))
-            })
-            .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connect_failed"))?,
-        Duration::from_secs(10),
-    )
-    .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connect_timeout"))?;
+    let tcp = smtp::connect_any(host, port, Duration::from_secs(10)).map_err(|failure| match failure {
+        smtp::ConnectFailure::Resolve => CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connect_failed"),
+        smtp::ConnectFailure::Connect => CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connect_timeout"),
+    })?;
 
     tcp.set_read_timeout(Some(Duration::from_secs(25)))
         .map_err(|_| CoreError::new_code(ErrorCode::InternalError, "imap.socket_config"))?;
 
-    let connector = native_tls::TlsConnector::builder()
-        .build()
+    let connector = mail_tls_connector()
         .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_init_failed"))?;
 
     let mut stream = match security {
@@ -733,10 +925,7 @@ fn connect_and_login_imap(
                     break;
                 }
                 if line.starts_with("A00 ") {
-                    return Err(CoreError::new_code(
-                        ErrorCode::TlsValidationFailed,
-                        "imap.starttls_unsupported",
-                    ));
+                    return Err(CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.starttls_unsupported"));
                 }
             }
             let tls_stream = connector
@@ -752,23 +941,16 @@ fn connect_and_login_imap(
             let clean_pwd = password.replace('\\', "\\\\").replace('"', "\\\"");
             (format!("A01 LOGIN \"{}\" \"{}\"\r\n", clean_email, clean_pwd), false)
         }
-        MailAuth::XOAuth2 { user, access_token } => (
-            format!(
-                "A01 AUTHENTICATE XOAUTH2 {}\r\n",
-                oauth::xoauth2_initial_response(user, access_token)
-            ),
-            true,
-        ),
+        MailAuth::XOAuth2 { user, access_token } => {
+            (format!("A01 AUTHENTICATE XOAUTH2 {}\r\n", oauth::xoauth2_initial_response(user, access_token)), true)
+        }
     };
 
     stream
         .get_mut()
         .write_all(login_cmd.as_bytes())
         .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
-    stream
-        .get_mut()
-        .flush()
-        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+    stream.get_mut().flush().map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
 
     let mut login_ok = false;
     loop {
@@ -799,9 +981,114 @@ fn connect_and_login_imap(
     Ok(stream)
 }
 
+/// What one sync of an account covers besides INBOX and Sent (§6.1).
+#[derive(Debug, Clone, Default)]
+pub struct SyncOptions {
+    /// Only this folder (on-demand open of Trash, Junk or a custom folder).
+    pub only_folder: Option<String>,
+    /// Further folders synchronised in the same connection (the open folder on F5).
+    pub extra_folders: Vec<String>,
+    /// sync.folder with `role: "sent"`: only the account's Sent folder, found
+    /// in this connection's LIST and stored under the Sent role.
+    pub only_sent: bool,
+    /// Setting "synchronise all folders": every other selectable folder too,
+    /// after Inbox, Sent and the extra folders, in the same connection.
+    pub all_folders: bool,
+    /// Folder names already stored locally, and the stored ones that hold
+    /// messages with their UIDVALIDITY: used to recognise renamed folders.
+    pub known_names: std::collections::HashSet<String>,
+    pub cached_folders: Vec<(String, u32)>,
+}
+
+/// The remaining folders for "synchronise all folders": every selectable
+/// listed folder not already a target, in LIST order (never `\Noselect`).
+fn all_folder_targets(folders: &[DiscoveredFolder], taken: &[(String, &'static str)]) -> Vec<(String, &'static str)> {
+    folders
+        .iter()
+        .filter(|f| f.selectable && !f.remote_name.eq_ignore_ascii_case("INBOX"))
+        .filter(|f| !taken.iter().any(|(n, _)| n == &f.remote_name))
+        .map(|f| (f.remote_name.clone(), imap_folders::ROLE_FOLDER))
+        .collect()
+}
+
+impl SyncOptions {
+    /// Options from command params: `folder` (sync.folder), `extra_folders`
+    /// and `folder_inventory` keyed by account id.
+    pub fn from_params(params: &serde_json::Value, account_id: &str, only_folder: Option<String>) -> Self {
+        let strings = |v: Option<&serde_json::Value>| -> Vec<String> {
+            v.and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_string).collect())
+                .unwrap_or_default()
+        };
+        let inventory = params.get("folder_inventory").and_then(|i| i.get(account_id));
+        let only_sent =
+            only_folder.is_none() && params.get("role").and_then(|v| v.as_str()) == Some(imap_folders::ROLE_SENT);
+        Self {
+            only_folder,
+            only_sent,
+            extra_folders: strings(params.get("extra_folders").and_then(|e| e.get(account_id))),
+            all_folders: params.get("all_folders").and_then(|v| v.as_bool()).unwrap_or(false),
+            known_names: strings(inventory.and_then(|i| i.get("names"))).into_iter().collect(),
+            cached_folders: inventory
+                .and_then(|i| i.get("cached"))
+                .and_then(|c| c.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| {
+                            Some((c.get("name")?.as_str()?.to_string(), c.get("uidvalidity")?.as_u64()? as u32))
+                        })
+                        .filter(|(_, uv)| *uv != 0)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Renamed folders: a stored folder with cached mail is no longer listed and
+/// exactly one newly listed folder has the same UIDVALIDITY (RFC 3501 keeps it
+/// on RENAME). `status_of` asks the server; it is called only when a cached
+/// folder vanished, and only for folders that are new to us.
+pub fn detect_renames(
+    listed: &[DiscoveredFolder],
+    opts: &SyncOptions,
+    mut status_of: impl FnMut(&str) -> Option<u32>,
+) -> Vec<(String, String)> {
+    let listed_names: std::collections::HashSet<&str> = listed.iter().map(|f| f.remote_name.as_str()).collect();
+    let vanished: Vec<&(String, u32)> = opts
+        .cached_folders
+        .iter()
+        .filter(|(n, _)| !listed_names.contains(n.as_str()) && !n.eq_ignore_ascii_case("INBOX"))
+        .collect();
+    if vanished.is_empty() {
+        return Vec::new();
+    }
+    let candidates: Vec<(String, u32)> = listed
+        .iter()
+        .filter(|f| {
+            f.selectable && !opts.known_names.contains(&f.remote_name) && !f.remote_name.eq_ignore_ascii_case("INBOX")
+        })
+        .filter_map(|f| status_of(&f.remote_name).map(|uv| (f.remote_name.clone(), uv)))
+        .collect();
+    vanished
+        .iter()
+        .filter_map(|(old, uv)| {
+            let mut matches = candidates.iter().filter(|(_, c)| c == uv);
+            match (matches.next(), matches.next()) {
+                (Some((new, _)), None) => Some((old.clone(), new.clone())),
+                _ => None, // none or ambiguous: treat as removed
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct ImapSyncResult {
     pub folders: Vec<DiscoveredFolder>,
+    /// Pairs (old remote name, new remote name) of renamed folders.
+    pub renamed: Vec<(String, String)>,
+    /// The server finished LIST with OK: `folders` is the complete list.
+    pub folders_complete: bool,
     pub headers: Vec<FetchedHeader>,
     pub remaining_count: usize,
     pub has_more: bool,
@@ -822,7 +1109,7 @@ fn fetch_headers_by_uids(
 
     let tag = format!("FU{:04}", tag_seq);
     let fetch_cmd = format!(
-        "{} UID FETCH {} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE MESSAGE-ID)])\r\n",
+        "{} UID FETCH {} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE MESSAGE-ID CONTENT-TYPE IN-REPLY-TO REFERENCES)])\r\n",
         tag, uid_sequence
     );
 
@@ -830,24 +1117,26 @@ fn fetch_headers_by_uids(
         .get_mut()
         .write_all(fetch_cmd.as_bytes())
         .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
-    stream
-        .get_mut()
-        .flush()
-        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+    stream.get_mut().flush().map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
 
     let mut headers = Vec::new();
-    let mut current_uid: u32 = 0;
-    let mut current_size: u32 = 1024;
-    let mut current_from = String::from("Neznámý odesílatel");
-    let mut current_subject = String::from("(Bez předmětu)");
-    let mut current_date = String::from("Dnes");
-    let mut current_msg_id: Option<String> = None;
-    let mut current_flags: Vec<String> = Vec::new();
-    let mut in_msg = false;
+    // State of the FETCH response being read: UID/size/flags from the FETCH
+    // line, header bytes from the literal that follows (folded lines included).
+    let mut current: Option<(u32, u32, Vec<String>)> = None;
+    let mut header_buf: Vec<u8> = Vec::new();
 
     let ok_tag = format!("{} OK", tag);
     let no_tag = format!("{} NO", tag);
     let bad_tag = format!("{} BAD", tag);
+
+    let finish = |current: &mut Option<(u32, u32, Vec<String>)>, buf: &mut Vec<u8>, out: &mut Vec<FetchedHeader>| {
+        if let Some((uid, size, flags)) = current.take()
+            && uid > 0
+        {
+            out.push(header_from_block(uid, uidvalidity, size, flags, buf));
+        }
+        buf.clear();
+    };
 
     loop {
         let mut line = String::new();
@@ -855,99 +1144,118 @@ fn fetch_headers_by_uids(
             break;
         }
 
-        if line.starts_with("* ") && line.contains("FETCH") {
-            if in_msg && current_uid > 0 {
-                headers.push(FetchedHeader {
-                    uid: current_uid,
-                    uidvalidity,
-                    sender: clean_header_value(&current_from),
-                    subject: clean_header_value(&current_subject),
-                    date: clean_header_value(&current_date),
-                    size: current_size,
-                    flags: current_flags.clone(),
-                    message_id: current_msg_id.clone(),
-                    body_preview: None,
-                });
-            }
-            in_msg = true;
-            current_uid = 0;
-            current_size = 1024;
-            current_from = String::from("Neznámý odesílatel");
-            current_subject = String::from("(Bez předmětu)");
-            current_date = String::from("Dnes");
-            current_msg_id = None;
-            current_flags = Vec::new();
-
-            if let Some(pos) = line.find("RFC822.SIZE ") {
-                let rest = &line[pos + 12..];
-                if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
-                    current_size = rest[..end].parse::<u32>().unwrap_or(1024);
-                }
-            }
-            if let Some(pos) = line.find("FLAGS (") {
-                let rest = &line[pos + 7..];
-                if let Some(end) = rest.find(')') {
-                    current_flags = rest[..end]
-                        .split_whitespace()
-                        .map(|s| s.to_string())
-                        .collect();
-                }
-            }
-        }
-
-        if let Some(pos) = line.find("UID ") {
-            let rest = &line[pos + 4..];
-            let end_idx = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-            if let Ok(u) = rest[..end_idx].parse::<u32>() {
-                if u > 0 {
-                    current_uid = u;
-                }
-            }
-        }
-
-        if line.to_ascii_lowercase().starts_with("from: ") {
-            current_from = line[6..].trim().to_string();
-        } else if line.to_ascii_lowercase().starts_with("subject: ") {
-            current_subject = line[9..].trim().to_string();
-        } else if line.to_ascii_lowercase().starts_with("date: ") {
-            current_date = line[6..].trim().to_string();
-        } else if line.to_ascii_lowercase().starts_with("message-id: ") {
-            current_msg_id = Some(line[12..].trim().to_string());
-        }
-
         if line.starts_with(&ok_tag) || line.starts_with(&no_tag) || line.starts_with(&bad_tag) {
-            if in_msg && current_uid > 0 {
-                headers.push(FetchedHeader {
-                    uid: current_uid,
-                    uidvalidity,
-                    sender: clean_header_value(&current_from),
-                    subject: clean_header_value(&current_subject),
-                    date: clean_header_value(&current_date),
-                    size: current_size,
-                    flags: current_flags,
-                    message_id: current_msg_id,
-                    body_preview: None,
-                });
-            }
+            finish(&mut current, &mut header_buf, &mut headers);
             break;
+        }
+
+        if line.starts_with("* ") && line.contains("FETCH") {
+            finish(&mut current, &mut header_buf, &mut headers);
+            let mut state = parse_fetch_line(&line);
+            // The header block is a literal `{n}`: read exactly n bytes, then
+            // the rest of the response, which may still carry UID / FLAGS.
+            if let Some(len) = trailing_literal(&line) {
+                if let Ok(data) = read_imap_literal_data(stream, len) {
+                    header_buf = data;
+                }
+                let mut tail = String::new();
+                if stream.read_line(&mut tail).is_ok() {
+                    let more = parse_fetch_line(&tail);
+                    state.0 = state.0.or(more.0);
+                    state.1 = state.1.or(more.1);
+                    state.2 = state.2.or(more.2);
+                }
+            }
+            current = Some((state.0.unwrap_or(0), state.1.unwrap_or(1024), state.2.unwrap_or_default()));
+            continue;
+        }
+
+        if current.is_some() {
+            header_buf.extend_from_slice(line.as_bytes());
         }
     }
 
     Ok(headers)
 }
 
-fn query_all_server_uids(
-    stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
-) -> Result<Vec<u32>, CoreError> {
+/// Header block size limit (§9.1); larger literals are not read as headers.
+const MAX_HEADER_LITERAL: usize = 64 * 1024;
+
+/// Length of a literal `{n}` that ends a response line.
+fn trailing_literal(line: &str) -> Option<usize> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if !trimmed.ends_with('}') {
+        return None;
+    }
+    let open = trimmed.rfind('{')?;
+    let n = trimmed[open + 1..trimmed.len() - 1].parse::<usize>().ok()?;
+    (n > 0 && n <= MAX_HEADER_LITERAL).then_some(n)
+}
+
+/// UID, RFC822.SIZE and FLAGS present on a FETCH response line. Only response
+/// lines are parsed, never header text, so "UID 5" in a subject cannot change
+/// the message identity.
+fn parse_fetch_line(line: &str) -> (Option<u32>, Option<u32>, Option<Vec<String>>) {
+    let number_after = |key: &str| -> Option<u32> {
+        let pos = line.find(key)?;
+        let rest = &line[pos + key.len()..];
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    };
+    let flags = line.find("FLAGS (").and_then(|pos| {
+        let rest = &line[pos + 7..];
+        rest.find(')').map(|end| rest[..end].split_whitespace().map(str::to_string).collect())
+    });
+    (number_after("UID ").filter(|u| *u > 0), number_after("RFC822.SIZE "), flags)
+}
+
+/// Build a header record from the raw header block (RFC 5322, folded lines
+/// unfolded and RFC 2047 decoded by the parser). Malformed input gives defaults.
+fn header_from_block(uid: u32, uidvalidity: u32, size: u32, flags: Vec<String>, block: &[u8]) -> FetchedHeader {
+    // The literal ends with the closing ")" of the FETCH response.
+    let trimmed: &[u8] = {
+        let mut end = block.len();
+        while end > 0 && matches!(block[end - 1], b'\r' | b'\n' | b')' | b' ') {
+            end -= 1;
+        }
+        &block[..end]
+    };
+    let mut with_end = trimmed.to_vec();
+    with_end.extend_from_slice(b"\r\n\r\n");
+    let parsed = mailparse::parse_headers(&with_end).map(|(h, _)| h).unwrap_or_default();
+    let get = |name: &str| {
+        parsed
+            .iter()
+            .find(|h| h.get_key().eq_ignore_ascii_case(name))
+            .map(|h| clean_header_value(&h.get_value()))
+            .filter(|v| !v.is_empty())
+    };
+    FetchedHeader {
+        uid,
+        uidvalidity,
+        sender: get("From").unwrap_or_else(|| "Neznámý odesílatel".to_string()),
+        subject: get("Subject").unwrap_or_else(|| "(Bez předmětu)".to_string()),
+        date: get("Date").unwrap_or_default(),
+        size,
+        flags,
+        message_id: get("Message-ID"),
+        body_preview: None,
+        recipients: get("To").unwrap_or_default(),
+        folder: String::new(),
+        folder_role: String::new(),
+        content_type: get("Content-Type").unwrap_or_default(),
+        in_reply_to: get("In-Reply-To").unwrap_or_default(),
+        references: get("References").unwrap_or_default(),
+    }
+}
+
+fn query_all_server_uids(stream: &mut BufReader<native_tls::TlsStream<TcpStream>>) -> Result<Vec<u32>, CoreError> {
     let search_cmd = "S01 UID SEARCH ALL\r\n";
     stream
         .get_mut()
         .write_all(search_cmd.as_bytes())
         .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
-    stream
-        .get_mut()
-        .flush()
-        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+    stream.get_mut().flush().map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
 
     let mut uids = Vec::new();
     loop {
@@ -955,8 +1263,8 @@ fn query_all_server_uids(
         if stream.read_line(&mut line).is_err() || line.is_empty() {
             break;
         }
-        if line.starts_with("* SEARCH") {
-            for token in line[8..].split_whitespace() {
+        if let Some(rest) = line.strip_prefix("* SEARCH") {
+            for token in rest.split_whitespace() {
                 if let Ok(uid) = token.parse::<u32>() {
                     uids.push(uid);
                 }
@@ -976,8 +1284,9 @@ fn sync_imap_account_progressive<F>(
     security: MailSecurity,
     email: &str,
     auth: &MailAuth,
-    existing_uids: Option<&HashSet<u32>>,
+    known: Option<&HashMap<String, imap_folders::KnownFolder>>,
     cancel_flag: &AtomicBool,
+    opts: &SyncOptions,
     mut on_batch: F,
 ) -> Result<ImapSyncResult, CoreError>
 where
@@ -989,163 +1298,269 @@ where
 
     let mut stream = connect_and_login_imap(host, port, security, email, auth)?;
 
-    let list_cmd = "A02 LIST \"\" \"*\"\r\n";
-    let _ = stream.get_mut().write_all(list_cmd.as_bytes());
+    // §6.1 steps 2–3: discover folders and their special-use roles.
+    let _ = stream.get_mut().write_all(b"A02 LIST \"\" \"*\"\r\n");
     let _ = stream.get_mut().flush();
 
-    let mut folders = Vec::new();
+    let mut folders: Vec<DiscoveredFolder> = Vec::new();
+    let mut folders_complete = false;
     loop {
         let mut line = String::new();
         if stream.read_line(&mut line).is_err() || line.is_empty() {
             break;
         }
-        if line.starts_with("* LIST") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if let Some(last) = parts.last() {
-                let name = last.trim_matches('"').to_string();
-                let mut special_use = None;
-                if line.to_ascii_uppercase().contains("\\INBOX") || name.eq_ignore_ascii_case("INBOX") {
-                    special_use = Some("\\Inbox".to_string());
-                } else if line.to_ascii_uppercase().contains("\\SENT") {
-                    special_use = Some("\\Sent".to_string());
-                } else if line.to_ascii_uppercase().contains("\\TRASH") {
-                    special_use = Some("\\Trash".to_string());
-                } else if line.to_ascii_uppercase().contains("\\DRAFTS") {
-                    special_use = Some("\\Drafts".to_string());
-                }
-                folders.push(DiscoveredFolder {
-                    remote_name: name,
-                    special_use,
-                });
+        // Mailbox name sent as a literal: `* LIST (...) "/" {n}` + n bytes + CRLF.
+        if let Some((n, prefix)) = imap_folders::list_literal(&line) {
+            let mut name = vec![0u8; n];
+            if std::io::Read::read_exact(&mut stream, &mut name).is_err() {
+                break;
             }
+            let mut rest = String::new();
+            let _ = stream.read_line(&mut rest);
+            let name = String::from_utf8_lossy(&name).into_owned();
+            line = format!("{prefix} {}\r\n", imap_folders::quote_mailbox(&name));
+        }
+        if let Some(entry) = imap_folders::parse_list_line(&line) {
+            let role = imap_folders::folder_role(&entry);
+            let special_use = imap_folders::special_use(&entry).map(str::to_string);
+            folders.push(DiscoveredFolder {
+                display_name: imap_folders::decode_imap_utf7(&entry.raw_name),
+                delimiter: entry.delimiter.map(String::from),
+                selectable: entry.selectable(),
+                remote_name: entry.raw_name,
+                special_use,
+                role: role.map(str::to_string),
+            });
+        }
+        if line.starts_with("A02 OK") {
+            folders_complete = true;
         }
         if line.starts_with("A02 OK") || line.starts_with("A02 NO") || line.starts_with("A02 BAD") {
             break;
         }
     }
-
-    if folders.is_empty() {
-        folders.push(DiscoveredFolder {
-            remote_name: "INBOX".to_string(),
-            special_use: Some("\\Inbox".to_string()),
-        });
+    if !folders.iter().any(|f| f.role.as_deref() == Some(imap_folders::ROLE_INBOX)) {
+        folders.insert(
+            0,
+            DiscoveredFolder {
+                remote_name: "INBOX".to_string(),
+                display_name: "INBOX".to_string(),
+                special_use: Some("\\Inbox".to_string()),
+                role: Some(imap_folders::ROLE_INBOX.to_string()),
+                delimiter: None,
+                selectable: true,
+            },
+        );
     }
 
-    let select_cmd = "A03 SELECT INBOX\r\n";
-    let _ = stream.get_mut().write_all(select_cmd.as_bytes());
-    let _ = stream.get_mut().flush();
-
-    let mut exists_count: u32 = 0;
-    let mut uidvalidity: u32 = 1;
-
-    loop {
-        let mut line = String::new();
-        if stream.read_line(&mut line).is_err() || line.is_empty() {
-            break;
-        }
-        if line.to_ascii_uppercase().contains("EXISTS") {
-            for token in line.split_whitespace() {
-                if let Ok(c) = token.parse::<u32>() {
-                    if c > exists_count {
-                        exists_count = c;
-                    }
+    // Synchronised folders: INBOX first, then the (first) Sent folder; or only
+    // the one folder the user opened (Trash, Junk, custom), which must exist.
+    // A STATUS per new folder, only when a folder with cached mail vanished.
+    let mut status_tag = 0u32;
+    let renamed = if folders_complete {
+        detect_renames(&folders, opts, |name| {
+            status_tag += 1;
+            let tag = format!("RN{status_tag:03}");
+            let cmd = format!("{tag} STATUS {} (UIDVALIDITY)\r\n", imap_folders::quote_mailbox(name));
+            stream.get_mut().write_all(cmd.as_bytes()).ok()?;
+            stream.get_mut().flush().ok()?;
+            let mut uv = None;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).ok()? == 0 {
+                    return None;
+                }
+                if let Some(pos) = line.to_ascii_uppercase().find("UIDVALIDITY ") {
+                    let rest = &line[pos + 12..];
+                    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+                    uv = rest[..end].parse().ok();
+                }
+                if line.starts_with(&format!("{tag} ")) {
+                    return if line.starts_with(&format!("{tag} OK")) { uv } else { None };
                 }
             }
+        })
+    } else {
+        Vec::new()
+    };
+
+    let only_folder = opts.only_folder.as_deref();
+    let sent_folder = folders.iter().find(|f| f.role.as_deref() == Some(imap_folders::ROLE_SENT));
+    let targets: Vec<(String, &'static str)> = match only_folder {
+        // Opening Sent: only that folder, under its role (same ids as in every sync).
+        None if opts.only_sent => match sent_folder {
+            Some(sent) => vec![(sent.remote_name.clone(), imap_folders::ROLE_SENT)],
+            None => {
+                let _ = stream.get_mut().write_all(b"Z98 LOGOUT\r\n");
+                return Err(CoreError::new_code(ErrorCode::MessageNotFound, "folder.sent_unknown"));
+            }
+        },
+        Some(name) => {
+            if !folders.iter().any(|f| f.remote_name == name) {
+                let _ = stream.get_mut().write_all(b"Z98 LOGOUT\r\n");
+                return Err(CoreError::new_code(ErrorCode::MessageNotFound, "folder.unknown_mailbox"));
+            }
+            // The Sent folder keeps its role also when it is opened by name.
+            let role = if sent_folder.is_some_and(|s| s.remote_name == name) {
+                imap_folders::ROLE_SENT
+            } else {
+                imap_folders::ROLE_FOLDER
+            };
+            vec![(name.to_string(), role)]
         }
-        if line.to_ascii_uppercase().contains("UIDVALIDITY") {
-            if let Some(pos) = line.to_ascii_uppercase().find("UIDVALIDITY ") {
-                let rest = &line[pos + 12..];
-                if let Some(end) = rest.find(|c: char| !c.is_ascii_digit()) {
-                    if let Ok(uv) = rest[..end].parse::<u32>() {
-                        uidvalidity = uv;
-                    }
+        None => {
+            let mut t = vec![("INBOX".to_string(), imap_folders::ROLE_INBOX)];
+            if let Some(sent) = sent_folder {
+                t.push((sent.remote_name.clone(), imap_folders::ROLE_SENT));
+            }
+            // The folder open in the UI, in the same connection (no second login).
+            for extra in &opts.extra_folders {
+                let listed = folders.iter().any(|f| &f.remote_name == extra && f.selectable);
+                if listed && !t.iter().any(|(n, _)| n == extra) {
+                    t.push((extra.clone(), imap_folders::ROLE_FOLDER));
                 }
             }
+            if opts.all_folders {
+                t.extend(all_folder_targets(&folders, &t));
+            }
+            t
         }
-        if line.starts_with("A03 OK") || line.starts_with("A03 NO") || line.starts_with("A03 BAD") {
+    };
+
+    const CHUNK_SIZE: usize = 200;
+    let mut all_fetched_headers: Vec<FetchedHeader> = Vec::new();
+    let mut tag_counter = 10;
+
+    for (index, (mailbox, role)) in targets.iter().enumerate() {
+        if cancel_flag.load(Ordering::SeqCst) {
             break;
         }
-    }
-
-    if exists_count == 0 {
-        let _ = stream.get_mut().write_all(b"Z99 LOGOUT\r\n");
+        let tag = format!("SL{:02}", index);
+        let select_cmd = format!("{tag} SELECT {}\r\n", imap_folders::quote_mailbox(mailbox));
+        let _ = stream.get_mut().write_all(select_cmd.as_bytes());
         let _ = stream.get_mut().flush();
-        return Ok(ImapSyncResult {
-            folders,
-            headers: Vec::new(),
-            remaining_count: 0,
-            has_more: false,
-        });
-    }
 
-    let mut server_uids = query_all_server_uids(&mut stream)?;
-    if server_uids.is_empty() && exists_count > 0 {
-        let uid_cmd = format!("S02 FETCH 1:{} (UID)\r\n", exists_count);
-        let _ = stream.get_mut().write_all(uid_cmd.as_bytes());
-        let _ = stream.get_mut().flush();
+        let mut exists_count: u32 = 0;
+        let mut uidvalidity: u32 = 0;
+        let mut selected = false;
         loop {
             let mut line = String::new();
             if stream.read_line(&mut line).is_err() || line.is_empty() {
                 break;
             }
-            if let Some(pos) = line.find("UID ") {
-                let rest = &line[pos + 4..];
-                let end_idx = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-                if let Ok(u) = rest[..end_idx].parse::<u32>() {
-                    if u > 0 {
-                        server_uids.push(u);
-                    }
+            let upper = line.to_ascii_uppercase();
+            if upper.starts_with("* ")
+                && upper.contains(" EXISTS")
+                && let Some(n) = line.split_whitespace().nth(1).and_then(|t| t.parse::<u32>().ok())
+            {
+                exists_count = n;
+            }
+            if let Some(pos) = upper.find("UIDVALIDITY ") {
+                let rest = &line[pos + 12..];
+                let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+                if let Ok(uv) = rest[..end].parse::<u32>() {
+                    uidvalidity = uv;
                 }
             }
-            if line.starts_with("S02 OK") || line.starts_with("S02 NO") || line.starts_with("S02 BAD") {
+            if line.starts_with(&format!("{tag} OK")) {
+                selected = true;
+                break;
+            }
+            if line.starts_with(&format!("{tag} NO")) || line.starts_with(&format!("{tag} BAD")) {
                 break;
             }
         }
-    }
-
-    let empty_set = HashSet::new();
-    let local_set = existing_uids.unwrap_or(&empty_set);
-
-    let mut missing_uids: Vec<u32> = server_uids
-        .into_iter()
-        .filter(|uid| !local_set.contains(uid))
-        .collect();
-
-    missing_uids.sort_unstable_by(|a, b| b.cmp(a));
-
-    const CHUNK_SIZE: usize = 200;
-    let mut all_fetched_headers: Vec<FetchedHeader> = Vec::new();
-    let mut tag_counter = 10;
-    let total_missing = missing_uids.len();
-    let mut processed_so_far = 0;
-
-    for chunk in missing_uids.chunks(CHUNK_SIZE) {
-        if cancel_flag.load(Ordering::SeqCst) {
-            break;
+        if !selected || exists_count == 0 {
+            continue;
         }
 
-        tag_counter += 1;
-        let mut batch_headers = fetch_headers_by_uids(&mut stream, chunk, uidvalidity, tag_counter)?;
-        batch_headers.sort_unstable_by(|a, b| b.uid.cmp(&a.uid));
-
-        processed_so_far += chunk.len();
-        let remaining_count = total_missing.saturating_sub(processed_so_far);
-        let has_more = remaining_count > 0;
-
-        if !batch_headers.is_empty() {
-            on_batch(&folders, &batch_headers, remaining_count, has_more)?;
-            all_fetched_headers.extend(batch_headers);
+        let mut server_uids = query_all_server_uids(&mut stream)?;
+        if server_uids.is_empty() {
+            let uid_cmd = format!("S02 FETCH 1:{} (UID)\r\n", exists_count);
+            let _ = stream.get_mut().write_all(uid_cmd.as_bytes());
+            let _ = stream.get_mut().flush();
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).is_err() || line.is_empty() {
+                    break;
+                }
+                if let Some(pos) = line.find("UID ") {
+                    let rest = &line[pos + 4..];
+                    let end_idx = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+                    if let Ok(u) = rest[..end_idx].parse::<u32>()
+                        && u > 0
+                    {
+                        server_uids.push(u);
+                    }
+                }
+                if line.starts_with("S02 OK") || line.starts_with("S02 NO") || line.starts_with("S02 BAD") {
+                    break;
+                }
+            }
         }
 
-        std::thread::sleep(Duration::from_millis(20));
+        // Only what is not stored locally yet (UIDVALIDITY-aware, §4.2).
+        // Known state is keyed by role, or by the remote name for on-demand folders.
+        let known_key = if *role == imap_folders::ROLE_FOLDER { mailbox.as_str() } else { *role };
+        let missing = imap_folders::missing_uids(&server_uids, uidvalidity, known.and_then(|k| k.get(known_key)));
+        let total_missing = missing.len();
+        let mut processed_so_far = 0;
+
+        for chunk in missing.chunks(CHUNK_SIZE) {
+            if cancel_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            tag_counter += 1;
+            let mut batch_headers = fetch_headers_by_uids(&mut stream, chunk, uidvalidity, tag_counter)?;
+            for h in &mut batch_headers {
+                h.folder = mailbox.clone();
+                h.folder_role = role.to_string();
+            }
+            batch_headers.sort_unstable_by_key(|h| std::cmp::Reverse(h.uid));
+
+            processed_so_far += chunk.len();
+            let remaining_count = total_missing.saturating_sub(processed_so_far);
+            let has_more = remaining_count > 0;
+
+            if !batch_headers.is_empty() {
+                on_batch(&folders, &batch_headers, remaining_count, has_more)?;
+                all_fetched_headers.extend(batch_headers);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Headers of older stored messages that lack the newer fields
+        // (Content-Type, In-Reply-To, References), only when UIDVALIDITY is unchanged.
+        let known_folder = known.and_then(|k| k.get(known_key));
+        let server_set: std::collections::HashSet<u32> = server_uids.iter().copied().collect();
+        let refresh: Vec<u32> = known_folder
+            .filter(|k| k.uidvalidity == uidvalidity)
+            .map(|k| k.refresh.iter().copied().filter(|u| server_set.contains(u)).take(MAX_HEADER_REFRESH).collect())
+            .unwrap_or_default();
+        for chunk in refresh.chunks(CHUNK_SIZE) {
+            if cancel_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            tag_counter += 1;
+            let mut batch_headers = fetch_headers_by_uids(&mut stream, chunk, uidvalidity, tag_counter)?;
+            for h in &mut batch_headers {
+                h.folder = mailbox.clone();
+                h.folder_role = role.to_string();
+            }
+            if !batch_headers.is_empty() {
+                on_batch(&folders, &batch_headers, 0, false)?;
+            }
+        }
     }
 
     let _ = stream.get_mut().write_all(b"Z99 LOGOUT\r\n");
     let _ = stream.get_mut().flush();
 
-    all_fetched_headers.sort_unstable_by(|a, b| b.uid.cmp(&a.uid));
+    all_fetched_headers.sort_unstable_by_key(|h| std::cmp::Reverse(h.uid));
     Ok(ImapSyncResult {
         folders,
+        renamed,
+        folders_complete,
         headers: all_fetched_headers,
         remaining_count: 0,
         has_more: false,
@@ -1168,10 +1583,11 @@ pub fn update_imap_message_flag(
     let clean_mailbox = mailbox.replace('"', "");
     let select_box = if clean_mailbox.trim().is_empty() { "INBOX" } else { &clean_mailbox };
     let select_cmd = format!("F01 SELECT \"{}\"\r\n", select_box);
-    stream.get_mut().write_all(select_cmd.as_bytes())
+    stream
+        .get_mut()
+        .write_all(select_cmd.as_bytes())
         .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
-    stream.get_mut().flush()
-        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+    stream.get_mut().flush().map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
 
     loop {
         let mut line = String::new();
@@ -1188,10 +1604,11 @@ pub fn update_imap_message_flag(
 
     let op = if add { "+FLAGS" } else { "-FLAGS" };
     let store_cmd = format!("F02 UID STORE {} {} ({})\r\n", uid, op, flag);
-    stream.get_mut().write_all(store_cmd.as_bytes())
+    stream
+        .get_mut()
+        .write_all(store_cmd.as_bytes())
         .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
-    stream.get_mut().flush()
-        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+    stream.get_mut().flush().map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
 
     loop {
         let mut line = String::new();
@@ -1222,7 +1639,10 @@ pub fn update_imap_message_flag(
     Ok(())
 }
 
-fn read_imap_literal_data(stream: &mut BufReader<native_tls::TlsStream<TcpStream>>, literal_len: usize) -> std::io::Result<Vec<u8>> {
+fn read_imap_literal_data(
+    stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
+    literal_len: usize,
+) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; literal_len];
     stream.read_exact(&mut buf)?;
     Ok(buf)
@@ -1237,15 +1657,30 @@ fn fetch_imap_message_body_internal(
     mailbox: &str,
     uid: u32,
 ) -> Result<String, CoreError> {
+    fetch_imap_message_raw(host, port, security, email, auth, mailbox, uid)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Exact bytes of one message (`BODY.PEEK[]`, so it is not marked read).
+fn fetch_imap_message_raw(
+    host: &str,
+    port: u16,
+    security: MailSecurity,
+    email: &str,
+    auth: &MailAuth,
+    mailbox: &str,
+    uid: u32,
+) -> Result<Vec<u8>, CoreError> {
     let mut stream = connect_and_login_imap(host, port, security, email, auth)?;
 
     let clean_mailbox = mailbox.replace('"', "");
     let select_box = if clean_mailbox.trim().is_empty() { "INBOX" } else { &clean_mailbox };
     let select_cmd = format!("B02 SELECT \"{}\"\r\n", select_box);
-    stream.get_mut().write_all(select_cmd.as_bytes())
+    stream
+        .get_mut()
+        .write_all(select_cmd.as_bytes())
         .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
-    stream.get_mut().flush()
-        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+    stream.get_mut().flush().map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
 
     loop {
         let mut line = String::new();
@@ -1261,10 +1696,11 @@ fn fetch_imap_message_body_internal(
     }
 
     let fetch_cmd = format!("B03 UID FETCH {} (BODY.PEEK[])\r\n", uid);
-    stream.get_mut().write_all(fetch_cmd.as_bytes())
+    stream
+        .get_mut()
+        .write_all(fetch_cmd.as_bytes())
         .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.send_failed"))?;
-    stream.get_mut().flush()
-        .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
+    stream.get_mut().flush().map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.flush_failed"))?;
 
     let mut body_bytes: Vec<u8> = Vec::new();
     let mut got_body = false;
@@ -1275,14 +1711,16 @@ fn fetch_imap_message_body_internal(
             break;
         }
 
-        if line.starts_with("* ") && (line.contains("FETCH") || line.contains("BODY")) && line.trim_end().ends_with('}') {
-            if let Some(brace_start) = line.rfind('{') {
-                let size_str = &line[brace_start + 1..line.trim_end().len() - 1];
-                if let Ok(len) = size_str.parse::<usize>() {
-                    if let Ok(data) = read_imap_literal_data(&mut stream, len) {
-                        body_bytes = data;
-                    }
-                }
+        if line.starts_with("* ")
+            && (line.contains("FETCH") || line.contains("BODY"))
+            && line.trim_end().ends_with('}')
+            && let Some(brace_start) = line.rfind('{')
+        {
+            let size_str = &line[brace_start + 1..line.trim_end().len() - 1];
+            if let Ok(len) = size_str.parse::<usize>()
+                && let Ok(data) = read_imap_literal_data(&mut stream, len)
+            {
+                body_bytes = data;
             }
         }
 
@@ -1306,14 +1744,16 @@ fn fetch_imap_message_body_internal(
             if stream.read_line(&mut line).is_err() || line.is_empty() {
                 break;
             }
-            if line.starts_with("* ") && line.contains("FETCH") && line.trim_end().ends_with('}') {
-                if let Some(brace_start) = line.rfind('{') {
-                    let size_str = &line[brace_start + 1..line.trim_end().len() - 1];
-                    if let Ok(len) = size_str.parse::<usize>() {
-                        if let Ok(data) = read_imap_literal_data(&mut stream, len) {
-                            body_bytes = data;
-                        }
-                    }
+            if line.starts_with("* ")
+                && line.contains("FETCH")
+                && line.trim_end().ends_with('}')
+                && let Some(brace_start) = line.rfind('{')
+            {
+                let size_str = &line[brace_start + 1..line.trim_end().len() - 1];
+                if let Ok(len) = size_str.parse::<usize>()
+                    && let Ok(data) = read_imap_literal_data(&mut stream, len)
+                {
+                    body_bytes = data;
                 }
             }
             if line.starts_with("B04 OK") || line.starts_with("B04 NO") || line.starts_with("B04 BAD") {
@@ -1329,7 +1769,163 @@ fn fetch_imap_message_body_internal(
         return Err(CoreError::new_code(ErrorCode::MessageNotFound, "imap.body_empty_or_not_found"));
     }
 
-    Ok(String::from_utf8_lossy(&body_bytes).into_owned())
+    Ok(body_bytes)
+}
+
+/// Exact bytes of several messages of one mailbox over one connection that is
+/// already logged in. A missing message is an error for that message only; a
+/// lost connection fails the rest.
+fn fetch_imap_messages_raw(
+    stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
+    mailbox: &str,
+    uids: &[u32],
+) -> Vec<(u32, Result<Vec<u8>, CoreError>)> {
+    let lost = || CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connection_lost");
+    let send = |stream: &mut BufReader<native_tls::TlsStream<TcpStream>>, cmd: &str| {
+        stream.get_mut().write_all(cmd.as_bytes()).and_then(|_| stream.get_mut().flush())
+    };
+    if send(stream, &format!("X0001 SELECT {}\r\n", imap_folders::quote_mailbox(mailbox))).is_err() {
+        return uids.iter().map(|u| (*u, Err(lost()))).collect();
+    }
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).unwrap_or(0) == 0 {
+            return uids.iter().map(|u| (*u, Err(lost()))).collect();
+        }
+        if line.starts_with("X0001 OK") {
+            break;
+        }
+        if line.starts_with("X0001 ") {
+            let err = || CoreError::new_code(ErrorCode::MessageNotFound, "imap.folder_select_failed");
+            return uids.iter().map(|u| (*u, Err(err()))).collect();
+        }
+    }
+    let mut out = Vec::with_capacity(uids.len());
+    for (i, uid) in uids.iter().enumerate() {
+        let tag = format!("X{:04}", i + 2);
+        if send(stream, &format!("{tag} UID FETCH {uid} (BODY.PEEK[])\r\n")).is_err() {
+            out.extend(uids[i..].iter().map(|u| (*u, Err(lost()))));
+            return out;
+        }
+        let mut body: Option<Vec<u8>> = None;
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).unwrap_or(0) == 0 {
+                out.extend(uids[i..].iter().map(|u| (*u, Err(lost()))));
+                return out;
+            }
+            if line.starts_with("* ")
+                && line.contains("FETCH")
+                && line.trim_end().ends_with('}')
+                && let Some(open) = line.rfind('{')
+                && let Ok(len) = line.trim_end()[open + 1..line.trim_end().len() - 1].parse::<usize>()
+            {
+                body = read_imap_literal_data(stream, len).ok();
+            }
+            if line.starts_with(&format!("{tag} ")) {
+                break;
+            }
+        }
+        out.push((
+            *uid,
+            body.filter(|b| !b.is_empty())
+                .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "imap.body_empty_or_not_found")),
+        ));
+    }
+    let _ = send(stream, "X9999 LOGOUT\r\n");
+    out
+}
+
+/// Older messages whose headers are refreshed per folder and sync.
+const MAX_HEADER_REFRESH: usize = 500;
+
+/// TLS for IMAP and SMTP: certificate chain and host name are always
+/// validated against the system trust store (§17, no downgrade).
+///
+/// Only a build with the `integration-tests` feature (never a release build)
+/// additionally trusts the one test CA named by `EASYMAIL_TEST_CA_PEM`, so the
+/// tests against a local server run with full validation too.
+pub(crate) fn mail_tls_connector() -> Result<native_tls::TlsConnector, native_tls::Error> {
+    #[allow(unused_mut)]
+    let mut builder = native_tls::TlsConnector::builder();
+    #[cfg(feature = "integration-tests")]
+    if let Some(path) = std::env::var_os("EASYMAIL_TEST_CA_PEM") {
+        let pem = std::fs::read(&path).unwrap_or_default();
+        builder.add_root_certificate(native_tls::Certificate::from_pem(&pem)?);
+    }
+    builder.build()
+}
+
+/// Largest .eml file that is opened (§9.1 size limit).
+pub const MAX_EML_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Read a saved message file; refuses files over [`MAX_EML_BYTES`].
+pub fn read_eml_file(path: &Path) -> CoreResult<Vec<u8>> {
+    let meta = std::fs::metadata(path).map_err(|_| CoreError::new_code(ErrorCode::MessageNotFound, "eml.not_found"))?;
+    if !meta.is_file() {
+        return Err(CoreError::new_code(ErrorCode::MessageNotFound, "eml.not_found"));
+    }
+    if meta.len() > MAX_EML_BYTES {
+        return Err(CoreError::new_code(ErrorCode::AttachmentBlocked, "eml.too_large"));
+    }
+    std::fs::read(path).map_err(|_| CoreError::new_code(ErrorCode::MessageNotFound, "eml.read_failed"))
+}
+
+/// Readable view of a raw RFC 5322 message (untrusted input, §9.1): decoded
+/// headers, plain-text body and attachment list. Never fails; malformed input
+/// gives empty fields.
+pub fn message_view_from_raw(raw: &[u8]) -> serde_json::Value {
+    let headers = mailparse::parse_headers(raw).map(|(h, _)| h).unwrap_or_default();
+    let get = |name: &str| {
+        headers
+            .iter()
+            .find(|h| h.get_key().eq_ignore_ascii_case(name))
+            .map(|h| clean_header_value(&h.get_value()))
+            .unwrap_or_default()
+    };
+    let parsed = parse_raw_mime(&String::from_utf8_lossy(raw));
+    let attachments: Vec<serde_json::Value> = parsed
+        .attachments
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            serde_json::json!({
+                "index": i, "filename": a.filename, "content_type": a.content_type, "size": a.size,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "sender": get("From"),
+        "recipients": get("To"),
+        "cc": get("Cc"),
+        "date": get("Date"),
+        "subject": get("Subject"),
+        "message_id": get("Message-ID"),
+        "body": parsed.text_body,
+        "attachments": attachments,
+        "has_remote_images": parsed.has_remote_images,
+        "is_html_only": parsed.is_html_only,
+    })
+}
+
+/// Write attachment `index` of a parsed message to the user-chosen path
+/// (a directory gets the sanitised original name; §9.4).
+pub fn save_parsed_attachment(parsed: &ParsedMessage, index: usize, target_path: &Path) -> CoreResult<PathBuf> {
+    let att = parsed
+        .attachments
+        .get(index)
+        .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "attachment.not_found"))?;
+    let safe_name = sanitize_attachment_filename(&att.filename);
+    let final_path = if target_path.is_dir() {
+        validate_safe_save_path(target_path, &safe_name)?
+    } else {
+        let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+        let filename = target_path.file_name().and_then(|n| n.to_str()).unwrap_or(&safe_name);
+        validate_safe_save_path(parent, filename)?
+    };
+    std::fs::write(&final_path, &att.data)
+        .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "attachment.write_failed"))?;
+    Ok(final_path)
 }
 
 pub struct EasyMailCore {
@@ -1343,10 +1939,13 @@ pub struct EasyMailCore {
     accounts: Arc<Mutex<HashMap<String, AccountItem>>>,
     cached_bodies: Arc<Mutex<HashMap<String, ParsedMessage>>>,
     drafts: Arc<Mutex<HashMap<String, DraftItem>>>,
-    outbox: Arc<Mutex<HashMap<String, OutboxItem>>>,
+    outbox: outbox_service::OutboxService,
     contacts: Arc<Mutex<HashMap<String, ContactItem>>>,
     rules: Arc<Mutex<HashMap<String, RuleItem>>>,
     oauth: Arc<oauth::OAuthRuntime>,
+    folder_names: Arc<imap_folders::FolderNames>,
+    /// Work offline (§6.4, §26.1): no network operation starts while set.
+    offline: Arc<AtomicBool>,
     #[allow(dead_code)]
     config: CoreConfig,
 }
@@ -1354,9 +1953,16 @@ pub struct EasyMailCore {
 impl EasyMailCore {
     pub fn new(config: CoreConfig) -> Self {
         let store = create_default_secret_store();
+        let event_queue = Arc::new(EventQueue::new());
+        // Without a database (unit tests) the queue lives in memory; the
+        // application injects the encrypted store via `with_outbox_store`.
+        let outbox = outbox_service::OutboxService::new(
+            Arc::new(outbox_service::MemoryOutboxStore::default()),
+            outbox_emitter(event_queue.clone()),
+        );
         Self {
             runtime: None,
-            event_queue: Arc::new(EventQueue::new()),
+            event_queue,
             cancellation_tokens: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(InFlight::new()),
             shutdown_initiated: Arc::new(AtomicBool::new(false)),
@@ -1365,12 +1971,19 @@ impl EasyMailCore {
             accounts: Arc::new(Mutex::new(HashMap::new())),
             cached_bodies: Arc::new(Mutex::new(HashMap::new())),
             drafts: Arc::new(Mutex::new(HashMap::new())),
-            outbox: Arc::new(Mutex::new(HashMap::new())),
+            outbox,
             contacts: Arc::new(Mutex::new(HashMap::new())),
             rules: Arc::new(Mutex::new(HashMap::new())),
             oauth: Arc::new(oauth::OAuthRuntime::default()),
+            folder_names: Arc::new(imap_folders::FolderNames::default()),
+            offline: Arc::new(AtomicBool::new(false)),
             config,
         }
+    }
+
+    /// Write every backend event to this structured log (§16).
+    pub fn set_logger(&self, logger: Arc<logging::Logger>) {
+        *self.event_queue.logger.write().unwrap() = Some(logger);
     }
 
     pub fn with_secret_store(mut self, store: Arc<dyn SecretStore>) -> Self {
@@ -1378,10 +1991,21 @@ impl EasyMailCore {
         self
     }
 
+    /// Durable storage for the outgoing queue (the encrypted database, §7.1).
+    pub fn with_outbox_store(mut self, store: Arc<dyn outbox_service::OutboxStore>) -> Self {
+        self.outbox = outbox_service::OutboxService::new(store, outbox_emitter(self.event_queue.clone()));
+        self
+    }
+
     /// Replace the OAuth runtime (tests inject a fake token endpoint / profiles).
     pub fn with_oauth_runtime(mut self, runtime: oauth::OAuthRuntime) -> Self {
         self.oauth = Arc::new(runtime);
         self
+    }
+
+    /// Account, remote mailbox and UID addressed by a local message id.
+    fn account_and_mailbox(&self, message_id: &str) -> Result<(AccountItem, String, u32), CoreError> {
+        resolve_message_target(&self.accounts, &self.folder_names, message_id)
     }
 
     /// IMAP/SMTP credential for an account (OAuth access token or password).
@@ -1393,10 +2017,7 @@ impl EasyMailCore {
     /// The secret itself never leaves the Rust core (§3.1, §5.2).
     pub fn has_account_credential(&self, account_id_or_email: &str) -> bool {
         self.get_account_password(account_id_or_email).is_some()
-            || oauth::load_grant(self.secret_store.as_ref(), account_id_or_email.trim())
-                .ok()
-                .flatten()
-                .is_some()
+            || oauth::load_grant(self.secret_store.as_ref(), account_id_or_email.trim()).ok().flatten().is_some()
     }
 
     /// Retrieve the password for an account either by account id or lowercase email address.
@@ -1494,6 +2115,11 @@ impl EasyMailCore {
     }
 
     pub fn get_or_fetch_message_body(&self, message_id_or_uid: &str) -> Result<String, CoreError> {
+        let cached = self.cached_bodies.lock().unwrap().get(message_id_or_uid.trim()).map(|p| p.text_body.clone());
+        if let Some(text) = cached.filter(|t| !t.trim().is_empty()) {
+            return Ok(text);
+        }
+        self.ensure_online()?;
         let msg_id = message_id_or_uid.trim();
 
         {
@@ -1520,23 +2146,14 @@ impl EasyMailCore {
             return Ok("Obsah zprávy není k dispozici (neplatný identifikátor UID).".to_string());
         }
 
-        let accounts: Vec<AccountItem> = {
-            let map = self.accounts.lock().unwrap();
-            map.values().cloned().collect()
-        };
-
-        if accounts.is_empty() {
-            return Ok("Nebyl nalezen žádný nakonfigurovaný účet pro stažení textu zprávy.".to_string());
-        }
-
-        let acct = &accounts[0];
-        let password = self.mail_auth(&acct)
-            .ok_or_else(|| {
-                CoreError::new_code(
-                    ErrorCode::AuthRequired,
-                    "Chyba při načítání textu zprávy: v úložišti hesel nebylo nalezeno heslo k účtu.",
-                )
-            })?;
+        let (acct_item, mailbox, _uid) = self.account_and_mailbox(msg_id)?;
+        let acct = &acct_item;
+        let password = self.mail_auth(acct).ok_or_else(|| {
+            CoreError::new_code(
+                ErrorCode::AuthRequired,
+                "Chyba při načítání textu zprávy: v úložišti hesel nebylo nalezeno heslo k účtu.",
+            )
+        })?;
 
         let raw_body = fetch_imap_message_body_internal(
             &acct.imap_host,
@@ -1544,26 +2161,23 @@ impl EasyMailCore {
             acct.imap_security(),
             acct.login_name(),
             &password,
-            "INBOX",
+            &mailbox,
             parsed_uid,
         )?;
 
         let parsed = parse_raw_mime(&raw_body);
-        let text = if !parsed.text_body.trim().is_empty() {
-            parsed.text_body.clone()
-        } else {
-            raw_body.clone()
-        };
+        let text = if !parsed.text_body.trim().is_empty() { parsed.text_body.clone() } else { raw_body.clone() };
 
-        self.cached_bodies
-            .lock()
-            .unwrap()
-            .insert(msg_id.to_string(), parsed);
+        self.cached_bodies.lock().unwrap().insert(msg_id.to_string(), parsed);
 
         Ok(text)
     }
 
     pub fn ensure_message_parsed(&self, message_id_or_uid: &str) -> Result<ParsedMessage, CoreError> {
+        if let Some(parsed) = self.cached_bodies.lock().unwrap().get(message_id_or_uid.trim()) {
+            return Ok(parsed.clone());
+        }
+        self.ensure_online()?;
         let msg_id = message_id_or_uid.trim();
         {
             let cache = self.cached_bodies.lock().unwrap();
@@ -1579,29 +2193,14 @@ impl EasyMailCore {
         };
 
         if parsed_uid == 0 {
-            return Err(CoreError::new_code(
-                ErrorCode::MessageNotFound,
-                "attachment.invalid_uid",
-            ));
+            return Err(CoreError::new_code(ErrorCode::MessageNotFound, "attachment.invalid_uid"));
         }
 
-        let accounts: Vec<AccountItem> = {
-            let map = self.accounts.lock().unwrap();
-            map.values().cloned().collect()
-        };
-
-        if accounts.is_empty() {
-            return Err(CoreError::new_code(
-                ErrorCode::MessageNotFound,
-                "attachment.no_account",
-            ));
-        }
-
-        let acct = &accounts[0];
-        let password = self.mail_auth(&acct)
-            .ok_or_else(|| {
-                CoreError::new_code(ErrorCode::AuthRequired, "attachment.no_password")
-            })?;
+        let (acct_item, mailbox, _uid) = self.account_and_mailbox(msg_id)?;
+        let acct = &acct_item;
+        let password = self
+            .mail_auth(acct)
+            .ok_or_else(|| CoreError::new_code(ErrorCode::AuthRequired, "attachment.no_password"))?;
 
         let raw_body = fetch_imap_message_body_internal(
             &acct.imap_host,
@@ -1609,15 +2208,12 @@ impl EasyMailCore {
             acct.imap_security(),
             acct.login_name(),
             &password,
-            "INBOX",
+            &mailbox,
             parsed_uid,
         )?;
 
         let parsed = parse_raw_mime(&raw_body);
-        self.cached_bodies
-            .lock()
-            .unwrap()
-            .insert(msg_id.to_string(), parsed.clone());
+        self.cached_bodies.lock().unwrap().insert(msg_id.to_string(), parsed.clone());
 
         Ok(parsed)
     }
@@ -1645,149 +2241,241 @@ impl EasyMailCore {
         target_path: &Path,
     ) -> Result<bool, CoreError> {
         let parsed = self.ensure_message_parsed(message_id_or_uid)?;
-        let att = parsed.attachments.get(attachment_index).ok_or_else(|| {
-            CoreError::new_code(ErrorCode::MessageNotFound, "attachment.not_found")
-        })?;
+        let att = parsed
+            .attachments
+            .get(attachment_index)
+            .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "attachment.not_found"))?;
 
         let safe_name = sanitize_attachment_filename(&att.filename);
         let final_path = if target_path.is_dir() {
             target_path.join(safe_name)
         } else {
             let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
-            let filename = target_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&safe_name);
+            let filename = target_path.file_name().and_then(|n| n.to_str()).unwrap_or(&safe_name);
             validate_safe_save_path(parent, filename)?
         };
 
-        std::fs::write(&final_path, &att.data).map_err(|e| {
-            CoreError::new_code(ErrorCode::StorageCorrupt, &e.to_string())
-        })?;
+        std::fs::write(&final_path, &att.data)
+            .map_err(|e| CoreError::new_code(ErrorCode::StorageCorrupt, &e.to_string()))?;
 
         Ok(true)
     }
 
-    pub fn send_composed_message(
-        &self,
-        account_id: &str,
-        to: &[String],
-        cc: &[String],
-        bcc: &[String],
-        subject: &str,
-        body_plain: &str,
-        attachment_paths: &[String],
-    ) -> Result<String, CoreError> {
-        let acct = {
-            let map = self.accounts.lock().unwrap();
-            map.get(account_id).cloned().or_else(|| {
-                if account_id.is_empty() {
-                    map.values().next().cloned()
-                } else {
-                    None
+    /// Queue a composed message for sending (§7.1, §7.2).
+    ///
+    /// Builds the exact RFC 5322 bytes once, stores them as `QUEUED` in the
+    /// durable outbox and schedules the send after the undo-send delay. Returns
+    /// only after the message is stored; any error leaves nothing queued.
+    /// Attachment files are read now, so a file changed or deleted later can
+    /// never alter what is sent; an unreadable file is an error, not an empty
+    /// attachment.
+    pub fn enqueue_outbox(&self, params: &serde_json::Value, request_id: Option<String>) -> CoreResult<OutboxItem> {
+        let text = |k: &str| params.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let opt_text = |k: &str| params.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+        let list = |k: &str| -> Vec<String> {
+            params
+                .get(k)
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(str::to_string).collect())
+                .unwrap_or_default()
+        };
+
+        let account_id = text("account_id");
+        let acct = self
+            .accounts
+            .lock()
+            .unwrap()
+            .get(&account_id)
+            .cloned()
+            .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"))?;
+
+        let (to, cc, bcc) = (list("to"), list("cc"), list("bcc"));
+        let all_recipients: Vec<String> = to.iter().chain(&cc).chain(&bcc).cloned().collect();
+        let envelope_recipients = split_and_extract_email_addresses(&all_recipients);
+        if envelope_recipients.is_empty() {
+            return Err(CoreError::new_code(ErrorCode::SmtpRejected, "smtp.no_recipients"));
+        }
+
+        // An attachment the user added is never dropped silently: malformed
+        // descriptors and unreadable files are errors.
+        let mut attachments: Vec<DraftAttachment> = match params.get("attachments") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|_| CoreError::new_code(ErrorCode::AttachmentBlocked, "attachment.invalid"))?,
+        };
+        for att in &mut attachments {
+            let data = match att.data_base64.as_deref() {
+                Some(b64) => decode_base64_safely(b64),
+                None => {
+                    let path = att
+                        .file_path
+                        .as_deref()
+                        .ok_or_else(|| CoreError::new_code(ErrorCode::AttachmentBlocked, "attachment.missing_file"))?;
+                    std::fs::read(path)
+                        .map_err(|_| CoreError::new_code(ErrorCode::AttachmentBlocked, "attachment.read_failed"))?
                 }
-            })
-        }
-        .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"))?;
-
-        let password = self.mail_auth(&acct)
-            .ok_or_else(|| {
-                CoreError::new_code(ErrorCode::AuthRequired, "account.no_password")
-            })?;
-
-        let mut draft_attachments = Vec::new();
-        for path_str in attachment_paths {
-            let p = Path::new(path_str);
-            if p.exists() {
-                let filename = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("priloha.dat")
-                    .to_string();
-                let data = std::fs::read(p).map_err(|e| {
-                    CoreError::new_code(
-                        ErrorCode::StorageCorrupt,
-                        &format!("attachment.read_failed: {}", e),
-                    )
-                })?;
-                let size = data.len();
-                let b64 = encode_base64_mime(&data);
-                draft_attachments.push(DraftAttachment {
-                    id: Uuid::new_v4().to_string(),
-                    filename,
-                    file_path: Some(path_str.clone()),
-                    size,
-                    content_type: "application/octet-stream".to_string(),
-                    data_base64: Some(b64),
-                });
-            }
+            };
+            // Re-encode with 76-character lines (RFC 2045); callers may pass one long line.
+            att.size = data.len();
+            att.data_base64 = Some(encode_base64_mime(&data));
         }
 
-        let mime_bytes = build_outgoing_mime_message(
+        let subject = text("subject");
+        let bytes = build_outgoing_mime_message(
             &acct.email_address,
-            to,
-            cc,
-            subject,
-            body_plain,
-            None,
-            None,
-            &draft_attachments,
+            &to,
+            &cc,
+            &subject,
+            &text("body"),
+            opt_text("in_reply_to"),
+            opt_text("references"),
+            &attachments,
             None,
         );
+        let delay = params
+            .get("send_delay_seconds")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(DEFAULT_SEND_DELAY_SECONDS as u64)
+            .min(outbox_service::MAX_SEND_DELAY_SECONDS as u64) as u32;
 
-        let all_recipients: Vec<String> = to.iter().chain(cc.iter()).chain(bcc.iter()).cloned().collect();
-        let envelope_recipients = split_and_extract_email_addresses(&all_recipients);
+        let mut item =
+            OutboxItem::new(acct.id.clone(), acct.email_address.clone(), envelope_recipients, subject, bytes, delay);
+        item.draft_id = opt_text("draft_id").map(str::to_string);
+        let item = self.outbox.enqueue(item, request_id)?;
+        self.schedule_send(item.id.clone(), Duration::from_secs(delay as u64));
+        Ok(item)
+    }
 
-        if envelope_recipients.is_empty() {
-            return Err(CoreError::new_code(
-                ErrorCode::InternalError,
-                "smtp.no_recipients",
-            ));
+    /// Synchronous outbox commands (see `execute`).
+    fn execute_outbox_command(&self, command: &CommandDto, request_id: &str) -> CoreResult<()> {
+        let params = &command.params;
+        let id = params.get("outbox_id").and_then(|v| v.as_str()).unwrap_or("");
+        let rid = Some(request_id.to_string());
+        match command.command_type.as_str() {
+            "outbox.enqueue" => self.enqueue_outbox(params, rid).map(|_| ()),
+            "outbox.cancel_send" => self.outbox.cancel(id, rid).map(|_| ()),
+            "outbox.retry" => {
+                let confirmed = params.get("confirm_possible_duplicate").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.outbox.requeue_by_user(id, confirmed, rid)?;
+                self.schedule_send(id.to_string(), Duration::ZERO);
+                Ok(())
+            }
+            "outbox.discard" => self.outbox.discard(id, rid),
+            "outbox.send_pending" => {
+                // Ctrl+M: send what is due now; messages still inside their
+                // undo-send window keep it.
+                let now = chrono::Utc::now();
+                let due: Vec<String> = self
+                    .outbox
+                    .list(None)
+                    .into_iter()
+                    .filter(|i| match i.state {
+                        OutboxState::FailedRetryable => true,
+                        OutboxState::Queued => chrono::DateTime::parse_from_rfc3339(&i.created_at)
+                            .map(|c| c + chrono::Duration::seconds(i.send_delay_seconds as i64) <= now)
+                            .unwrap_or(true),
+                        _ => false,
+                    })
+                    .map(|i| i.id)
+                    .collect();
+                for id in &due {
+                    self.schedule_send(id.clone(), Duration::ZERO);
+                }
+                self.event_queue.push(
+                    EventEnvelope::new("outbox.send_pending", rid)
+                        .with_payload(serde_json::json!({ "count": due.len() })),
+                );
+                Ok(())
+            }
+            _ => Err(CoreError::new_code(ErrorCode::InternalError, "command.unknown")),
         }
+    }
 
-        match send_smtp_message(
-            &acct.smtp_host,
-            acct.smtp_port,
-            acct.smtp_security(),
-            acct.login_name(),
-            &password,
-            &acct.email_address,
-            &envelope_recipients,
-            &mime_bytes,
-        ) {
-            SmtpDeliveryResult::Sent => Ok("Zpráva byla úspěšně odeslána".to_string()),
-            SmtpDeliveryResult::DeliveryUnknown(reason) => Err(CoreError::new_code(
-                ErrorCode::SmtpDeliveryUnknown,
-                &format!("smtp.delivery_unknown: {}", reason),
-            )),
-            SmtpDeliveryResult::Retryable(reason) => Err(CoreError::new_code(
-                ErrorCode::NetworkUnavailable,
-                &format!("smtp.retryable_failure: {}", reason),
-            )),
-            SmtpDeliveryResult::Permanent(reason) => Err(CoreError::new_code(
-                ErrorCode::SmtpRejected,
-                &format!("smtp.rejected: {}", reason),
-            )),
+    /// Run the send of one queued message after `initial_delay`, then any
+    /// automatic retries the outbox allows. Safe to call twice for the same
+    /// message: only one attempt can move it to `SENDING`.
+    fn schedule_send(&self, id: String, initial_delay: Duration) {
+        let Some(runtime) = self.runtime.as_ref() else {
+            return; // not started: the message stays queued on disk
+        };
+        let outbox = self.outbox.clone();
+        let accounts = self.accounts.clone();
+        let secrets = self.secret_store.clone();
+        let oauth_rt = self.oauth.clone();
+        let offline = self.offline.clone();
+        runtime.spawn(async move {
+            let mut delay = initial_delay;
+            loop {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                if offline.load(Ordering::SeqCst) {
+                    break; // stays QUEUED; sent when going online (set_offline)
+                }
+                let (svc, id_c, acc, sec, oa) =
+                    (outbox.clone(), id.clone(), accounts.clone(), secrets.clone(), oauth_rt.clone());
+                let outcome = tokio::task::spawn_blocking(move || {
+                    svc.attempt(&id_c, |item| deliver_outbox_item(&acc, sec.as_ref(), &oa, item))
+                })
+                .await;
+                match outcome {
+                    Ok(outbox_service::AttemptOutcome::RetryAfter(d)) => delay = d,
+                    _ => break,
+                }
+            }
+        });
+    }
+
+    /// Load the stored outbox after start (§18.2, §29 step 10). Interrupted
+    /// sends become `DELIVERY_UNKNOWN`; queued messages get their undo-send
+    /// window again (at least a few seconds, so persisted accounts are
+    /// registered first); safe retries keep their schedule. Returns the number
+    /// of messages scheduled.
+    pub fn restore_outbox(&self) -> CoreResult<usize> {
+        let ids = self.outbox.restore()?;
+        let now = chrono::Utc::now();
+        for id in &ids {
+            let Some(item) = self.outbox.get(id) else { continue };
+            let wait = match item.state {
+                OutboxState::FailedRetryable => item
+                    .next_retry_at
+                    .as_deref()
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                    .and_then(|t| (t.with_timezone(&chrono::Utc) - now).to_std().ok())
+                    .unwrap_or(Duration::ZERO),
+                _ => Duration::from_secs(item.send_delay_seconds as u64),
+            };
+            self.schedule_send(id.clone(), wait.max(RESTORE_MIN_DELAY));
         }
+        Ok(ids.len())
     }
 
     pub fn execute(&self, command: CommandDto) -> CoreResult<String> {
         if self.shutdown_initiated.load(Ordering::SeqCst) {
-            return Err(CoreError::new_code(
-                ErrorCode::InternalError,
-                "core.shutdown_in_progress",
-            ));
+            return Err(CoreError::new_code(ErrorCode::InternalError, "core.shutdown_in_progress"));
         }
-        let runtime = self.runtime.as_ref().ok_or_else(|| {
-            CoreError::new_code(ErrorCode::InternalError, "core.not_started")
-        })?;
+        let runtime =
+            self.runtime.as_ref().ok_or_else(|| CoreError::new_code(ErrorCode::InternalError, "core.not_started"))?;
 
         let request_id = Uuid::new_v4().to_string();
+
+        // Outbox commands change durable state: they complete (or fail) before
+        // `execute` returns, so the caller never reports an unsaved success.
+        let needs_network =
+            matches!(command.command_type.as_str(), "sync.all" | "sync.account" | "sync.folder" | "account.test")
+                || (command.command_type == "account.create"
+                    && !command.params.get("register_only").and_then(|v| v.as_bool()).unwrap_or(false));
+        if needs_network && self.is_offline() {
+            return Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "app.offline"));
+        }
+
+        if command.command_type.starts_with("outbox.") {
+            self.execute_outbox_command(&command, &request_id)?;
+            return Ok(request_id);
+        }
+
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.cancellation_tokens
-            .lock()
-            .unwrap()
-            .insert(request_id.clone(), cancel_flag.clone());
+        self.cancellation_tokens.lock().unwrap().insert(request_id.clone(), cancel_flag.clone());
 
         let event_queue = self.event_queue.clone();
         let in_flight = self.in_flight.clone();
@@ -1798,10 +2486,10 @@ impl EasyMailCore {
         let accounts_map = self.accounts.clone();
         let cached_bodies = self.cached_bodies.clone();
         let drafts_map = self.drafts.clone();
-        let outbox_map = self.outbox.clone();
         let contacts_map = self.contacts.clone();
         let rules_map = self.rules.clone();
         let oauth_rt = self.oauth.clone();
+        let folder_names = self.folder_names.clone();
 
         self.in_flight.increment();
         let request_id_task = request_id.clone();
@@ -1956,74 +2644,6 @@ impl EasyMailCore {
                 rules_map.lock().unwrap().remove(id);
                 let evt = EventEnvelope::new("rule.deleted", Some(request_id_task.clone()))
                     .with_payload(serde_json::json!({ "id": id }));
-                event_queue.push(evt);
-                return;
-            }
-
-            if command_type == "message.move" {
-                let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
-                let target_folder = params.get("target_folder").and_then(|v| v.as_str()).unwrap_or("");
-                let is_copy = params.get("is_copy").and_then(|v| v.as_bool()).unwrap_or(false);
-
-                let evt = EventEnvelope::new(
-                    if is_copy { "message.copied" } else { "message.moved" },
-                    Some(request_id_task.clone()),
-                )
-                .with_payload(serde_json::json!({
-                    "message_id": msg_id,
-                    "target_folder": target_folder,
-                    "is_copy": is_copy
-                }));
-                event_queue.push(evt);
-                return;
-            }
-
-            if command_type == "message.delete" {
-                let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
-                let is_permanent = params.get("is_permanent").or_else(|| params.get("permanent")).and_then(|v| v.as_bool()).unwrap_or(false);
-
-                let parsed_uid = if let Some(last_colon) = msg_id.rfind(':') {
-                    msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0)
-                } else {
-                    msg_id.parse::<u32>().unwrap_or(0)
-                };
-
-                let acct_opt = {
-                    let map = accounts_map.lock().unwrap();
-                    map.values().next().cloned()
-                };
-
-                if let Some(acct) = acct_opt {
-                    let pwd_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
-                    if let Ok(pwd) = pwd_opt {
-                        if parsed_uid > 0 {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                update_imap_message_flag(
-                                    &acct.imap_host,
-                                    acct.imap_port,
-                                    acct.imap_security(),
-                                    acct.login_name(),
-                                    &pwd,
-                                    "INBOX",
-                                    parsed_uid,
-                                    "\\Deleted",
-                                    true,
-                                )
-                            }).await;
-                        }
-                    }
-                }
-
-                cached_bodies.lock().unwrap().remove(msg_id);
-
-                let evt = EventEnvelope::new(
-                    "message.deleted",
-                    Some(request_id_task.clone()),
-                )
-                .with_payload(serde_json::json!({
-                    "message_id": msg_id,
-                    "is_permanent": is_permanent
-                }));
                 event_queue.push(evt);
                 return;
             }
@@ -2193,249 +2813,10 @@ impl EasyMailCore {
                 return;
             }
 
-            if command_type == "outbox.enqueue" {
-                let account_id = params
-                    .get("account_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let sender = params
-                    .get("sender")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let to: Vec<String> = params
-                    .get("to")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
-                    .unwrap_or_default();
-                let cc: Vec<String> = params
-                    .get("cc")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
-                    .unwrap_or_default();
-                let bcc: Vec<String> = params
-                    .get("bcc")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
-                    .unwrap_or_default();
-                let subject = params.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let body = params.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let in_reply_to = params.get("in_reply_to").and_then(|v| v.as_str());
-                let references = params.get("references").and_then(|v| v.as_str());
-                let attachments: Vec<DraftAttachment> = params
-                    .get("attachments")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-
-                let delay = params.get("send_delay_seconds").and_then(|v| v.as_u64()).unwrap_or(5) as u32;
-
-                let rfc5322_bytes = build_outgoing_mime_message(
-                    &sender,
-                    &to,
-                    &cc,
-                    &subject,
-                    &body,
-                    in_reply_to,
-                    references,
-                    &attachments,
-                    None,
-                );
-
-                let all_recipients: Vec<String> = to.iter().chain(cc.iter()).chain(bcc.iter()).cloned().collect();
-                let envelope_recipients = split_and_extract_email_addresses(&all_recipients);
-
-                let outbox_item = OutboxItem::new(
-                    account_id.clone(),
-                    extract_pure_email_address(&sender),
-                    envelope_recipients,
-                    subject.clone(),
-                    rfc5322_bytes.clone(),
-                    delay,
-                );
-                let outbox_id = outbox_item.id.clone();
-                let idempotency_key = outbox_item.idempotency_key.clone();
-
-                outbox_map.lock().unwrap().insert(outbox_id.clone(), outbox_item.clone());
-
-                let payload = serde_json::json!({
-                    "outbox_id": outbox_id,
-                    "account_id": account_id,
-                    "idempotency_key": idempotency_key,
-                    "send_delay_seconds": delay,
-                    "status": "QUEUED"
-                });
-                let evt = EventEnvelope::new("outbox.enqueued", Some(request_id_task.clone()))
-                    .with_payload(payload);
-                event_queue.push(evt);
-
-                let eq_clone = event_queue.clone();
-                let ob_map_clone = outbox_map.clone();
-                let outbox_id_c = outbox_id.clone();
-                let cancel_c = cancel_flag.clone();
-                let accounts_c = accounts_map.clone();
-                let sec_c = secret_store.clone();
-
-                tokio::spawn(async move {
-                    if delay > 0 {
-                        tokio::time::sleep(Duration::from_secs(delay as u64)).await;
-                    }
-
-                    if cancel_c.load(Ordering::SeqCst) {
-                        return;
-                    }
-
-                    let (should_send, account_id, sender_addr, recipients, bytes) = {
-                        let mut map = ob_map_clone.lock().unwrap();
-                        if let Some(item) = map.get_mut(&outbox_id_c) {
-                            if item.state == OutboxState::Queued {
-                                let _ = item.mark_sending();
-                                (
-                                    true,
-                                    item.account_id.clone(),
-                                    item.sender.clone(),
-                                    item.recipients.clone(),
-                                    item.serialized_message.clone(),
-                                )
-                            } else {
-                                (false, String::new(), String::new(), Vec::new(), Vec::new())
-                            }
-                        } else {
-                            (false, String::new(), String::new(), Vec::new(), Vec::new())
-                        }
-                    };
-
-                    if should_send {
-                        let evt_send = EventEnvelope::new("outbox.sending", None)
-                            .with_payload(serde_json::json!({ "outbox_id": outbox_id_c }));
-                        eq_clone.push(evt_send);
-
-                        let acct_opt = {
-                            let map = accounts_c.lock().unwrap();
-                            map.get(&account_id).cloned()
-                        };
-
-                        if let Some(acct) = acct_opt {
-                            // Missing credential keeps the earlier behaviour (unauthenticated
-                            // attempt, rejected by the server); OAuth never falls back to a password.
-                            let password = mail_auth_for(sec_c.as_ref(), &oauth_rt, &acct)
-                                .unwrap_or_else(|_| MailAuth::Password(String::new()));
-
-                            let send_res = tokio::task::spawn_blocking(move || {
-                                send_smtp_message(
-                                    &acct.smtp_host,
-                                    acct.smtp_port,
-                                    acct.smtp_security(),
-                                    acct.login_name(),
-                                    &password,
-                                    &sender_addr,
-                                    &recipients,
-                                    &bytes,
-                                )
-                            })
-                            .await;
-
-                            match send_res {
-                                Ok(SmtpDeliveryResult::Sent) => {
-                                    let mut map = ob_map_clone.lock().unwrap();
-                                    if let Some(item) = map.get_mut(&outbox_id_c) {
-                                        let _ = item.mark_sent();
-                                    }
-                                    let evt_sent = EventEnvelope::new("outbox.sent", None)
-                                        .with_payload(serde_json::json!({ "outbox_id": outbox_id_c, "status": "SENT" }));
-                                    eq_clone.push(evt_sent);
-                                }
-                                Ok(SmtpDeliveryResult::DeliveryUnknown(reason)) => {
-                                    let mut map = ob_map_clone.lock().unwrap();
-                                    if let Some(item) = map.get_mut(&outbox_id_c) {
-                                        let _ = item.mark_delivery_unknown(&reason);
-                                    }
-                                    let evt_ambiguous = EventEnvelope::new("outbox.delivery_unknown", None)
-                                        .with_payload(serde_json::json!({
-                                            "outbox_id": outbox_id_c,
-                                            "status": "DELIVERY_UNKNOWN",
-                                            "code": "SMTP_DELIVERY_UNKNOWN",
-                                            "error": reason
-                                        }));
-                                    eq_clone.push(evt_ambiguous);
-                                }
-                                Ok(SmtpDeliveryResult::Retryable(reason)) => {
-                                    let mut map = ob_map_clone.lock().unwrap();
-                                    if let Some(item) = map.get_mut(&outbox_id_c) {
-                                        let _ = item.mark_failed_retryable(&reason, 60);
-                                    }
-                                    let evt_fail = EventEnvelope::new("outbox.failed", None)
-                                        .with_payload(serde_json::json!({
-                                            "outbox_id": outbox_id_c,
-                                            "status": "FAILED_RETRYABLE",
-                                            "code": "NETWORK_UNAVAILABLE",
-                                            "error": reason
-                                        }));
-                                    eq_clone.push(evt_fail);
-                                }
-                                Ok(SmtpDeliveryResult::Permanent(reason)) => {
-                                    let mut map = ob_map_clone.lock().unwrap();
-                                    if let Some(item) = map.get_mut(&outbox_id_c) {
-                                        let _ = item.mark_failed_permanent(&reason);
-                                    }
-                                    let evt_fail = EventEnvelope::new("outbox.failed", None)
-                                        .with_payload(serde_json::json!({
-                                            "outbox_id": outbox_id_c,
-                                            "status": "FAILED_PERMANENT",
-                                            "code": "SMTP_REJECTED",
-                                            "error": reason
-                                        }));
-                                    eq_clone.push(evt_fail);
-                                }
-                                Err(_) => {
-                                    let evt_err = EventEnvelope::new("outbox.failed", None)
-                                        .with_payload(serde_json::json!({
-                                            "outbox_id": outbox_id_c,
-                                            "code": "INTERNAL_ERROR"
-                                        }));
-                                    eq_clone.push(evt_err);
-                                }
-                            }
-                        } else {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            {
-                                let mut map = ob_map_clone.lock().unwrap();
-                                if let Some(item) = map.get_mut(&outbox_id_c) {
-                                    let _ = item.mark_sent();
-                                }
-                            }
-                            let evt_sent = EventEnvelope::new("outbox.sent", None)
-                                .with_payload(serde_json::json!({ "outbox_id": outbox_id_c, "status": "SENT" }));
-                            eq_clone.push(evt_sent);
-                        }
-                    }
-                });
-
-                return;
-            }
-
-            if command_type == "outbox.cancel_send" {
-                let outbox_id = params.get("outbox_id").and_then(|v| v.as_str()).unwrap_or("");
-                let mut map = outbox_map.lock().unwrap();
-                if let Some(item) = map.get_mut(outbox_id) {
-                    if item.cancel().is_ok() {
-                        let evt = EventEnvelope::new("outbox.cancelled", Some(request_id_task.clone()))
-                            .with_payload(serde_json::json!({ "outbox_id": outbox_id, "status": "CANCELLED" }));
-                        event_queue.push(evt);
-                        return;
-                    }
-                }
-                let evt = EventEnvelope::new("outbox.cancel_failed", Some(request_id_task.clone()))
-                    .with_payload(serde_json::json!({ "outbox_id": outbox_id, "code": "DELIVERY_UNKNOWN" }));
-                event_queue.push(evt);
-                return;
-            }
-
             if command_type == "message.get_body" {
                 let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
                 let account_id = params.get("account_id").and_then(|v| v.as_str()).unwrap_or("");
                 let mut uid = params.get("uid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let folder = params.get("folder").and_then(|v| v.as_str()).unwrap_or("INBOX");
 
                 if uid == 0 {
                     if let Some(last_colon) = msg_id.rfind(':') {
@@ -2447,8 +2828,8 @@ impl EasyMailCore {
 
                 {
                     let cache = cached_bodies.lock().unwrap();
-                    if let Some(parsed) = cache.get(msg_id) {
-                        if !parsed.text_body.trim().is_empty() {
+                    if let Some(parsed) = cache.get(msg_id)
+                        && !parsed.text_body.trim().is_empty() {
                             let payload = serde_json::json!({
                                 "message_id": msg_id,
                                 "account_id": account_id,
@@ -2464,17 +2845,32 @@ impl EasyMailCore {
                             event_queue.push(evt);
                             return;
                         }
-                    }
                 }
 
-                let acct_opt = {
-                    let map = accounts_map.lock().unwrap();
-                    if !account_id.is_empty() {
-                        map.get(account_id).cloned()
-                    } else {
-                        map.values().next().cloned()
-                    }
+                let msg_ref = imap_folders::parse_message_ref(msg_id);
+                let acct_opt = if !account_id.is_empty() {
+                    accounts_map.lock().unwrap().get(account_id).cloned()
+                } else {
+                    account_for_message(&accounts_map, &msg_ref)
                 };
+                // Explicit folder from the message list, else the folder named by the id.
+                let folder: String = match params.get("folder").and_then(|v| v.as_str()).filter(|f| !f.is_empty()) {
+                    Some(f) => f.to_string(),
+                    None => acct_opt
+                        .as_ref()
+                        .and_then(|a| folder_names.mailbox_for(&a.id, &msg_ref))
+                        .unwrap_or_default(),
+                };
+                if folder.is_empty() {
+                    let evt = EventEnvelope::new("message.body_failed", Some(request_id_task.clone()))
+                        .with_payload(serde_json::json!({
+                            "message_id": msg_id,
+                            "code": "MESSAGE_NOT_FOUND",
+                            "message_key": "folder.unknown_mailbox",
+                        }));
+                    event_queue.push(evt);
+                    return;
+                }
 
                 if let Some(acct) = acct_opt {
                     let pwd_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
@@ -2557,21 +2953,16 @@ impl EasyMailCore {
                 let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
                 let is_read = params.get("is_read").and_then(|v| v.as_bool()).unwrap_or(true);
 
-                let parsed_uid = if let Some(last_colon) = msg_id.rfind(':') {
-                    msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0)
-                } else {
-                    msg_id.parse::<u32>().unwrap_or(0)
-                };
+                // The id names the account and folder (`acc:…:SENT:uid`).
+                let target = resolve_message_target(&accounts_map, &folder_names, msg_id);
+                if let Err(err) = &target {
+                    event_queue.push(remote_failed_event(msg_id, err, &request_id_task));
+                }
 
-                let acct_opt = {
-                    let map = accounts_map.lock().unwrap();
-                    map.values().next().cloned()
-                };
-
-                if let Some(acct) = acct_opt {
+                if let Ok((acct, mailbox, parsed_uid)) = target {
                     let pwd_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
-                    if let Ok(pwd) = pwd_opt {
-                        if parsed_uid > 0 {
+                    if let Ok(pwd) = pwd_opt
+                        && parsed_uid > 0 {
                             let _ = tokio::task::spawn_blocking(move || {
                                 update_imap_message_flag(
                                     &acct.imap_host,
@@ -2579,14 +2970,13 @@ impl EasyMailCore {
                                     acct.imap_security(),
                                     acct.login_name(),
                                     &pwd,
-                                    "INBOX",
+                                    &mailbox,
                                     parsed_uid,
                                     "\\Seen",
                                     is_read,
                                 )
                             }).await;
                         }
-                    }
                 }
 
                 let payload = serde_json::json!({
@@ -2604,21 +2994,16 @@ impl EasyMailCore {
                 let msg_id = params.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
                 let is_flagged = params.get("is_flagged").and_then(|v| v.as_bool()).unwrap_or(true);
 
-                let parsed_uid = if let Some(last_colon) = msg_id.rfind(':') {
-                    msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0)
-                } else {
-                    msg_id.parse::<u32>().unwrap_or(0)
-                };
+                // The id names the account and folder (`acc:…:SENT:uid`).
+                let target = resolve_message_target(&accounts_map, &folder_names, msg_id);
+                if let Err(err) = &target {
+                    event_queue.push(remote_failed_event(msg_id, err, &request_id_task));
+                }
 
-                let acct_opt = {
-                    let map = accounts_map.lock().unwrap();
-                    map.values().next().cloned()
-                };
-
-                if let Some(acct) = acct_opt {
+                if let Ok((acct, mailbox, parsed_uid)) = target {
                     let pwd_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
-                    if let Ok(pwd) = pwd_opt {
-                        if parsed_uid > 0 {
+                    if let Ok(pwd) = pwd_opt
+                        && parsed_uid > 0 {
                             let _ = tokio::task::spawn_blocking(move || {
                                 update_imap_message_flag(
                                     &acct.imap_host,
@@ -2626,14 +3011,13 @@ impl EasyMailCore {
                                     acct.imap_security(),
                                     acct.login_name(),
                                     &pwd,
-                                    "INBOX",
+                                    &mailbox,
                                     parsed_uid,
                                     "\\Flagged",
                                     is_flagged,
                                 )
                             }).await;
                         }
-                    }
                 }
 
                 let payload = serde_json::json!({
@@ -2647,7 +3031,7 @@ impl EasyMailCore {
                 return;
             }
 
-            if command_type == "sync.account" || command_type == "sync.all" {
+            if command_type == "sync.account" || command_type == "sync.all" || command_type == "sync.folder" {
                 let evt_prog = EventEnvelope::new("folder.sync_progress", Some(request_id_task.clone()))
                     .with_payload(serde_json::json!({ "phase": "connecting" }));
                 event_queue.push(evt_prog);
@@ -2655,7 +3039,13 @@ impl EasyMailCore {
                 let only_account = params
                     .get("account_id")
                     .and_then(|v| v.as_str())
-                    .filter(|_| command_type == "sync.account")
+                    .filter(|_| command_type == "sync.account" || command_type == "sync.folder")
+                    .map(str::to_string);
+                // sync.folder: only the folder the user opened (§6.1 on demand).
+                let only_folder: Option<String> = params
+                    .get("folder")
+                    .and_then(|v| v.as_str())
+                    .filter(|f| command_type == "sync.folder" && !f.is_empty())
                     .map(str::to_string);
                 let accounts: Vec<AccountItem> = accounts_map
                     .lock()
@@ -2665,11 +3055,6 @@ impl EasyMailCore {
                     .cloned()
                     .collect();
 
-                let existing_uids_set: Option<HashSet<u32>> = params.get("existing_uids").and_then(|v| {
-                    v.as_array().map(|arr| {
-                        arr.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect()
-                    })
-                });
 
                 for acct in accounts {
                     let password_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
@@ -2679,7 +3064,9 @@ impl EasyMailCore {
                         let eq_c = event_queue.clone();
                         let req_id_c = request_id_task.clone();
                         let acct_id_c = acct.id.clone();
-                        let local_uids_c = existing_uids_set.clone();
+                        // Locally stored UIDs per folder for this account only (§4.2).
+                        let known_c = imap_folders::parse_known(&params, &acct.id);
+                        let opts_c = SyncOptions::from_params(&params, &acct.id, only_folder.clone());
 
                         let res = tokio::task::spawn_blocking(move || {
                             sync_imap_account_progressive(
@@ -2688,8 +3075,9 @@ impl EasyMailCore {
                                 acct_c.imap_security(),
                                 acct_c.login_name(),
                                 &pwd,
-                                local_uids_c.as_ref(),
+                                Some(&known_c),
                                 &cancel_flag_c,
+                                &opts_c,
                                 |folders, batch_headers, remaining, has_more| {
                                     let payload = serde_json::json!({
                                         "account_id": acct_id_c,
@@ -2708,6 +3096,23 @@ impl EasyMailCore {
                         })
                         .await;
 
+                        if let Ok(Ok(result)) = &res {
+                            remember_folder_names(&folder_names, &acct.id, &result.folders);
+                            // The full folder list, also when no folder had new mail,
+                            // so folders created on the server appear (§10.2).
+                            event_queue.push(
+                                EventEnvelope::new("folders.discovered", Some(request_id_task.clone()))
+                                    .with_account_id(acct.id.clone())
+                                    .with_payload(serde_json::json!({ "account_id": acct.id, "folders": result.folders,
+                                                                      "complete": result.folders_complete,
+                                                                      "renamed": result.renamed.iter()
+                                                                          .map(|(f, t)| serde_json::json!({ "from": f, "to": t }))
+                                                                          .collect::<Vec<_>>() })),
+                            );
+                            if let Some(evt) = sent_folder_report(&acct.id, &result.folders, &request_id_task) {
+                                event_queue.push(evt);
+                            }
+                        }
                         match res {
                             Ok(Ok(_)) => {}
                             Ok(Err(err)) => {
@@ -2732,13 +3137,12 @@ impl EasyMailCore {
                                 event_queue.push(evt);
                             }
                         }
-                    } else if let Err(err) = password_opt {
-                        if acct.auth_method == "oauth2" {
+                    } else if let Err(err) = password_opt
+                        && acct.auth_method == "oauth2" {
                             // Refresh failed (revoked/expired consent, missing grant): never
                             // skip silently and never try a password instead (§27.6).
                             event_queue.push(reauth_required_event(&acct, &err, &request_id_task));
                         }
-                    }
                 }
 
                 let evt_done = EventEnvelope::new("sync.completed", Some(request_id_task.clone()));
@@ -2917,7 +3321,27 @@ impl EasyMailCore {
                 } else {
                     Some(MailAuth::Password(effective_password.clone()))
                 };
+                // Folder names already known locally (e.g. the Sent folder) so that
+                // operations work before the first sync of this session.
+                if let Some(sent) = params
+                    .get("known_folders")
+                    .and_then(|k| k.get(imap_folders::ROLE_SENT))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    folder_names.set(&id, imap_folders::ROLE_SENT, sent);
+                }
                 accounts_map.lock().unwrap().insert(id.clone(), item);
+
+                // Loading a persisted account at startup: register only. The UI then
+                // runs an incremental `sync.all`; nothing is downloaded twice.
+                if params.get("register_only").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let evt = EventEnvelope::new("account.registered", Some(request_id_task.clone()))
+                        .with_account_id(id.clone())
+                        .with_payload(serde_json::json!({ "id": id, "auth_method": auth_method }));
+                    event_queue.push(evt);
+                    return;
+                }
 
                 let imap_cfg_json = serde_json::json!({
                     "host": imap_host,
@@ -2946,6 +3370,7 @@ impl EasyMailCore {
                     let imap_cfg_clone = imap_cfg_json.clone();
                     let smtp_cfg_clone = smtp_cfg_json.clone();
 
+                    let known_c = imap_folders::parse_known(&params, &id);
                     let test_res = tokio::task::spawn_blocking(move || {
                         let mut first_pass = true;
                         sync_imap_account_progressive(
@@ -2954,8 +3379,9 @@ impl EasyMailCore {
                             imap_security,
                             &login_clone,
                             &pwd_clone,
-                            None,
+                            Some(&known_c),
                             &cancel_flag_c,
+                            &SyncOptions::default(),
                             |folders, batch_headers, remaining, has_more| {
                                 if first_pass {
                                     first_pass = false;
@@ -2996,6 +3422,9 @@ impl EasyMailCore {
                     })
                     .await;
 
+                    if let Ok(Ok(result)) = &test_res {
+                        remember_folder_names(&folder_names, &id, &result.folders);
+                    }
                     match test_res {
                         Ok(Ok(sync_res)) => {
                             if sync_res.headers.is_empty() {
@@ -3279,16 +3708,12 @@ impl EasyMailCore {
             flag.store(true, Ordering::SeqCst);
             Ok(())
         } else {
-            Err(CoreError::new_code(
-                ErrorCode::InternalError,
-                "core.request_not_found",
-            ))
+            Err(CoreError::new_code(ErrorCode::InternalError, "core.request_not_found"))
         }
     }
 
     pub fn poll_events(&self, max_items: usize, timeout_ms: u64) -> Vec<EventEnvelope> {
-        self.event_queue
-            .poll(max_items, timeout_ms, &self.shutdown_initiated)
+        self.event_queue.poll(max_items, timeout_ms, &self.shutdown_initiated)
     }
 
     pub fn query(&self, query: QueryDto) -> CoreResult<serde_json::Value> {
@@ -3353,7 +3778,8 @@ impl EasyMailCore {
             let folder = query.params.get("folder_id").and_then(|v| v.as_str());
             let limit = query.params.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
             let results = self.search_messages(folder.unwrap_or(""), q)?;
-            return Ok(serde_json::to_value(results.into_iter().take(limit).collect::<Vec<_>>()).unwrap_or(serde_json::json!([])));
+            return Ok(serde_json::to_value(results.into_iter().take(limit).collect::<Vec<_>>())
+                .unwrap_or(serde_json::json!([])));
         }
         if query.query_type == "draft.get" {
             let id = query.params.get("draft_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -3366,108 +3792,369 @@ impl EasyMailCore {
         if query.query_type == "draft.list" {
             let account_id = query.params.get("account_id").and_then(|v| v.as_str());
             let drafts = self.drafts.lock().unwrap();
-            let items: Vec<DraftItem> = drafts
-                .values()
-                .filter(|d| account_id.map_or(true, |acc| d.account_id == acc))
-                .cloned()
-                .collect();
+            let items: Vec<DraftItem> =
+                drafts.values().filter(|d| account_id.is_none_or(|acc| d.account_id == acc)).cloned().collect();
             return Ok(serde_json::to_value(items).unwrap_or(serde_json::json!([])));
         }
         if query.query_type == "outbox.get" {
             let id = query.params.get("outbox_id").and_then(|v| v.as_str()).unwrap_or("");
-            let ob = self.outbox.lock().unwrap();
-            if let Some(item) = ob.get(id) {
-                return Ok(serde_json::to_value(item).unwrap_or(serde_json::json!({})));
-            }
-            return Ok(serde_json::json!(null));
+            return Ok(self.outbox.get(id).map(|i| outbox_item_json(&i)).unwrap_or(serde_json::Value::Null));
+        }
+        if query.query_type == "outbox.list" {
+            let account = query.params.get("account_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let items: Vec<serde_json::Value> = self.outbox.list(account).iter().map(outbox_item_json).collect();
+            return Ok(serde_json::Value::Array(items));
         }
         Ok(serde_json::json!({}))
     }
 
-    pub fn delete_message(&self, message_id: &str) -> CoreResult<()> {
-        let msg_id = message_id.trim();
-        let uid = if let Some(last_colon) = msg_id.rfind(':') {
-            msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0)
-        } else {
-            msg_id.parse::<u32>().unwrap_or(0)
-        };
+    /// Run `f` on an authenticated IMAP connection of the account (blocking).
+    fn with_imap<T>(
+        &self,
+        acct: &AccountItem,
+        f: impl FnOnce(&mut dyn imap_ops::ImapCommandRunner) -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        self.ensure_online()?;
+        let auth = mail_auth_for(self.secret_store.as_ref(), &self.oauth, acct)?;
+        let stream =
+            connect_and_login_imap(&acct.imap_host, acct.imap_port, acct.imap_security(), acct.login_name(), &auth)?;
+        let mut runner = imap_ops::TlsImapRunner::new(stream);
+        f(&mut runner)
+    }
 
-        let accounts: Vec<AccountItem> = {
-            let map = self.accounts.lock().unwrap();
-            map.values().cloned().collect()
-        };
+    fn account(&self, account_id: &str) -> CoreResult<AccountItem> {
+        self.accounts
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .cloned()
+            .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "account.not_found"))
+    }
 
-        if let Some(acct) = accounts.first() {
-            let pwd_opt = self.mail_auth(&acct);
+    /// Move, copy or delete one message on the server (§4.3). Blocking; the
+    /// caller runs it off the GUI thread and changes the local cache only after
+    /// this returned `Ok`.
+    pub fn apply_remote_message_op(
+        &self,
+        message_id: &str,
+        op: &RemoteMessageOp,
+    ) -> CoreResult<imap_ops::RemoteOutcome> {
+        let (acct, mailbox, uid) = resolve_message_target(&self.accounts, &self.folder_names, message_id.trim())?;
+        let outcome = self.with_imap(&acct, |imap| match op {
+            RemoteMessageOp::Move { target } => imap_ops::move_message(imap, &mailbox, uid, target),
+            RemoteMessageOp::Copy { target } => imap_ops::copy_message(imap, &mailbox, uid, target),
+            RemoteMessageOp::Trash { trash } => imap_ops::delete_to_trash(imap, &mailbox, uid, trash.as_deref()),
+            RemoteMessageOp::Permanent => imap_ops::delete_permanently(imap, &mailbox, uid),
+        })?;
+        if !matches!(op, RemoteMessageOp::Copy { .. }) {
+            self.cached_bodies.lock().unwrap().remove(message_id.trim());
+        }
+        Ok(outcome)
+    }
 
-            if let Some(pwd) = pwd_opt {
-                if uid > 0 {
-                    let _ = update_imap_message_flag(
-                        &acct.imap_host,
-                        acct.imap_port,
-                        acct.imap_security(),
-                        acct.login_name(),
-                        &pwd,
-                        "INBOX",
-                        uid,
-                        "\\Deleted",
-                        true,
-                    );
+    /// Exact bytes of many messages (MBOX export), one connection per account
+    /// and folder. Results are in the order of `ids`.
+    pub fn fetch_message_sources(&self, ids: &[String]) -> Vec<(String, CoreResult<Vec<u8>>)> {
+        if let Err(e) = self.ensure_online() {
+            return ids.iter().map(|id| (id.clone(), Err(e.clone()))).collect();
+        }
+        let mut groups: Vec<((String, String), Vec<(String, u32)>)> = Vec::new();
+        let mut results: HashMap<String, CoreResult<Vec<u8>>> = HashMap::new();
+        for id in ids {
+            match resolve_message_target(&self.accounts, &self.folder_names, id) {
+                Ok((acct, mailbox, uid)) => {
+                    let key = (acct.id.clone(), mailbox);
+                    match groups.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, list)) => list.push((id.clone(), uid)),
+                        None => groups.push((key, vec![(id.clone(), uid)])),
+                    }
+                }
+                Err(e) => {
+                    results.insert(id.clone(), Err(e));
                 }
             }
         }
+        for ((account_id, mailbox), list) in groups {
+            let fetched = self.account(&account_id).and_then(|acct| {
+                let auth = mail_auth_for(self.secret_store.as_ref(), &self.oauth, &acct)?;
+                let mut stream = connect_and_login_imap(
+                    &acct.imap_host,
+                    acct.imap_port,
+                    acct.imap_security(),
+                    acct.login_name(),
+                    &auth,
+                )?;
+                let uids: Vec<u32> = list.iter().map(|(_, u)| *u).collect();
+                Ok(fetch_imap_messages_raw(&mut stream, &mailbox, &uids))
+            });
+            match fetched {
+                Ok(per_uid) => {
+                    for ((id, _), (_, res)) in list.iter().zip(per_uid) {
+                        results.insert(id.clone(), res);
+                    }
+                }
+                Err(e) => {
+                    for (id, _) in &list {
+                        results.insert(id.clone(), Err(e.clone()));
+                    }
+                }
+            }
+        }
+        ids.iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    results
+                        .remove(id)
+                        .unwrap_or_else(|| Err(CoreError::new_code(ErrorCode::InternalError, "fetch.missing"))),
+                )
+            })
+            .collect()
+    }
 
-        self.cached_bodies.lock().unwrap().remove(msg_id);
+    /// Exact bytes of a synced message from the server (Ctrl+U, Save as .eml).
+    pub fn fetch_message_source(&self, message_id: &str) -> CoreResult<Vec<u8>> {
+        self.ensure_online()?;
+        let (acct, mailbox, uid) = resolve_message_target(&self.accounts, &self.folder_names, message_id.trim())?;
+        let auth = mail_auth_for(self.secret_store.as_ref(), &self.oauth, &acct)?;
+        fetch_imap_message_raw(
+            &acct.imap_host,
+            acct.imap_port,
+            acct.imap_security(),
+            acct.login_name(),
+            &auth,
+            &mailbox,
+            uid,
+        )
+    }
 
-        let evt = EventEnvelope::new("message.deleted", None)
-            .with_payload(serde_json::json!({
-                "message_id": msg_id,
-                "is_permanent": true
-            }));
-        self.event_queue.push(evt);
+    /// Whether "Work offline" is on.
+    pub fn is_offline(&self) -> bool {
+        self.offline.load(Ordering::SeqCst)
+    }
 
+    fn ensure_online(&self) -> CoreResult<()> {
+        if self.is_offline() { Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "app.offline")) } else { Ok(()) }
+    }
+
+    /// Switch "Work offline" (§6.4). Going online sends queued messages whose
+    /// undo-send window is over; nothing else starts automatically here.
+    pub fn set_offline(&self, offline: bool) -> CoreResult<()> {
+        let was = self.offline.swap(offline, Ordering::SeqCst);
+        self.event_queue.push(
+            EventEnvelope::new(if offline { "app.offline" } else { "app.online" }, None)
+                .with_payload(serde_json::json!({ "offline": offline })),
+        );
+        if was && !offline {
+            self.execute_outbox_command(
+                &CommandDto::with_params("outbox.send_pending", serde_json::json!({})),
+                "online",
+            )?;
+        }
         Ok(())
+    }
+
+    /// Create a folder on the server; returns its encoded remote name.
+    /// Create a folder on the server, at the top level or inside `parent`
+    /// (remote name; the server's delimiter joins the names). Returns the new
+    /// folder's encoded remote name.
+    pub fn create_remote_folder(
+        &self,
+        account_id: &str,
+        display_name: &str,
+        parent: Option<&str>,
+    ) -> CoreResult<String> {
+        let name = display_name.trim();
+        if name.is_empty() || name.chars().any(|c| c.is_control()) {
+            return Err(CoreError::new_code(ErrorCode::ImapConflict, "folder.invalid_name"));
+        }
+        let leaf = imap_folders::encode_imap_utf7(name);
+        let acct = self.account(account_id)?;
+        self.with_imap(&acct, |imap| {
+            let remote = match parent.filter(|p| !p.is_empty()) {
+                Some(p) => imap_ops::child_mailbox_name(imap, p, &leaf)?,
+                None => leaf.clone(),
+            };
+            imap_ops::create_mailbox(imap, &remote)?;
+            Ok(remote)
+        })
+    }
+
+    /// Look for a DELIVERY_UNKNOWN message in the account's Sent folder by its
+    /// Message-ID. Found: the server accepted it, so it becomes SENT. Not
+    /// found proves nothing (not every server files sent mail) and changes
+    /// nothing. Returns whether it was found.
+    pub fn reconcile_outbox(&self, outbox_id: &str) -> CoreResult<bool> {
+        let item = self
+            .outbox
+            .get(outbox_id)
+            .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "outbox.not_found"))?;
+        if item.state != OutboxState::DeliveryUnknown {
+            return Err(CoreError::new_code(ErrorCode::InternalError, "outbox.not_delivery_unknown"));
+        }
+        let message_id = item
+            .message_id_header()
+            .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "message.no_message_id"))?;
+        let acct = self.account(&item.account_id)?;
+        let sent = self
+            .folder_names
+            .mailbox(&acct.id, imap_folders::ROLE_SENT)
+            .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "folder.sent_unknown"))?;
+        let found = self.with_imap(&acct, |imap| imap_ops::mailbox_has_message_id(imap, &sent, &message_id))?;
+        if found {
+            self.outbox.confirm_sent_by_reconciliation(outbox_id, None)?;
+        }
+        Ok(found)
+    }
+
+    /// Put an event on the queue (used by the persistence layer to tell the
+    /// UI that stored data changed).
+    pub fn push_event(&self, evt: EventEnvelope) {
+        self.event_queue.push(evt);
+    }
+
+    /// Server-side counts of one folder (folder properties).
+    pub fn remote_folder_status(&self, account_id: &str, remote_name: &str) -> CoreResult<imap_ops::MailboxStatus> {
+        let acct = self.account(account_id)?;
+        self.with_imap(&acct, |imap| imap_ops::mailbox_status(imap, remote_name))
+    }
+
+    /// Set or clear one flag on the server; `Ok` only when the server confirmed it.
+    pub fn set_remote_flag(&self, message_id: &str, flag: &str, add: bool) -> CoreResult<()> {
+        let (acct, mailbox, uid) = resolve_message_target(&self.accounts, &self.folder_names, message_id.trim())?;
+        self.with_imap(&acct, |imap| imap_ops::store_flag(imap, &mailbox, uid, flag, add))
+    }
+
+    /// Run rule actions for messages on the runtime (never on the caller's
+    /// thread). Each result is reported as `rule.applied` with `ok` and, on
+    /// failure, the error code; the local cache is updated by the receiver of
+    /// that event only after the server confirmed the change.
+    pub fn run_rule_actions(&self, work: Vec<(String, Vec<(String, rules::RuleAction)>)>) {
+        let Some(runtime) = self.runtime.as_ref() else { return };
+        let core_parts = (
+            self.accounts.clone(),
+            self.folder_names.clone(),
+            self.secret_store.clone(),
+            self.oauth.clone(),
+            self.offline.clone(),
+            self.event_queue.clone(),
+        );
+        runtime.spawn_blocking(move || {
+            let (accounts, folder_names, secrets, oauth_rt, offline, queue) = core_parts;
+            for (message_id, actions) in work {
+                for (rule_id, action) in actions {
+                    let result = (|| -> CoreResult<()> {
+                        if offline.load(Ordering::SeqCst) {
+                            return Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "app.offline"));
+                        }
+                        let (acct, mailbox, uid) = resolve_message_target(&accounts, &folder_names, &message_id)?;
+                        let auth = mail_auth_for(secrets.as_ref(), &oauth_rt, &acct)?;
+                        let stream = connect_and_login_imap(
+                            &acct.imap_host,
+                            acct.imap_port,
+                            acct.imap_security(),
+                            acct.login_name(),
+                            &auth,
+                        )?;
+                        let mut imap = imap_ops::TlsImapRunner::new(stream);
+                        match &action {
+                            rules::RuleAction::MarkRead => {
+                                imap_ops::store_flag(&mut imap, &mailbox, uid, "\\Seen", true)
+                            }
+                            rules::RuleAction::Star => {
+                                imap_ops::store_flag(&mut imap, &mailbox, uid, "\\Flagged", true)
+                            }
+                            rules::RuleAction::Move { folder } => {
+                                imap_ops::move_message(&mut imap, &mailbox, uid, folder).map(|_| ())
+                            }
+                        }
+                    })();
+                    let (kind, folder) = match &action {
+                        rules::RuleAction::MarkRead => ("mark_read", None),
+                        rules::RuleAction::Star => ("star", None),
+                        rules::RuleAction::Move { folder } => ("move", Some(folder.clone())),
+                    };
+                    queue.push(EventEnvelope::new("rule.applied", None).with_payload(serde_json::json!({
+                        "message_id": message_id, "rule_id": rule_id, "action": kind, "folder": folder,
+                        "ok": result.is_ok(), "code": result.as_ref().err().map(|e| e.code.clone()),
+                    })));
+                    if matches!(action, rules::RuleAction::Move { .. }) && result.is_ok() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Store messages in a server folder over one connection (MBOX import, §15).
+    /// A refused message is counted and skipped; a lost connection stops the
+    /// import (`aborted`) because later results would be unknown. Progress is
+    /// reported as `import.progress` events.
+    pub fn append_messages(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        messages: &[Vec<u8>],
+        request_id: Option<String>,
+    ) -> CoreResult<serde_json::Value> {
+        let acct = self.account(account_id)?;
+        let queue = self.event_queue.clone();
+        self.with_imap(&acct, |imap| {
+            let (mut imported, mut failed, mut aborted) = (0usize, 0usize, None::<String>);
+            for (i, raw) in messages.iter().enumerate() {
+                match imap_ops::append_message(imap, mailbox, raw, true) {
+                    Ok(()) => imported += 1,
+                    Err(e) if e.message_key == "imap.result_unknown" => {
+                        aborted = Some(e.message_key);
+                        break;
+                    }
+                    Err(_) => failed += 1,
+                }
+                if (i + 1) % 25 == 0 || i + 1 == messages.len() {
+                    queue.push(
+                        EventEnvelope::new("import.progress", request_id.clone())
+                            .with_payload(serde_json::json!({ "done": i + 1, "total": messages.len() })),
+                    );
+                }
+            }
+            Ok(serde_json::json!({ "imported": imported, "failed": failed, "aborted": aborted,
+                                   "not_attempted": messages.len() - imported - failed - usize::from(aborted.is_some()) }))
+        })
+    }
+
+    /// Permanently empty the account's Trash folder (confirmed by the user).
+    pub fn empty_remote_folder(&self, account_id: &str, remote_name: &str) -> CoreResult<u32> {
+        let acct = self.account(account_id)?;
+        self.with_imap(&acct, |imap| imap_ops::empty_mailbox(imap, remote_name))
     }
 
     pub fn mark_message_read(&self, message_id: &str, is_read: bool) -> CoreResult<()> {
         let msg_id = message_id.trim();
-        let uid = if let Some(last_colon) = msg_id.rfind(':') {
-            msg_id[last_colon + 1..].parse::<u32>().unwrap_or(0)
-        } else {
-            msg_id.parse::<u32>().unwrap_or(0)
-        };
-
-        let accounts: Vec<AccountItem> = {
-            let map = self.accounts.lock().unwrap();
-            map.values().cloned().collect()
-        };
-
-        if let Some(acct) = accounts.first() {
+        if let Ok((acct, mailbox, uid)) = self.account_and_mailbox(msg_id) {
             let pwd_opt = self.mail_auth(&acct);
 
-            if let Some(pwd) = pwd_opt {
-                if uid > 0 {
-                    let _ = update_imap_message_flag(
-                        &acct.imap_host,
-                        acct.imap_port,
-                        acct.imap_security(),
-                        acct.login_name(),
-                        &pwd,
-                        "INBOX",
-                        uid,
-                        "\\Seen",
-                        is_read,
-                    );
-                }
+            if let Some(pwd) = pwd_opt
+                && uid > 0
+            {
+                let _ = update_imap_message_flag(
+                    &acct.imap_host,
+                    acct.imap_port,
+                    acct.imap_security(),
+                    acct.login_name(),
+                    &pwd,
+                    &mailbox,
+                    uid,
+                    "\\Seen",
+                    is_read,
+                );
             }
         }
 
-        let evt = EventEnvelope::new("message.flags_changed", None)
-            .with_payload(serde_json::json!({
-                "message_id": msg_id,
-                "is_read": is_read,
-                "flag": "\\Seen",
-            }));
+        let evt = EventEnvelope::new("message.flags_changed", None).with_payload(serde_json::json!({
+            "message_id": msg_id,
+            "is_read": is_read,
+            "flag": "\\Seen",
+        }));
         self.event_queue.push(evt);
 
         Ok(())
@@ -3533,10 +4220,8 @@ mod tests {
     #[test]
     fn test_account_and_credential_persistence_roundtrip() {
         let store = Arc::new(easymail_crypto::InMemorySecretStore::new());
-        let mut core = EasyMailCore::new(CoreConfig {
-            database_path: ":memory:".to_string(),
-        })
-        .with_secret_store(store.clone());
+        let mut core =
+            EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() }).with_secret_store(store.clone());
 
         core.start().unwrap();
 
@@ -3682,16 +4367,12 @@ mod tests {
 
         let list_q = QueryDto::new("contact.list");
         let contacts_res = core.query(list_q).unwrap();
-        assert!(contacts_res.as_array().unwrap().len() >= 1);
+        assert!(!contacts_res.as_array().unwrap().is_empty());
 
         core.shutdown(1000).unwrap();
     }
 
-    fn wait_for_event(
-        core: &EasyMailCore,
-        event_type: &str,
-        timeout_ms: u64,
-    ) -> Option<EventEnvelope> {
+    fn wait_for_event(core: &EasyMailCore, event_type: &str, timeout_ms: u64) -> Option<EventEnvelope> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         while std::time::Instant::now() < deadline {
             for evt in core.poll_events(50, 50) {
@@ -3705,8 +4386,8 @@ mod tests {
 
     #[test]
     fn oauth_account_end_to_end_without_any_password() {
-        use crate::oauth::tests::{browser_redirect, google, FakeTokenEndpoint};
-        use crate::oauth::{load_grant, parse_query, OAuthRuntime};
+        use crate::oauth::tests::{FakeTokenEndpoint, browser_redirect, google};
+        use crate::oauth::{OAuthRuntime, load_grant, parse_query};
 
         let store = Arc::new(easymail_crypto::InMemorySecretStore::new());
         let endpoint = Arc::new(FakeTokenEndpoint::new(google()));
@@ -3739,8 +4420,7 @@ mod tests {
         *endpoint.nonce.lock().unwrap() = Some(q["nonce"].clone());
 
         // A second attempt while the first is active is refused.
-        core.execute(CommandDto::with_params("oauth.start", serde_json::json!({"provider": "google"})))
-            .unwrap();
+        core.execute(CommandDto::with_params("oauth.start", serde_json::json!({"provider": "google"}))).unwrap();
         let refused = wait_for_event(&core, "oauth.failed", 3000).expect("concurrent attempt refused");
         assert_eq!(refused.payload["state"], "already_in_progress");
 
@@ -3842,10 +4522,8 @@ mod tests {
 
     #[test]
     fn imap_starttls_refused_by_server_never_sends_credentials() {
-        let (port, received) =
-            fake_plain_server("* OK fake IMAP\r\n", vec!["A00 NO STARTTLS not supported\r\n"]);
-        let err = test_imap_login("127.0.0.1", port, MailSecurity::StartTls, "jan@firma.cz", &secret())
-            .unwrap_err();
+        let (port, received) = fake_plain_server("* OK fake IMAP\r\n", vec!["A00 NO STARTTLS not supported\r\n"]);
+        let err = test_imap_login("127.0.0.1", port, MailSecurity::StartTls, "jan@firma.cz", &secret()).unwrap_err();
         assert_eq!(err.message_key, "imap.starttls_unsupported");
         std::thread::sleep(std::time::Duration::from_millis(100));
         let sent = received.lock().unwrap().clone();
@@ -3856,8 +4534,7 @@ mod tests {
     #[test]
     fn imap_implicit_tls_against_plaintext_server_fails_without_leaking() {
         let (port, received) = fake_plain_server("* OK plaintext only\r\n", vec![]);
-        let err = test_imap_login("127.0.0.1", port, MailSecurity::ImplicitTls, "jan@firma.cz", &secret())
-            .unwrap_err();
+        let err = test_imap_login("127.0.0.1", port, MailSecurity::ImplicitTls, "jan@firma.cz", &secret()).unwrap_err();
         assert_eq!(err.code, "TLS_VALIDATION_FAILED");
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!received.lock().unwrap().contains("Tajne"));
@@ -3865,12 +4542,9 @@ mod tests {
 
     #[test]
     fn smtp_without_starttls_offer_is_refused_before_auth() {
-        let (port, received) = fake_plain_server(
-            "220 fake ESMTP\r\n",
-            vec!["250-fake\r\n250 AUTH LOGIN PLAIN\r\n", "221 bye\r\n"],
-        );
-        let err = test_smtp_login("127.0.0.1", port, MailSecurity::StartTls, "jan@firma.cz", &secret())
-            .unwrap_err();
+        let (port, received) =
+            fake_plain_server("220 fake ESMTP\r\n", vec!["250-fake\r\n250 AUTH LOGIN PLAIN\r\n", "221 bye\r\n"]);
+        let err = test_smtp_login("127.0.0.1", port, MailSecurity::StartTls, "jan@firma.cz", &secret()).unwrap_err();
         assert_eq!(err.message_key, "smtp.starttls_unsupported");
         std::thread::sleep(std::time::Duration::from_millis(100));
         let sent = received.lock().unwrap().clone();
@@ -3881,11 +4555,10 @@ mod tests {
     #[test]
     fn account_test_reports_failing_stage_and_stores_no_password() {
         let store = Arc::new(easymail_crypto::InMemorySecretStore::new());
-        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
-            .with_secret_store(store.clone());
+        let mut core =
+            EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() }).with_secret_store(store.clone());
         core.start().unwrap();
-        let (port, _received) =
-            fake_plain_server("* OK fake IMAP\r\n", vec!["A00 NO STARTTLS not supported\r\n"]);
+        let (port, _received) = fake_plain_server("* OK fake IMAP\r\n", vec!["A00 NO STARTTLS not supported\r\n"]);
         core.execute(CommandDto::with_params(
             "account.test",
             serde_json::json!({
@@ -4043,6 +4716,361 @@ mod tests {
         wait_for_event(&core, "account.reauth_required", 3000).expect("oauth without grant");
         let acct = core.accounts.lock().unwrap().get("acc:o@gmail.com").cloned().unwrap();
         assert_eq!(acct.username, "", "OAuth accounts never take a user name");
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn register_only_and_sent_operations_never_fall_back_to_inbox() {
+        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(Arc::new(easymail_crypto::InMemorySecretStore::new()));
+        core.start().unwrap();
+        for (id, sent) in [("acc:a@firma.cz", ""), ("acc:b@firma.cz", "Odeslan&AOE-")] {
+            core.execute(CommandDto::with_params(
+                "account.create",
+                serde_json::json!({
+                    "id": id, "email_address": id.trim_start_matches("acc:"), "register_only": true,
+                    "known_folders": {"sent": sent},
+                    "imap_host": "127.0.0.1", "imap_port": 1, "smtp_host": "127.0.0.1", "smtp_port": 1,
+                }),
+            ))
+            .unwrap();
+            let evt = wait_for_event(&core, "account.registered", 3000).expect("registered");
+            assert_eq!(evt.payload["id"], id);
+        }
+
+        // Sent folder of account a is unknown: refuse instead of touching INBOX uid 5.
+        core.execute(CommandDto::with_params(
+            "message.mark_read",
+            serde_json::json!({"message_id": "acc:a@firma.cz:SENT:5", "is_read": true}),
+        ))
+        .unwrap();
+        let evt = wait_for_event(&core, "message.remote_update_failed", 3000).expect("refused");
+        assert_eq!(evt.payload["message_key"], "folder.unknown_mailbox");
+
+        // Account b knows its Sent folder; targeting resolves to it (and the right account).
+        let (acct, mailbox, uid) = core.account_and_mailbox("acc:b@firma.cz:SENT:7").unwrap();
+        assert_eq!((acct.id.as_str(), mailbox.as_str(), uid), ("acc:b@firma.cz", "Odeslan&AOE-", 7));
+        let (acct, mailbox, _) = core.account_and_mailbox("acc:a@firma.cz:INBOX:3").unwrap();
+        assert_eq!((acct.id.as_str(), mailbox.as_str()), ("acc:a@firma.cz", "INBOX"));
+        // Legacy plain UID with two accounts: ambiguous, so nothing is guessed.
+        assert!(core.account_and_mailbox("3").is_err());
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn eml_view_decodes_headers_and_lists_attachments_safely() {
+        let raw = b"From: =?UTF-8?Q?Eva_Nov=C3=A1kov=C3=A1?= <eva@firma.cz>\r\nTo: jan@seznam.cz\r\n\
+Subject: =?UTF-8?B?UMWZw61sb2hh?=\r\nDate: Thu, 19 Nov 2026 10:00:00 +0100\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+Dobr\xc3\xbd den\r\n--b\r\nContent-Type: application/pdf; name=\"../../faktura.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"../../faktura.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERg==\r\n--b--\r\n";
+        let view = message_view_from_raw(raw);
+        assert_eq!(view["sender"], "Eva Nováková <eva@firma.cz>");
+        assert_eq!(view["subject"], "Příloha");
+        assert!(view["body"].as_str().unwrap().contains("Dobrý den"));
+        assert_eq!(view["attachments"][0]["size"], 4);
+
+        let dir = tempfile::tempdir().unwrap();
+        let parsed = parse_raw_mime(&String::from_utf8_lossy(raw));
+        let saved = save_parsed_attachment(&parsed, 0, dir.path()).unwrap();
+        assert!(saved.starts_with(dir.path()), "path traversal in the file name is neutralised");
+        assert_eq!(std::fs::read(saved).unwrap(), b"%PDF");
+
+        // Garbage never panics.
+        let junk = message_view_from_raw(b"\xff\xfe\x00not a message");
+        assert_eq!(junk["subject"], "");
+    }
+
+    #[test]
+    fn fetched_headers_unfold_and_never_take_uid_from_header_text() {
+        let (uid, size, flags) = parse_fetch_line(
+            "* 3 FETCH (UID 41 FLAGS (\\Seen \\Flagged) RFC822.SIZE 2048 BODY[HEADER.FIELDS (SUBJECT)] {180}\r\n",
+        );
+        assert_eq!((uid, size), (Some(41), Some(2048)));
+        assert_eq!(flags.unwrap(), vec!["\\Seen", "\\Flagged"]);
+        assert_eq!(trailing_literal("... {180}\r\n"), Some(180));
+        assert_eq!(trailing_literal("... {999999}\r\n"), None, "oversized header block refused");
+
+        let block = b"Subject: =?UTF-8?Q?Pozv=C3=A1nka?= UID 5\r\nFrom: Eva <eva@firma.cz>\r\n\
+References: <a@x.cz>\r\n <b@x.cz>\r\nIn-Reply-To: <b@x.cz>\r\nContent-Type: multipart/mixed;\r\n boundary=\"q\"\r\n\r\n)";
+        let h = header_from_block(41, 7, 2048, vec![], block);
+        assert_eq!(h.uid, 41, "UID text in the subject is ignored");
+        assert_eq!(h.subject, "Pozvánka UID 5");
+        assert_eq!(h.sender, "Eva <eva@firma.cz>");
+        assert!(h.references.contains("<a@x.cz>") && h.references.contains("<b@x.cz>"), "folded header unfolded");
+        assert_eq!(h.in_reply_to, "<b@x.cz>");
+        assert!(h.content_type.starts_with("multipart/mixed"));
+
+        let empty = header_from_block(1, 1, 10, vec![], b"garbage without colon\r\n");
+        assert_eq!(empty.subject, "(Bez předmětu)");
+    }
+
+    fn listed(name: &str) -> DiscoveredFolder {
+        DiscoveredFolder {
+            remote_name: name.into(),
+            special_use: None,
+            display_name: name.into(),
+            role: None,
+            delimiter: Some("/".into()),
+            selectable: true,
+        }
+    }
+
+    #[test]
+    fn all_folders_adds_every_other_selectable_folder_after_the_usual_ones() {
+        let mut archive = listed("Archiv");
+        archive.selectable = false; // \Noselect parent
+        let folders =
+            vec![listed("INBOX"), listed("Sent"), archive, listed("Archiv/2025"), listed("Trash"), listed("Projekty")];
+        let taken = vec![
+            ("INBOX".to_string(), imap_folders::ROLE_INBOX),
+            ("Sent".to_string(), imap_folders::ROLE_SENT),
+            ("Projekty".to_string(), imap_folders::ROLE_FOLDER), // open folder
+        ];
+        let names: Vec<String> = all_folder_targets(&folders, &taken).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["Archiv/2025", "Trash"], "LIST order, no INBOX, no \\Noselect, no duplicates");
+    }
+
+    #[test]
+    fn renamed_folders_are_recognised_by_uidvalidity_only_when_unambiguous() {
+        let opts = SyncOptions {
+            known_names: ["INBOX", "Staré", "Projekty", "Prázdná"].iter().map(|s| s.to_string()).collect(),
+            cached_folders: vec![("Staré".into(), 77), ("Projekty".into(), 5)],
+            ..Default::default()
+        };
+        let folders = vec![listed("INBOX"), listed("Archiv"), listed("Projekty"), listed("Nová")];
+        let mut asked = Vec::new();
+        let renamed = detect_renames(&folders, &opts, |n| {
+            asked.push(n.to_string());
+            Some(if n == "Archiv" { 77 } else { 1 })
+        });
+        assert_eq!(renamed, vec![("Staré".to_string(), "Archiv".to_string())]);
+        assert_eq!(asked, vec!["Archiv", "Nová"], "only folders new to us are asked");
+
+        // Two candidates with the same UIDVALIDITY: ambiguous, so not a rename.
+        let amb = detect_renames(&folders, &opts, |_| Some(77));
+        assert!(amb.is_empty());
+        // Nothing vanished: no STATUS at all.
+        let mut calls = 0;
+        let none = detect_renames(&[listed("INBOX"), listed("Staré"), listed("Projekty")], &opts, |_| {
+            calls += 1;
+            Some(1)
+        });
+        assert!(none.is_empty() && calls == 0);
+    }
+
+    #[test]
+    fn sync_options_come_from_params_per_account() {
+        let params = serde_json::json!({
+            "extra_folders": {"acc-1": ["Projekty"]},
+            "folder_inventory": {"acc-1": {"names": ["INBOX", "Projekty"], "cached": [{"name": "Projekty", "uidvalidity": 9}]}},
+        });
+        let o = SyncOptions::from_params(&params, "acc-1", None);
+        assert_eq!(o.extra_folders, vec!["Projekty"]);
+        assert_eq!(o.cached_folders, vec![("Projekty".to_string(), 9)]);
+        assert!(SyncOptions::from_params(&params, "acc-2", None).extra_folders.is_empty());
+        assert!(!o.all_folders, "off unless asked for");
+        assert!(SyncOptions::from_params(&serde_json::json!({"all_folders": true}), "acc-1", None).all_folders);
+        let sent = SyncOptions::from_params(&serde_json::json!({"role": "sent"}), "acc-1", None);
+        assert!(sent.only_sent && sent.only_folder.is_none());
+        assert!(!SyncOptions::from_params(&serde_json::json!({"role": "sent"}), "acc-1", Some("X".into())).only_sent);
+    }
+
+    #[test]
+    fn eml_files_over_the_limit_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.eml");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_EML_BYTES + 1).unwrap();
+        assert_eq!(read_eml_file(&path).unwrap_err().message_key, "eml.too_large");
+        assert_eq!(read_eml_file(&dir.path().join("none.eml")).unwrap_err().message_key, "eml.not_found");
+    }
+
+    fn core_with_account(id: &str) -> EasyMailCore {
+        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(Arc::new(easymail_crypto::InMemorySecretStore::new()));
+        core.start().unwrap();
+        core.execute(CommandDto::with_params(
+            "account.create",
+            serde_json::json!({
+                "id": id, "email_address": id.trim_start_matches("acc:"), "register_only": true,
+                "imap_host": "127.0.0.1", "imap_port": 1, "smtp_host": "127.0.0.1", "smtp_port": 1,
+            }),
+        ))
+        .unwrap();
+        wait_for_event(&core, "account.registered", 3000).expect("registered");
+        core
+    }
+
+    fn outgoing(account: &str, delay: u64) -> serde_json::Value {
+        serde_json::json!({
+            "account_id": account, "to": ["Eva <eva@firma.cz>"], "cc": [], "bcc": ["skryta@firma.cz"],
+            "subject": "Nabídka", "body": "Dobrý den", "send_delay_seconds": delay,
+            "in_reply_to": "<puvodni@firma.cz>", "references": "<puvodni@firma.cz>",
+        })
+    }
+
+    #[test]
+    fn enqueue_keeps_bcc_in_the_envelope_only_and_threading_headers() {
+        let mut core = core_with_account("acc:jan@seznam.cz");
+        let item = core.enqueue_outbox(&outgoing("acc:jan@seznam.cz", 30), None).unwrap();
+        assert_eq!(item.state, OutboxState::Queued);
+        assert_eq!(item.recipients, vec!["eva@firma.cz", "skryta@firma.cz"]);
+        let raw = String::from_utf8_lossy(&item.serialized_message);
+        assert!(!raw.contains("skryta@firma.cz"), "Bcc never appears in the message bytes");
+        assert!(raw.contains("In-Reply-To: <puvodni@firma.cz>"));
+        assert!(raw.contains("References: <puvodni@firma.cz>"));
+        assert_eq!(item.send_delay_seconds, 30);
+
+        let listed = core.query(QueryDto::with_params("outbox.list", serde_json::json!({}))).unwrap();
+        assert_eq!(listed[0]["status"], "QUEUED");
+        assert!(listed[0].get("serialized_message").is_none(), "the UI never gets raw bytes");
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn enqueue_rejects_unknown_account_missing_recipients_and_unreadable_attachments() {
+        let mut core = core_with_account("acc:jan@seznam.cz");
+        assert!(core.enqueue_outbox(&outgoing("acc:nikdo@x.cz", 30), None).is_err());
+
+        let mut none = outgoing("acc:jan@seznam.cz", 30);
+        none["to"] = serde_json::json!([]);
+        none["bcc"] = serde_json::json!([]);
+        assert_eq!(core.enqueue_outbox(&none, None).unwrap_err().code, "SMTP_REJECTED");
+
+        let mut missing_file = outgoing("acc:jan@seznam.cz", 30);
+        missing_file["attachments"] = serde_json::json!([{
+            "id": "a", "filename": "x.pdf", "content_type": "application/pdf", "size": 1,
+            "file_path": "Z:/neexistuje/x.pdf"
+        }]);
+        assert_eq!(core.enqueue_outbox(&missing_file, None).unwrap_err().code, "ATTACHMENT_BLOCKED");
+
+        let mut malformed = outgoing("acc:jan@seznam.cz", 30);
+        malformed["attachments"] = serde_json::json!([{"filename": "x.pdf"}]);
+        assert_eq!(core.enqueue_outbox(&malformed, None).unwrap_err().code, "ATTACHMENT_BLOCKED");
+
+        assert!(core.outbox.list(None).is_empty(), "nothing was queued");
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn attachment_base64_is_rewrapped_to_mime_line_length() {
+        let mut core = core_with_account("acc:jan@seznam.cz");
+        let mut msg = outgoing("acc:jan@seznam.cz", 30);
+        let one_line = encode_base64_mime(&[7u8; 3000]).replace("\r\n", "");
+        msg["attachments"] = serde_json::json!([{
+            "id": "a", "filename": "data.bin", "content_type": "application/octet-stream",
+            "size": 3000, "data_base64": one_line,
+        }]);
+        let item = core.enqueue_outbox(&msg, None).unwrap();
+        let raw = String::from_utf8_lossy(&item.serialized_message);
+        assert!(raw.lines().all(|l| l.len() <= 998), "RFC 5322 line limit");
+        assert!(raw.contains("data.bin"));
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn send_without_credentials_fails_and_is_never_reported_sent() {
+        let mut core = core_with_account("acc:jan@seznam.cz");
+        let id = core.enqueue_outbox(&outgoing("acc:jan@seznam.cz", 0), None).unwrap().id;
+        let failed = wait_for_event(&core, "outbox.failed", 5000).expect("failure reported");
+        assert_eq!(failed.payload["outbox_id"], id.as_str());
+        assert_eq!(failed.payload["status"], "FAILED_PERMANENT", "no automatic retries without a credential");
+        let item = core.outbox.get(&id).unwrap();
+        assert_eq!(item.state, OutboxState::FailedPermanent);
+        assert!(item.last_error.unwrap().contains("přihlášení"));
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn every_event_is_logged_with_safe_fields_only() {
+        struct Capture(Mutex<Vec<String>>);
+        impl logging::LogSink for Capture {
+            fn write(&self, line: &str) {
+                self.0.lock().unwrap().push(line.to_string());
+            }
+        }
+        let sink = Arc::new(Capture(Mutex::new(Vec::new())));
+        let core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(Arc::new(easymail_crypto::InMemorySecretStore::new()));
+        core.set_logger(Arc::new(logging::Logger::with_sink(logging::LogLevel::Info, sink.clone())));
+        core.push_event(
+            EventEnvelope::new("outbox.failed", Some("req-1".into()))
+                .with_account_id("acc:jan.novak@firma.cz")
+                .with_payload(serde_json::json!({
+                    "status": "FAILED_PERMANENT", "code": "SMTP_REJECTED", "subject": "Tajná nabídka",
+                    "last_error": "550 jan.novak@firma.cz unknown", "to": ["eva@firma.cz"],
+                })),
+        );
+        let lines = sink.0.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1);
+        let rec: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(rec["severity"], "error");
+        assert_eq!(rec["component"], "outbox");
+        assert_eq!(rec["event_code"], "outbox.failed");
+        assert_eq!(rec["correlation_id"], "req-1");
+        assert_eq!(rec["params"]["code"], "SMTP_REJECTED");
+        assert_eq!(rec["params"]["account"], "acc:j…@firma.cz");
+        for secret in ["Tajná", "jan.novak", "eva@", "550 ", "unknown"] {
+            // "550 ": the server text, not digits of the timestamp
+            assert!(!lines[0].contains(secret), "{secret} leaked: {}", lines[0]);
+        }
+        // The event still reaches the UI.
+        assert_eq!(core.poll_events(10, 0).len(), 1);
+    }
+
+    #[test]
+    fn batched_source_fetch_keeps_order_and_reports_per_message() {
+        let mut core = core_with_account("acc:jan@seznam.cz");
+        let ids: Vec<String> = ["acc:jan@seznam.cz:INBOX:5", "bez-uid", "acc:jan@seznam.cz:INBOX:6"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let res = core.fetch_message_sources(&ids);
+        assert_eq!(
+            res.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ids.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(res[1].1.as_ref().unwrap_err().message_key, "message.invalid_uid");
+        // No credential here: the one INBOX group fails once, for both of its messages.
+        assert_eq!(res[0].1.as_ref().unwrap_err().code, res[2].1.as_ref().unwrap_err().code);
+        core.set_offline(true).unwrap();
+        assert!(
+            core.fetch_message_sources(&ids).iter().all(|(_, r)| r.as_ref().unwrap_err().message_key == "app.offline")
+        );
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn offline_mode_blocks_network_and_keeps_mail_queued_until_online() {
+        let mut core = core_with_account("acc:jan@seznam.cz");
+        core.set_offline(true).unwrap();
+        let err = core.execute(CommandDto::with_params("sync.all", serde_json::json!({}))).unwrap_err();
+        assert_eq!((err.code.as_str(), err.message_key.as_str()), ("NETWORK_UNAVAILABLE", "app.offline"));
+        assert_eq!(core.fetch_message_source("acc:jan@seznam.cz:INBOX:1").unwrap_err().message_key, "app.offline");
+
+        let id = core.enqueue_outbox(&outgoing("acc:jan@seznam.cz", 0), None).unwrap().id;
+        assert!(wait_for_event(&core, "outbox.sending", 800).is_none(), "nothing is transmitted offline");
+        assert_eq!(core.outbox.get(&id).unwrap().state, OutboxState::Queued);
+
+        core.set_offline(false).unwrap();
+        // Online again: the queued message is attempted (and fails here: no credential).
+        let failed = wait_for_event(&core, "outbox.failed", 5000).expect("sent after going online");
+        assert_eq!(failed.payload["outbox_id"], id.as_str());
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn undo_send_cancels_inside_the_window_and_the_message_is_never_sent() {
+        let mut core = core_with_account("acc:jan@seznam.cz");
+        let id = core.enqueue_outbox(&outgoing("acc:jan@seznam.cz", 1), None).unwrap().id;
+        core.execute(CommandDto::with_params("outbox.cancel_send", serde_json::json!({"outbox_id": id}))).unwrap();
+        assert!(wait_for_event(&core, "outbox.sending", 2500).is_none(), "no transmission after cancel");
+        assert_eq!(core.outbox.get(&id).unwrap().state, OutboxState::Cancelled);
+        // Cancelling again (too late / wrong state) is an error, not a silent success.
+        assert!(
+            core.execute(CommandDto::with_params("outbox.cancel_send", serde_json::json!({"outbox_id": id}))).is_err()
+        );
         core.shutdown(1000).unwrap();
     }
 }

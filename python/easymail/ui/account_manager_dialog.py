@@ -23,7 +23,7 @@ import json
 from typing import Any, Dict, List, Optional
 import wx
 
-from easymail.ui.account_wizard import AddAccountDialog, delete_gui_session, save_gui_session
+from easymail.ui.account_wizard import AddAccountDialog, delete_gui_session
 
 #: Czech provider names for the account table.
 PROVIDER_LABELS = {

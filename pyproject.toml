@@ -4,12 +4,25 @@ build-backend = "maturin"
 
 [project]
 name = "easymail"
-version = "3.0.0a1"
+version = "1.0"
 description = "Accessible desktop email client"
 authors = [{ name = "Martin Baláž" }]
 requires-python = ">=3.12"
 dependencies = [
     "wxPython>=4.2.1",
+]
+
+[project.optional-dependencies]
+# Build and test tools. Exact versions with hashes: requirements-dev.lock
+# (regenerate with scripts/lock-python.ps1).
+dev = [
+    "maturin>=1.5,<2.0",
+    "pytest>=8",
+    "ruff>=0.6",
+]
+# Building the Windows installer (scripts/build-installer.ps1).
+package = [
+    "pyinstaller>=6.10",
 ]
 
 [project.scripts]
@@ -24,3 +37,11 @@ module-name = "easymail.easymail_python"
 minversion = "7.0"
 testpaths = ["tests/python"]
 pythonpath = ["python"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+# Pyflakes: unused imports and variables, undefined names, redefinitions.
+select = ["F"]

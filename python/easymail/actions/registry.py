@@ -6,7 +6,7 @@ Single-letter shortcuts are disabled by default per sections 11.1 and 13.
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional
 
 
 class ActionScope(str, Enum):
@@ -31,10 +31,18 @@ class Action:
     is_single_letter: bool = False
     announcement_template: str = ""
     handler: Optional[Callable[[], None]] = None
+    # Optional single-letter alternative (M, S, J, G). Off by default and
+    # enabled one by one in the shortcut manager (§11.1, §13, §28).
+    single_letter: Optional[str] = None
+    single_letter_enabled: bool = False
+    # Destructive or security-relevant: always confirmed (§13).
+    destructive: bool = False
+    # Rendered as a checkable menu item (state comes from the window).
+    checkable: bool = False
 
 
 def create_default_actions() -> List[Action]:
-    """Return all defined actions for EasyMail 3.0 (sections 13 and 26)."""
+    """Return all defined actions of EasyMail (sections 13 and 26)."""
     return [
         # File / Soubor
         Action(
@@ -143,6 +151,38 @@ def create_default_actions() -> List[Action]:
             announcement_template="Úprava zopakována",
         ),
         Action(
+            action_id="edit.cut",
+            name_cs="Vyjmout",
+            description_cs="Vyjmout vybraný text",
+            scope=ActionScope.TEXT,
+            default_shortcut="Ctrl+X",
+            announcement_template="Vyjmuto",
+        ),
+        Action(
+            action_id="edit.copy",
+            name_cs="Kopírovat",
+            description_cs="Kopírovat vybraný text",
+            scope=ActionScope.TEXT,
+            default_shortcut="Ctrl+C",
+            announcement_template="Zkopírováno",
+        ),
+        Action(
+            action_id="edit.paste",
+            name_cs="Vložit",
+            description_cs="Vložit text ze schránky",
+            scope=ActionScope.TEXT,
+            default_shortcut="Ctrl+V",
+            announcement_template="Vloženo",
+        ),
+        Action(
+            action_id="edit.select_all",
+            name_cs="Vybrat vše",
+            description_cs="Vybrat celý text v aktuálním poli",
+            scope=ActionScope.TEXT,
+            default_shortcut="Ctrl+A",
+            announcement_template="Vybráno vše",
+        ),
+        Action(
             action_id="edit.find_in_msg",
             name_cs="Hledat v textu zprávy...",
             description_cs="Najít text v otevřené zprávě",
@@ -184,6 +224,7 @@ def create_default_actions() -> List[Action]:
         ),
         Action(
             action_id="msg.delete_permanent",
+            destructive=True,
             name_cs="Trvale smazat...",
             description_cs="Trvale odstranit zprávu bez přesunu do koše",
             scope=ActionScope.MESSAGE_LIST,
@@ -240,13 +281,93 @@ def create_default_actions() -> List[Action]:
             announcement_template="Seřazeno podle data",
         ),
         Action(
+            action_id="view.sort_sender",
+            name_cs="Seřadit podle odesílatele",
+            description_cs="Seřadit seznam zpráv podle odesílatele",
+            scope=ActionScope.MESSAGE_LIST,
+            announcement_template="Seřazeno podle odesílatele",
+        ),
+        Action(
+            action_id="view.sort_subject",
+            name_cs="Seřadit podle předmětu",
+            description_cs="Seřadit seznam zpráv podle předmětu",
+            scope=ActionScope.MESSAGE_LIST,
+            announcement_template="Seřazeno podle předmětu",
+        ),
+        Action(
+            action_id="view.sort_size",
+            name_cs="Seřadit podle velikosti",
+            description_cs="Seřadit seznam zpráv podle velikosti",
+            scope=ActionScope.MESSAGE_LIST,
+            announcement_template="Seřazeno podle velikosti",
+        ),
+        Action(
+            action_id="view.sort_read",
+            name_cs="Seřadit podle stavu přečtení",
+            description_cs="Nepřečtené zprávy první",
+            scope=ActionScope.MESSAGE_LIST,
+            announcement_template="Seřazeno podle stavu přečtení",
+        ),
+        Action(
+            action_id="view.sort_descending",
+            name_cs="Sestupně",
+            description_cs="Přepnout řazení mezi vzestupným a sestupným",
+            scope=ActionScope.MESSAGE_LIST,
+            checkable=True,
+            announcement_template="Směr řazení přepnut",
+        ),
+        Action(
+            action_id="view.filter_all",
+            name_cs="Všechny zprávy",
+            description_cs="Zobrazit všechny zprávy složky",
+            scope=ActionScope.MESSAGE_LIST,
+            announcement_template="Zobrazeny všechny zprávy",
+        ),
+        Action(
+            action_id="view.filter_unread",
+            name_cs="Jen nepřečtené",
+            description_cs="Zobrazit jen nepřečtené zprávy",
+            scope=ActionScope.MESSAGE_LIST,
+            announcement_template="Zobrazeny nepřečtené zprávy",
+        ),
+        Action(
+            action_id="view.filter_starred",
+            name_cs="Jen s hvězdičkou",
+            description_cs="Zobrazit jen zprávy s hvězdičkou",
+            scope=ActionScope.MESSAGE_LIST,
+            announcement_template="Zobrazeny zprávy s hvězdičkou",
+        ),
+        Action(
+            action_id="view.filter_attachments",
+            name_cs="Jen s přílohami",
+            description_cs="Zobrazit jen zprávy s přílohami",
+            scope=ActionScope.MESSAGE_LIST,
+            announcement_template="Zobrazeny zprávy s přílohami",
+        ),
+        Action(
+            action_id="view.toggle_statusbar",
+            name_cs="Stavový řádek",
+            description_cs="Zobrazit nebo skrýt stavový řádek",
+            scope=ActionScope.GLOBAL,
+            checkable=True,
+            announcement_template="Stavový řádek přepnut",
+        ),
+        Action(
+            action_id="view.compact_braille",
+            name_cs="Kompaktní zobrazení pro Braillský řádek",
+            description_cs="Kratší texty řádků seznamu zpráv; význam stavů se nemění",
+            scope=ActionScope.GLOBAL,
+            checkable=True,
+            announcement_template="Kompaktní zobrazení přepnuto",
+        ),
+        Action(
             action_id="view.toggle_threads",
             name_cs="Seskupovat do konverzací",
             description_cs="Zapnout nebo vypnout vlákna zpráv",
             scope=ActionScope.MESSAGE_LIST,
-            default_shortcut="G",
-            is_enabled=False,
-            is_single_letter=True,
+            default_shortcut=None,
+            single_letter="G",
+            checkable=True,
             announcement_template="Seskupování do konverzací přepnuto",
         ),
         Action(
@@ -320,7 +441,61 @@ def create_default_actions() -> List[Action]:
             description_cs="Přepnout stav přečtení zprávy",
             scope=ActionScope.MESSAGE_LIST,
             default_shortcut="Ctrl+Q",
+            single_letter="M",
             announcement_template="Stav přečtení změněn",
+        ),
+        Action(
+            action_id="msg.mark_all_read",
+            name_cs="Označit vše ve složce jako přečtené",
+            description_cs="Označit všechny zprávy v aktuální složce jako přečtené",
+            scope=ActionScope.MESSAGE_LIST,
+            announcement_template="Všechny zprávy označeny jako přečtené",
+        ),
+        Action(
+            action_id="msg.toggle_star",
+            name_cs="Přidat nebo odebrat hvězdičku",
+            description_cs="Označit zprávu hvězdičkou nebo hvězdičku odebrat",
+            scope=ActionScope.MESSAGE_LIST,
+            single_letter="S",
+            announcement_template="Hvězdička změněna",
+        ),
+        Action(
+            action_id="msg.mark_spam",
+            name_cs="Označit jako nevyžádanou poštu",
+            description_cs="Přesunout zprávu do složky nevyžádané pošty",
+            scope=ActionScope.MESSAGE_LIST,
+            single_letter="J",
+            announcement_template="Zpráva přesunuta do nevyžádané pošty",
+        ),
+        Action(
+            action_id="msg.not_spam",
+            name_cs="Není nevyžádaná pošta",
+            description_cs="Vrátit zprávu z nevyžádané pošty do Doručené pošty",
+            scope=ActionScope.MESSAGE_LIST,
+            announcement_template="Zpráva vrácena do Doručené pošty",
+        ),
+        Action(
+            action_id="msg.add_sender_contact",
+            name_cs="Přidat odesílatele do adresáře",
+            description_cs="Uložit odesílatele zprávy mezi kontakty",
+            scope=ActionScope.MESSAGE_LIST,
+            announcement_template="Odesílatel přidán do adresáře",
+        ),
+        Action(
+            action_id="msg.rule_from_sender",
+            name_cs="Vytvořit pravidlo podle odesílatele...",
+            description_cs="Založit pravidlo pro zprávy od tohoto odesílatele",
+            scope=ActionScope.MESSAGE_LIST,
+            announcement_template="Pravidlo podle odesílatele",
+        ),
+        Action(
+            action_id="msg.undo_send",
+            name_cs="Zrušit odeslání",
+            description_cs="Zrušit odeslání naposledy odeslané zprávy, dokud neuplynula prodleva",
+            scope=ActionScope.GLOBAL,
+            # Deliberately distinct from Ctrl+Z (text undo, §13); no default shortcut.
+            default_shortcut=None,
+            announcement_template="Odeslání zprávy zrušeno",
         ),
         # Composer / Editor zpráv
         Action(
@@ -382,6 +557,7 @@ def create_default_actions() -> List[Action]:
         ),
         Action(
             action_id="tools.empty_trash",
+            destructive=True,
             name_cs="Vysypat koš...",
             description_cs="Trvale odstranit zprávy ze složky Koš",
             scope=ActionScope.GLOBAL,
@@ -430,6 +606,14 @@ def create_default_actions() -> List[Action]:
             announcement_template="Protokol událostí",
         ),
         Action(
+            action_id="help.diagnostics",
+            name_cs="Diagnostické informace...",
+            description_cs="Zobrazit a uložit diagnostické informace bez osobních údajů a obsahu zpráv",
+            scope=ActionScope.GLOBAL,
+            default_shortcut=None,
+            announcement_template="Diagnostické informace",
+        ),
+        Action(
             action_id="help.about",
             name_cs="O aplikaci EasyMail...",
             description_cs="Informace o verzi, autorovi a licenci programu",
@@ -444,6 +628,8 @@ class ActionRegistry:
     """Central registry of actions, shortcuts and availability."""
 
     def __init__(self, actions: Optional[List[Action]] = None):
+        # Safe single-letter mode (§27.3, §28): while on, no single letter does anything.
+        self.safe_single_letter = True
         self._actions: Dict[str, Action] = {}
         for action in (actions or create_default_actions()):
             self.register(action)
@@ -461,6 +647,21 @@ class ActionRegistry:
 
     def all_actions(self) -> List[Action]:
         return list(self._actions.values())
+
+    def single_letter_action(self, letter: str, scope: ActionScope) -> Optional[str]:
+        """Action bound to an enabled single-letter shortcut in this scope, if any."""
+        if self.safe_single_letter:
+            return None
+        letter = letter.upper()
+        for action in self._actions.values():
+            if (
+                action.single_letter_enabled
+                and action.is_enabled
+                and (action.single_letter or "").upper() == letter
+                and action.scope in (scope, ActionScope.GLOBAL)
+            ):
+                return action.action_id
+        return None
 
     def validate(self) -> None:
         """Validate registry consistency: no conflicting shortcuts."""

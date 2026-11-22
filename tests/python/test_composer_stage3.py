@@ -4,16 +4,20 @@ import json
 import pytest
 import wx
 
-from easymail.actions.registry import get_default_registry
 from easymail.ui.composer_window import MessageComposerWindow
 
 
 @pytest.fixture(scope="module")
 def wx_app():
+    # Destroy the app this module created, like the other modules: queued
+    # CallAfter work of destroyed windows must not leak into later modules.
     app = wx.App.Get()
-    if app is None:
+    created = app is None
+    if created:
         app = wx.App()
     yield app
+    if created:
+        app.Destroy()
 
 
 class MockCore:
@@ -127,7 +131,7 @@ def test_composer_save_draft_dispatches_core_command(wx_app, monkeypatch):
     assert params["to"] == ["target@firma.cz"]
     assert params["subject"] == "Rozepsaný koncept"
     assert params["body"] == "Ahoj, píšu..."
-    assert shown and shown[0][0] == "Koncept byl úspěšně uložen."
+    assert shown and shown[0][0] == "Koncept byl uložen."
 
     frame.Destroy()
 

@@ -19,13 +19,13 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use easymail_crypto::{store_verified, SecretStore};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use easymail_crypto::{SecretStore, store_verified};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -96,15 +96,8 @@ pub struct ProviderProfile {
 
 /// Build-time configuration value, with a runtime override in debug builds only.
 fn config_value(name: &str, build_time: Option<&'static str>) -> Option<String> {
-    let runtime = if cfg!(debug_assertions) {
-        std::env::var(name).ok()
-    } else {
-        None
-    };
-    runtime
-        .or_else(|| build_time.map(str::to_string))
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+    let runtime = if cfg!(debug_assertions) { std::env::var(name).ok() } else { None };
+    runtime.or_else(|| build_time.map(str::to_string)).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 /// Profile for the provider using EasyMail's official client registration,
@@ -112,26 +105,18 @@ fn config_value(name: &str, build_time: Option<&'static str>) -> Option<String> 
 pub fn official_profile(provider: OAuthProvider) -> Option<ProviderProfile> {
     match provider {
         OAuthProvider::Google => {
-            let client_id = config_value(
-                "EASYMAIL_OAUTH_GOOGLE_CLIENT_ID",
-                option_env!("EASYMAIL_OAUTH_GOOGLE_CLIENT_ID"),
-            )?;
-            let client_secret = config_value(
-                "EASYMAIL_OAUTH_GOOGLE_CLIENT_SECRET",
-                option_env!("EASYMAIL_OAUTH_GOOGLE_CLIENT_SECRET"),
-            );
+            let client_id =
+                config_value("EASYMAIL_OAUTH_GOOGLE_CLIENT_ID", option_env!("EASYMAIL_OAUTH_GOOGLE_CLIENT_ID"))?;
+            let client_secret =
+                config_value("EASYMAIL_OAUTH_GOOGLE_CLIENT_SECRET", option_env!("EASYMAIL_OAUTH_GOOGLE_CLIENT_SECRET"));
             Some(google_profile(client_id, client_secret))
         }
         OAuthProvider::Microsoft => {
-            let client_id = config_value(
-                "EASYMAIL_OAUTH_MICROSOFT_CLIENT_ID",
-                option_env!("EASYMAIL_OAUTH_MICROSOFT_CLIENT_ID"),
-            )?;
-            let tenant = config_value(
-                "EASYMAIL_OAUTH_MICROSOFT_TENANT",
-                option_env!("EASYMAIL_OAUTH_MICROSOFT_TENANT"),
-            )
-            .unwrap_or_else(|| "common".to_string());
+            let client_id =
+                config_value("EASYMAIL_OAUTH_MICROSOFT_CLIENT_ID", option_env!("EASYMAIL_OAUTH_MICROSOFT_CLIENT_ID"))?;
+            let tenant =
+                config_value("EASYMAIL_OAUTH_MICROSOFT_TENANT", option_env!("EASYMAIL_OAUTH_MICROSOFT_TENANT"))
+                    .unwrap_or_else(|| "common".to_string());
             Some(microsoft_profile(client_id, &tenant))
         }
     }
@@ -145,11 +130,7 @@ pub fn google_profile(client_id: String, client_secret: Option<String>) -> Provi
         provider: OAuthProvider::Google,
         authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
         token_endpoint: "https://oauth2.googleapis.com/token".to_string(),
-        scopes: vec![
-            "openid".to_string(),
-            "email".to_string(),
-            "https://mail.google.com/".to_string(),
-        ],
+        scopes: vec!["openid".to_string(), "email".to_string(), "https://mail.google.com/".to_string()],
         client_id,
         client_secret,
         redirect_host: "127.0.0.1".to_string(),
@@ -178,9 +159,7 @@ pub fn microsoft_profile(client_id: String, tenant: &str) -> ProviderProfile {
     };
     ProviderProfile {
         provider: OAuthProvider::Microsoft,
-        authorization_endpoint: format!(
-            "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"
-        ),
+        authorization_endpoint: format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"),
         token_endpoint: format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"),
         scopes: vec![
             "openid".to_string(),
@@ -282,12 +261,10 @@ pub fn classify_provider_error(error: &str, description: &str) -> OAuthFailure {
     let error = error.trim().to_ascii_lowercase();
     let desc = description.to_ascii_uppercase();
     // Microsoft Entra ID codes inside error_description.
-    if desc.contains("AADSTS90094") || desc.contains("AADSTS90095") || desc.contains("AADSTS65002")
-    {
+    if desc.contains("AADSTS90094") || desc.contains("AADSTS90095") || desc.contains("AADSTS65002") {
         return OAuthFailure::AdminRequired;
     }
-    if desc.contains("AADSTS53003") || desc.contains("AADSTS50076") || desc.contains("AADSTS50079")
-    {
+    if desc.contains("AADSTS53003") || desc.contains("AADSTS50076") || desc.contains("AADSTS50079") {
         return OAuthFailure::InteractionRequired;
     }
     if desc.contains("AADSTS65004") {
@@ -295,14 +272,16 @@ pub fn classify_provider_error(error: &str, description: &str) -> OAuthFailure {
     }
     match error.as_str() {
         "access_denied" => OAuthFailure::Denied,
-        "admin_policy_enforced" | "org_internal" | "admin_consent_required" => {
-            OAuthFailure::AdminRequired
-        }
+        "admin_policy_enforced" | "org_internal" | "admin_consent_required" => OAuthFailure::AdminRequired,
         "consent_required" => OAuthFailure::ConsentRequired,
         "interaction_required" | "login_required" => OAuthFailure::InteractionRequired,
         "invalid_grant" => OAuthFailure::ReauthRequired,
-        "invalid_client" | "unauthorized_client" | "invalid_scope" | "unsupported_response_type"
-        | "redirect_uri_mismatch" | "invalid_request" => OAuthFailure::ConfigurationError,
+        "invalid_client"
+        | "unauthorized_client"
+        | "invalid_scope"
+        | "unsupported_response_type"
+        | "redirect_uri_mismatch"
+        | "invalid_request" => OAuthFailure::ConfigurationError,
         "temporarily_unavailable" | "server_error" => OAuthFailure::NetworkError,
         _ => OAuthFailure::Denied,
     }
@@ -412,10 +391,8 @@ pub fn build_authorization_url(
         params.push(("login_hint".into(), hint.to_string()));
     }
     params.extend(profile.extra_authorization_params.iter().cloned());
-    let query: Vec<String> = params
-        .iter()
-        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
-        .collect();
+    let query: Vec<String> =
+        params.iter().map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v))).collect();
     format!("{}?{}", profile.authorization_endpoint, query.join("&"))
 }
 
@@ -447,15 +424,11 @@ const PAGE_BAD: &str = "<!doctype html><html lang=\"cs\"><meta charset=\"utf-8\"
 impl LoopbackListener {
     pub fn bind(redirect_host: &str) -> Result<Self, OAuthFailure> {
         // Only loopback is ever bound, regardless of configuration.
-        let listener =
-            TcpListener::bind(("127.0.0.1", 0)).map_err(|_| OAuthFailure::NetworkError)?;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| OAuthFailure::NetworkError)?;
         listener.set_nonblocking(true).map_err(|_| OAuthFailure::NetworkError)?;
         let port = listener.local_addr().map_err(|_| OAuthFailure::NetworkError)?.port();
         let host = if redirect_host == "localhost" { "localhost" } else { "127.0.0.1" };
-        Ok(Self {
-            listener,
-            redirect_uri: format!("http://{host}:{port}{CALLBACK_PATH}"),
-        })
+        Ok(Self { listener, redirect_uri: format!("http://{host}:{port}{CALLBACK_PATH}") })
     }
 
     pub fn redirect_uri(&self) -> &str {
@@ -506,9 +479,7 @@ fn handle_connection(mut stream: TcpStream, expected_state: &str) -> Option<Call
         return None;
     }
     let params = parse_query(query);
-    let state_ok = params
-        .get("state")
-        .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()));
+    let state_ok = params.get("state").is_some_and(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()));
     if !state_ok {
         respond(&mut stream, "400 Bad Request", PAGE_BAD);
         return None;
@@ -577,9 +548,7 @@ impl TokenTransport for HttpsTransport {
                 let body = resp.into_string().map_err(|_| OAuthFailure::NetworkError)?;
                 Ok((status, body))
             }
-            Err(ureq::Error::Status(status, resp)) => {
-                Ok((status, resp.into_string().unwrap_or_default()))
-            }
+            Err(ureq::Error::Status(status, resp)) => Ok((status, resp.into_string().unwrap_or_default())),
             Err(ureq::Error::Transport(_)) => Err(OAuthFailure::NetworkError),
         }
     }
@@ -609,8 +578,7 @@ impl std::fmt::Debug for TokenResponse {
 
 fn parse_token_response(status: u16, body: &str) -> Result<TokenResponse, OAuthFailure> {
     if (200..300).contains(&status) {
-        let parsed: TokenResponse =
-            serde_json::from_str(body).map_err(|_| OAuthFailure::TokenExchangeFailed)?;
+        let parsed: TokenResponse = serde_json::from_str(body).map_err(|_| OAuthFailure::TokenExchangeFailed)?;
         if parsed.access_token.is_empty() {
             return Err(OAuthFailure::TokenExchangeFailed);
         }
@@ -701,9 +669,7 @@ pub fn verify_id_token(
 
     let iss = claim("iss");
     let issuer_ok = match profile.provider {
-        OAuthProvider::Google => {
-            iss == "https://accounts.google.com" || iss == "accounts.google.com"
-        }
+        OAuthProvider::Google => iss == "https://accounts.google.com" || iss == "accounts.google.com",
         OAuthProvider::Microsoft => {
             let tid = claim("tid");
             !tid.is_empty() && iss == format!("https://login.microsoftonline.com/{tid}/v2.0")
@@ -711,9 +677,7 @@ pub fn verify_id_token(
     };
     let audience_ok = match claims.get("aud") {
         Some(serde_json::Value::String(a)) => a == &profile.client_id,
-        Some(serde_json::Value::Array(list)) => {
-            list.iter().any(|a| a.as_str() == Some(profile.client_id.as_str()))
-        }
+        Some(serde_json::Value::Array(list)) => list.iter().any(|a| a.as_str() == Some(profile.client_id.as_str())),
         _ => false,
     };
     let exp = claims.get("exp").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -733,10 +697,7 @@ pub fn verify_id_token(
     if !email.contains('@') || claim("sub").is_empty() {
         return Err(OAuthFailure::InvalidIdentity);
     }
-    Ok(VerifiedIdentity {
-        email,
-        subject: claim("sub"),
-    })
+    Ok(VerifiedIdentity { email, subject: claim("sub") })
 }
 
 // ---------------------------------------------------------------------------
@@ -780,9 +741,7 @@ pub fn run_authorization(
 ) -> Result<AuthorizedGrant, OAuthFailure> {
     let listener = LoopbackListener::bind(&profile.redirect_host)?;
     let session = AuthorizationSession::new(listener.redirect_uri().to_string());
-    progress(FlowProgress::OpenBrowser {
-        authorization_url: build_authorization_url(profile, &session, login_hint),
-    });
+    progress(FlowProgress::OpenBrowser { authorization_url: build_authorization_url(profile, &session, login_hint) });
 
     let deadline = Instant::now() + timeout;
     let callback = loop {
@@ -817,11 +776,7 @@ pub fn run_authorization(
         // Without a refresh token the account would stop working within an hour.
         return Err(OAuthFailure::TokenExchangeFailed);
     }
-    Ok(AuthorizedGrant {
-        provider: profile.provider,
-        identity,
-        tokens,
-    })
+    Ok(AuthorizedGrant { provider: profile.provider, identity, tokens })
 }
 
 // ---------------------------------------------------------------------------
@@ -837,29 +792,19 @@ pub struct StoredGrant {
 }
 
 /// Store the grant for an account (verified write). Access tokens are not persisted.
-pub fn store_grant(
-    store: &dyn SecretStore,
-    account_id: &str,
-    grant: &AuthorizedGrant,
-) -> Result<(), OAuthFailure> {
+pub fn store_grant(store: &dyn SecretStore, account_id: &str, grant: &AuthorizedGrant) -> Result<(), OAuthFailure> {
     let stored = StoredGrant {
         provider: grant.provider,
         email: grant.identity.email.clone(),
         refresh_token: grant.tokens.refresh_token.clone().unwrap_or_default(),
     };
     let bytes = serde_json::to_vec(&stored).map_err(|_| OAuthFailure::TokenStorageError)?;
-    store_verified(store, &oauth_grant_key(account_id), &bytes)
-        .map_err(|_| OAuthFailure::TokenStorageError)
+    store_verified(store, &oauth_grant_key(account_id), &bytes).map_err(|_| OAuthFailure::TokenStorageError)
 }
 
-pub fn load_grant(
-    store: &dyn SecretStore,
-    account_id: &str,
-) -> Result<Option<StoredGrant>, OAuthFailure> {
+pub fn load_grant(store: &dyn SecretStore, account_id: &str) -> Result<Option<StoredGrant>, OAuthFailure> {
     match store.retrieve(&oauth_grant_key(account_id)) {
-        Ok(Some(bytes)) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| OAuthFailure::TokenStorageError),
+        Ok(Some(bytes)) => serde_json::from_slice(&bytes).map(Some).map_err(|_| OAuthFailure::TokenStorageError),
         Ok(None) => Ok(None),
         Err(_) => Err(OAuthFailure::TokenStorageError),
     }
@@ -878,18 +823,12 @@ impl AccessTokenCache {
 
     pub fn put(&self, account_id: &str, token: &str, expires_in: Option<u64>) {
         let lifetime = Duration::from_secs(expires_in.unwrap_or(3600).saturating_sub(60));
-        self.entries
-            .lock()
-            .unwrap()
-            .insert(account_id.to_string(), (token.to_string(), Instant::now() + lifetime));
+        self.entries.lock().unwrap().insert(account_id.to_string(), (token.to_string(), Instant::now() + lifetime));
     }
 
     pub fn get(&self, account_id: &str) -> Option<String> {
         let entries = self.entries.lock().unwrap();
-        entries
-            .get(account_id)
-            .filter(|(_, until)| Instant::now() < *until)
-            .map(|(t, _)| t.clone())
+        entries.get(account_id).filter(|(_, until)| Instant::now() < *until).map(|(t, _)| t.clone())
     }
 
     pub fn remove(&self, account_id: &str) {
@@ -912,16 +851,12 @@ pub fn access_token_for(
     }
     let profile = resolve_profile(grant.provider).ok_or(OAuthFailure::NotConfigured)?;
     let tokens = refresh_access_token(&profile, transport, &grant.refresh_token)?;
-    if let Some(new_refresh) = tokens.refresh_token.as_deref().filter(|r| !r.is_empty()) {
-        if new_refresh != grant.refresh_token {
-            let updated = StoredGrant {
-                refresh_token: new_refresh.to_string(),
-                ..grant.clone()
-            };
-            let bytes = serde_json::to_vec(&updated).map_err(|_| OAuthFailure::TokenStorageError)?;
-            store_verified(store, &oauth_grant_key(account_id), &bytes)
-                .map_err(|_| OAuthFailure::TokenStorageError)?;
-        }
+    if let Some(new_refresh) = tokens.refresh_token.as_deref().filter(|r| !r.is_empty())
+        && new_refresh != grant.refresh_token
+    {
+        let updated = StoredGrant { refresh_token: new_refresh.to_string(), ..grant.clone() };
+        let bytes = serde_json::to_vec(&updated).map_err(|_| OAuthFailure::TokenStorageError)?;
+        store_verified(store, &oauth_grant_key(account_id), &bytes).map_err(|_| OAuthFailure::TokenStorageError)?;
     }
     cache.put(account_id, &tokens.access_token, tokens.expires_in);
     Ok((grant.email, tokens.access_token))
@@ -1017,11 +952,7 @@ impl OAuthRuntime {
     }
 
     /// `(email, access_token)` for an OAuth account (refreshing when needed).
-    pub fn access_token(
-        &self,
-        store: &dyn SecretStore,
-        account_id: &str,
-    ) -> Result<(String, String), OAuthFailure> {
+    pub fn access_token(&self, store: &dyn SecretStore, account_id: &str) -> Result<(String, String), OAuthFailure> {
         access_token_for(store, &self.cache, self.transport.as_ref(), self.resolve.as_ref(), account_id)
     }
 
@@ -1043,11 +974,8 @@ impl OAuthRuntime {
             .unwrap_or_else(|| easymail_crypto::deterministic_account_id(&grant.identity.email));
         match store_grant(store, &account_id, grant) {
             Ok(()) => {
-                self.cache
-                    .put(&account_id, &grant.tokens.access_token, grant.tokens.expires_in);
-                let settings = (self.resolve)(grant.provider)
-                    .map(|p| account_settings(&p))
-                    .unwrap_or_default();
+                self.cache.put(&account_id, &grant.tokens.access_token, grant.tokens.expires_in);
+                let settings = (self.resolve)(grant.provider).map(|p| account_settings(&p)).unwrap_or_default();
                 emit(
                     "oauth.token_stored",
                     serde_json::json!({
@@ -1098,15 +1026,9 @@ impl OAuthRuntime {
         }
         let _reset = ResetOnDrop(&self.active);
 
-        let email_hint = params
-            .get("email_hint")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let account_id = params
-            .get("account_id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let email_hint =
+            params.get("email_hint").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let account_id = params.get("account_id").and_then(|v| v.as_str()).map(str::to_string);
 
         let result = run_authorization(
             &profile,
@@ -1168,10 +1090,7 @@ impl OAuthRuntime {
             );
             let mut pending = self.pending.lock().unwrap();
             pending.retain(|_, p| p.created.elapsed() < PENDING_GRANT_TTL);
-            pending.insert(
-                request_id.to_string(),
-                PendingGrant { grant, created: Instant::now() },
-            );
+            pending.insert(request_id.to_string(), PendingGrant { grant, created: Instant::now() });
             return;
         }
         self.store_and_report(store, &grant, account_id, emit);
@@ -1199,10 +1118,7 @@ impl OAuthRuntime {
             return;
         };
         if !accept {
-            emit(
-                "oauth.discarded",
-                serde_json::json!({ "state": "identity_rejected", "authorization_id": id }),
-            );
+            emit("oauth.discarded", serde_json::json!({ "state": "identity_rejected", "authorization_id": id }));
             return;
         }
         // The account is identified by the authorized address, never the typed one.
@@ -1383,8 +1299,7 @@ pub(crate) mod tests {
     impl TokenTransport for FakeTokenEndpoint {
         fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<(u16, String), OAuthFailure> {
             assert_eq!(url, self.profile.token_endpoint);
-            let f: HashMap<String, String> =
-                form.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let f: HashMap<String, String> = form.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
             self.calls.lock().unwrap().push(f.clone());
             match f["grant_type"].as_str() {
                 "authorization_code" => {
@@ -1479,11 +1394,8 @@ pub(crate) mod tests {
     fn forged_state_and_wrong_path_are_ignored_until_the_real_callback() {
         let profile = google();
         let endpoint = Arc::new(FakeTokenEndpoint::new(profile.clone()));
-        let (result, statuses) = run_with_browser(
-            profile,
-            endpoint,
-            vec![Some("code=evil&state=forged"), Some("code=auth-code-1"), None],
-        );
+        let (result, statuses) =
+            run_with_browser(profile, endpoint, vec![Some("code=evil&state=forged"), Some("code=auth-code-1"), None]);
         assert!(result.is_ok(), "attacker requests must not abort the attempt");
         assert_eq!(statuses[..2], [400, 400]);
     }
@@ -1535,8 +1447,7 @@ pub(crate) mod tests {
         let endpoint = FakeTokenEndpoint::new(profile.clone());
         let cache = AccessTokenCache::new();
         let resolve = |_: OAuthProvider| Some(microsoft());
-        let (email, token) =
-            access_token_for(&store, &cache, &endpoint, &resolve, "acc:eva@firma.cz").unwrap();
+        let (email, token) = access_token_for(&store, &cache, &endpoint, &resolve, "acc:eva@firma.cz").unwrap();
         assert_eq!((email.as_str(), token.as_str()), ("eva@firma.cz", "at-2"));
         assert_eq!(load_grant(&store, "acc:eva@firma.cz").unwrap().unwrap().refresh_token, "rt-2");
         assert_eq!(endpoint.calls.lock().unwrap()[0]["scope"], profile.scopes.join(" "));
@@ -1558,12 +1469,11 @@ pub(crate) mod tests {
         let mut endpoint = FakeTokenEndpoint::new(google());
         endpoint.refresh_error = Some("invalid_grant");
         let resolve = |_: OAuthProvider| Some(google());
-        let err = access_token_for(&store, &AccessTokenCache::new(), &endpoint, &resolve, "acc:jan@gmail.com")
-            .unwrap_err();
+        let err =
+            access_token_for(&store, &AccessTokenCache::new(), &endpoint, &resolve, "acc:jan@gmail.com").unwrap_err();
         assert_eq!(err, OAuthFailure::ReauthRequired);
         assert_eq!(
-            access_token_for(&store, &AccessTokenCache::new(), &endpoint, &resolve, "acc:none")
-                .unwrap_err(),
+            access_token_for(&store, &AccessTokenCache::new(), &endpoint, &resolve, "acc:none").unwrap_err(),
             OAuthFailure::ReauthRequired
         );
     }
@@ -1578,10 +1488,7 @@ pub(crate) mod tests {
     #[test]
     fn https_transport_refuses_plain_http() {
         let t = HttpsTransport::new().unwrap();
-        assert_eq!(
-            t.post_form("http://example.com/token", &[]).unwrap_err(),
-            OAuthFailure::ConfigurationError
-        );
+        assert_eq!(t.post_form("http://example.com/token", &[]).unwrap_err(), OAuthFailure::ConfigurationError);
     }
 
     fn runtime_with(endpoint: Arc<FakeTokenEndpoint>, profile: ProviderProfile) -> OAuthRuntime {
@@ -1622,12 +1529,8 @@ pub(crate) mod tests {
         let endpoint = Arc::new(FakeTokenEndpoint::new(profile.clone()));
         let rt = runtime_with(endpoint.clone(), profile);
         let store = InMemorySecretStore::new();
-        let events = drive_start(
-            &rt,
-            endpoint,
-            &store,
-            serde_json::json!({"provider": "gmail", "email_hint": "jan@gmail.com"}),
-        );
+        let events =
+            drive_start(&rt, endpoint, &store, serde_json::json!({"provider": "gmail", "email_hint": "jan@gmail.com"}));
         let types: Vec<&str> = events.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(types, ["oauth.browser_ready", "oauth.token_stored"]);
         let stored = &events[1].1;
@@ -1657,18 +1560,11 @@ pub(crate) mod tests {
         );
         assert_eq!(events.last().unwrap().0, "oauth.identity_mismatch");
         assert_eq!(events.last().unwrap().1["authorized_email"], "Jan@gmail.com");
-        assert!(
-            load_grant(&store, "acc:jan@gmail.com").unwrap().is_none(),
-            "nothing is stored before confirmation"
-        );
+        assert!(load_grant(&store, "acc:jan@gmail.com").unwrap().is_none(), "nothing is stored before confirmation");
 
         let out = Mutex::new(Vec::new());
         let emit = |t: &str, p: serde_json::Value| out.lock().unwrap().push((t.to_string(), p));
-        rt.confirm_identity(
-            &store,
-            &serde_json::json!({"authorization_id": "req-1", "accept": true}),
-            &emit,
-        );
+        rt.confirm_identity(&store, &serde_json::json!({"authorization_id": "req-1", "accept": true}), &emit);
         let out = out.into_inner().unwrap();
         assert_eq!(out[0].0, "oauth.token_stored");
         assert_eq!(out[0].1["account_id"], "acc:jan@gmail.com");
@@ -1677,11 +1573,7 @@ pub(crate) mod tests {
         // A second confirmation of the same attempt is rejected.
         let again = Mutex::new(Vec::new());
         let emit2 = |t: &str, p: serde_json::Value| again.lock().unwrap().push((t.to_string(), p));
-        rt.confirm_identity(
-            &store,
-            &serde_json::json!({"authorization_id": "req-1", "accept": true}),
-            &emit2,
-        );
+        rt.confirm_identity(&store, &serde_json::json!({"authorization_id": "req-1", "accept": true}), &emit2);
         assert_eq!(again.into_inner().unwrap()[0].0, "oauth.failed");
     }
 
@@ -1710,10 +1602,7 @@ pub(crate) mod tests {
         assert_eq!(t, "oauth.failed");
         assert_eq!(p["state"], "wrong_account");
         assert_eq!(p["authorized_email"], "Jan@gmail.com");
-        assert_eq!(
-            load_grant(&store, "acc:jiny@gmail.com").unwrap().unwrap().refresh_token,
-            "old-rt"
-        );
+        assert_eq!(load_grant(&store, "acc:jiny@gmail.com").unwrap().unwrap().refresh_token, "old-rt");
         assert!(load_grant(&store, "acc:jan@gmail.com").unwrap().is_none());
     }
 
@@ -1736,11 +1625,7 @@ pub(crate) mod tests {
 
     #[test]
     fn runtime_reports_not_configured_and_never_runs_concurrently() {
-        let rt = OAuthRuntime::new(
-            Arc::new(UnavailableTransport),
-            Arc::new(|_| None),
-            Duration::from_secs(1),
-        );
+        let rt = OAuthRuntime::new(Arc::new(UnavailableTransport), Arc::new(|_| None), Duration::from_secs(1));
         let store = InMemorySecretStore::new();
         let out = Mutex::new(Vec::new());
         let emit = |t: &str, p: serde_json::Value| out.lock().unwrap().push((t.to_string(), p));

@@ -1,7 +1,6 @@
 """Manual IMAP/SMTP setup with connection test (§8, §27.1)."""
 
 import json
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest

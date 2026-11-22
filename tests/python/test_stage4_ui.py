@@ -1,11 +1,10 @@
 """Automated tests for Stage 4 UI dialogs, actions, keyboard shortcuts and accessibility."""
 
 import json
-from unittest.mock import MagicMock
 import pytest
 import wx
 
-from easymail.actions.registry import get_default_registry, ActionScope
+from easymail.actions.registry import get_default_registry
 from easymail.ui.contacts_dialog import ContactsDialog
 from easymail.ui.event_log_dialog import EventLogDialog
 from easymail.ui.main_window import EasyMailMainWindow
@@ -17,10 +16,15 @@ from easymail.ui.shortcut_manager_dialog import ShortcutManagerDialog
 
 @pytest.fixture(scope="module")
 def wx_app():
+    # Destroy the app this module created, like the other modules: queued
+    # CallAfter work of destroyed windows must not leak into later modules.
     app = wx.App.Get()
-    if app is None:
+    created = app is None
+    if created:
         app = wx.App()
     yield app
+    if created:
+        app.Destroy()
 
 
 class MockCoreStage4:
@@ -30,9 +34,17 @@ class MockCoreStage4:
             {"id": "c-1", "display_name": "Alena Novakova", "email_address": "alena@example.cz", "is_favorite": True, "source": "manual"}
         ]
         self.rules = [
-            {"id": "r-1", "conditions": "subject contains Faktura", "actions": "move to Finance", "execution_order": 1, "is_enabled": True}
+            {"id": "r-1", "name": "Faktury", "account_id": "acc-1", "order": 1, "enabled": True,
+             "conditions": [{"field": "subject", "op": "contains", "value": "Faktura"}],
+             "action": {"type": "move", "folder": "Finance"}}
         ]
         self.events_to_emit = []
+
+    def list_rules(self):
+        return json.dumps(self.rules)
+
+    def list_folders(self, _account_id):
+        return json.dumps([{"remote_name": "Finance", "display_name": "Finance"}])
 
     def execute(self, cmd_type, params_json=None):
         params = json.loads(params_json) if params_json else {}
@@ -104,13 +116,24 @@ def test_contacts_dialog_accessible_and_lists_contacts(wx_app):
     dlg.Destroy()
 
 
-def test_move_message_dialog_selection(wx_app):
-    dlg = MoveMessageDialog(None, is_copy=False)
-    assert dlg.list_folders.GetCount() > 0
-    dlg.list_folders.SetSelection(1)
+def test_move_message_dialog_lists_real_server_folders(wx_app, monkeypatch):
+    monkeypatch.setattr(MoveMessageDialog, "EndModal", lambda self, code: None)
+    folders = [
+        {"remote_name": "INBOX", "display_name": "INBOX", "special_use": "\\Inbox"},
+        {"remote_name": "Ko&AWE-", "display_name": "Koš", "special_use": "\\Trash"},
+        {"remote_name": "Archiv", "display_name": "Archiv", "special_use": None},
+    ]
+    dlg = MoveMessageDialog(None, is_copy=False, folders=folders, source_remote_name="INBOX")
+    labels = [dlg.list_folders.GetString(i) for i in range(dlg.list_folders.GetCount())]
+    assert labels == ["Koš", "Archiv"], "source folder excluded, special folders first"
+    dlg.list_folders.SetSelection(0)
     dlg.on_ok(None)
-    assert dlg.selected_folder is not None
+    assert dlg.selected_folder == "Ko&AWE-", "the remote (encoded) name is what gets used"
     dlg.Destroy()
+
+    empty = MoveMessageDialog(None, folders=[])
+    assert not empty.btn_ok.IsEnabled()
+    empty.Destroy()
 
 
 def test_rules_dialog_accessible(wx_app):
@@ -123,17 +146,37 @@ def test_rules_dialog_accessible(wx_app):
 
 def test_event_log_dialog_accessible(wx_app):
     dlg = EventLogDialog(None)
-    assert dlg.GetName() == "Záznam diagnostických událostí"
-    assert "SQLCipher" in dlg.txt_log.GetValue()
-    dlg.Destroy()
+    try:
+        assert dlg.GetName() == "Záznam diagnostických událostí"
+        # No invented entries: an empty session says so.
+        assert dlg.txt_log.GetValue() == "Zatím nebyly zaznamenány žádné události."
+        assert not dlg.btn_copy.IsEnabled()
+    finally:
+        dlg.Destroy()
+
+
+def test_event_log_records_state_never_content():
+    from easymail.ui.event_log_dialog import EventLog
+
+    log = EventLog(limit=2)
+    log.record("outbox.failed", {"status": "FAILED_PERMANENT", "code": "SMTP_REJECTED",
+                                 "subject": "Tajná nabídka", "error": "550 jan.novak@firma.cz"}, "acc:jan.novak@firma.cz")
+    line = log.lines[0]
+    assert "[CHYBA] outbox.failed" in line and "SMTP_REJECTED" in line
+    assert "Tajná" not in line and "550" not in line, "content and server text are not recorded"
+    assert "jan.novak@" not in line and "j…@firma.cz" in line, "addresses are masked"
+    log.record("a", {}); log.record("b", {})
+    assert len(log.lines) == 2, "bounded"
 
 
 def test_shortcut_manager_dialog(wx_app):
     dlg = ShortcutManagerDialog(None)
-    assert dlg.GetName() == "Správce klávesových zkratek"
-    assert dlg.list_table.GetItemCount() > 0
-    assert dlg.chk_safe_mode.GetValue() is True
-    dlg.Destroy()
+    try:
+        assert dlg.GetName() == "Správce klávesových zkratek"
+        assert dlg.list_table.GetItemCount() > 0
+        assert dlg.chk_safe.GetValue() is True
+    finally:
+        dlg.Destroy()
 
 
 def test_main_window_quick_filter(wx_app):

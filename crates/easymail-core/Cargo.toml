@@ -19,3 +19,15 @@ sha2 = "0.10.9"
 base64 = "0.22.1"
 getrandom = "0.2.17"
 ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
+
+[dev-dependencies]
+# Already used by the storage and python crates (same lockfile entry); test-only.
+tempfile = "3"
+
+[features]
+# Test-only: lets the TLS connector trust a local test CA (EASYMAIL_TEST_CA_PEM)
+# for tests against a controlled IMAP/SMTP server. Never enabled in release builds.
+integration-tests = []
+
+[lints]
+workspace = true

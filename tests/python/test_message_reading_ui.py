@@ -12,10 +12,15 @@ from easymail.ui.reader_window import MessageReaderWindow, clean_header_text
 
 @pytest.fixture(scope="module")
 def wx_app():
+    # Destroy the app this module created, like the other modules: queued
+    # CallAfter work of destroyed windows must not leak into later modules.
     app = wx.App.Get()
-    if app is None:
+    created = app is None
+    if created:
         app = wx.App()
     yield app
+    if created:
+        app.Destroy()
 
 
 def test_clean_header_text_decodes_rfc2047():
@@ -118,11 +123,22 @@ def test_main_window_message_body_loaded_event_updates_preview(wx_app):
         frame.Destroy()
 
 
+def run_inline(work, done):
+    """Stand-in for the window's background runner: no thread, no event loop."""
+    try:
+        result, error = work(), None
+    except Exception as e:
+        result, error = None, e
+    done(result, error)
+
+
 def test_main_window_toggle_read_state(wx_app):
     mock_core = MagicMock()
     mock_core.poll_events.return_value = []
+    mock_core.change_message_flag.return_value = "done"
 
     frame = EasyMailMainWindow(core=mock_core)
+    frame._in_background = run_inline
     try:
         frame.messages = [
             {"id": "m-1", "uid": 1, "sender": "s@seznam.cz", "subject": "Test", "date": "dnes", "size": "1 KB", "status": "Nov\u00e1"}
@@ -130,8 +146,9 @@ def test_main_window_toggle_read_state(wx_app):
         frame._populate_message_list()
         frame.list_messages.Select(0)
 
-        # Toggle read
+        # Toggle read: changed only after the server confirmed it
         frame.toggle_current_read_state()
+        mock_core.change_message_flag.assert_called_with("m-1", "seen", True)
         assert frame.messages[0]["status"] == "P\u0159e\u010dteno"
         assert frame.list_messages.GetItemText(0, 0) == "P\u0159e\u010dteno"
 
@@ -139,5 +156,18 @@ def test_main_window_toggle_read_state(wx_app):
         frame.toggle_current_read_state()
         assert frame.messages[0]["status"] == "Nep\u0159e\u010dteno"
         assert frame.list_messages.GetItemText(0, 0) == "Nep\u0159e\u010dteno"
+
+        # Server refuses: the state stays and the refusal is announced.
+        mock_core.change_message_flag.side_effect = RuntimeError("IMAP_CONFLICT")
+        frame.toggle_current_read_state()
+        assert frame.messages[0]["status"] == "Nep\u0159e\u010dteno"
+        assert "nepoda\u0159ilo" in frame.GetStatusBar().GetStatusText(0)
+
+        # Offline: shown, and said to be waiting for a connection.
+        mock_core.change_message_flag.side_effect = None
+        mock_core.change_message_flag.return_value = "pending"
+        frame.toggle_current_flagged_state()
+        assert frame.messages[0]["is_flagged"] is True
+        assert frame.list_messages.GetItemText(0, 0).endswith("s hv\u011bzdi\u010dkou, \u010dek\u00e1 na p\u0159ipojen\u00ed")
     finally:
         frame.Destroy()

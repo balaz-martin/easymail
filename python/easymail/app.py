@@ -1,5 +1,6 @@
-"""Main wxPython application lifecycle and entry point for EasyMail 3.0."""
+"""Main wxPython application lifecycle and entry point for EasyMail."""
 
+import json
 import os
 import pathlib
 import sys
@@ -91,8 +92,14 @@ class EasyMailApp(wx.App):
         super().__init__(*args, **kwargs)
 
     def OnInit(self) -> bool:
+        # Unhandled errors (also in event handlers and worker threads) are
+        # logged without personal data and announced, never silently lost (§16).
+        from easymail.crash_report import CrashReporter, show_on_gui_thread
+
+        self.crash_reporter = CrashReporter(lambda: self.core, show_on_gui_thread)
+        self.crash_reporter.install()
         self.SetAppName("EasyMail")
-        self.SetAppDisplayName("EasyMail 3.0")
+        self.SetAppDisplayName("EasyMail")
 
         # Start Rust Tokio core and encrypted SQLCipher database backend (§3.1, §3.2, §5)
         if EasyMailCorePy is not None:
@@ -118,7 +125,7 @@ class EasyMailApp(wx.App):
         self.main_window = EasyMailMainWindow(
             core=self.core,
             registry=registry,
-            title="EasyMail 3.0",
+            title="EasyMail",
         )
         self.SetTopWindow(self.main_window)
         self.main_window.Show(True)
@@ -127,6 +134,9 @@ class EasyMailApp(wx.App):
 
     def OnExit(self) -> int:
         """Gracefully shut down backend tasks and close database (§3.2)."""
+        reporter = getattr(self, "crash_reporter", None)
+        if reporter is not None:
+            reporter.uninstall()
         if self.core is not None:
             try:
                 self.core.shutdown(timeout_ms=5000)
@@ -136,7 +146,26 @@ class EasyMailApp(wx.App):
         return super().OnExit()
 
 
-def main() -> None:
+def remove_local_data_command() -> int:
+    """`EasyMail.exe --remove-local-data`, run by the uninstaller when the user
+    chose to delete local data (§19): database, backups, logs and the secrets
+    in the OS credential store. Mail on the servers is not touched.
+    Exit code 0 when everything was removed, 1 otherwise."""
+    try:
+        try:
+            from easymail_python import remove_local_data
+        except ImportError:
+            from easymail.easymail_python import remove_local_data
+        report = json.loads(remove_local_data())
+    except Exception:
+        return 1
+    return 0 if not report.get("errors") else 1
+
+
+def main(argv: Optional[list] = None) -> None:
+    args = sys.argv[1:] if argv is None else argv
+    if "--remove-local-data" in args:
+        sys.exit(remove_local_data_command())
     app = EasyMailApp(False)
     app.MainLoop()
 

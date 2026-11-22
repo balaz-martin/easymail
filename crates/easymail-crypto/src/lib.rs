@@ -34,10 +34,7 @@ pub struct SecretStoreError {
 impl SecretStoreError {
     /// Create a new error with the given code and localization key.
     pub fn new(code: &str, message_key: &str) -> Self {
-        Self {
-            code: code.to_string(),
-            message_key: message_key.to_string(),
-        }
+        Self { code: code.to_string(), message_key: message_key.to_string() }
     }
 }
 
@@ -143,9 +140,7 @@ impl OsSecretStore {
 
     /// Create a store with a custom service namespace (used by tests).
     pub fn with_service(service: &str) -> Self {
-        Self {
-            service: service.to_string(),
-        }
+        Self { service: service.to_string() }
     }
 
     fn entry(&self, key: &str) -> Result<keyring::Entry, SecretStoreError> {
@@ -195,18 +190,11 @@ impl SecretStore for OsSecretStore {
 
 /// Store a secret and verify it by reading it back (used before any legacy
 /// copy is deleted, so a failed write can never lose the only copy).
-pub fn store_verified(
-    store: &dyn SecretStore,
-    key: &str,
-    secret: &[u8],
-) -> Result<(), SecretStoreError> {
+pub fn store_verified(store: &dyn SecretStore, key: &str, secret: &[u8]) -> Result<(), SecretStoreError> {
     store.store(key, secret)?;
     match store.retrieve(key)? {
         Some(read_back) if read_back == secret => Ok(()),
-        _ => Err(SecretStoreError::new(
-            "STORAGE_CORRUPT",
-            "crypto.os_store_verify_failed",
-        )),
+        _ => Err(SecretStoreError::new("STORAGE_CORRUPT", "crypto.os_store_verify_failed")),
     }
 }
 
@@ -261,10 +249,8 @@ fn read_legacy_secret_file(path: &Path) -> HashMap<String, Vec<u8>> {
 #[doc(hidden)]
 pub fn write_legacy_secret_file_for_tests(path: &Path, entries: &HashMap<String, Vec<u8>>) {
     let mask = legacy_machine_mask();
-    let map: HashMap<String, String> = entries
-        .iter()
-        .map(|(k, v)| (k.clone(), to_hex(&legacy_xor(v, &mask))))
-        .collect();
+    let map: HashMap<String, String> =
+        entries.iter().map(|(k, v)| (k.clone(), to_hex(&legacy_xor(v, &mask)))).collect();
     std::fs::write(path, serde_json::to_vec(&map).unwrap()).unwrap();
 }
 
@@ -322,12 +308,11 @@ pub fn migrate_legacy_secret_files(
     let db_key_path = dir.join(LEGACY_DB_KEY_FILE);
     if db_key_path.exists() {
         existing_files.push(db_key_path.clone());
-        if !effective.contains_key(MASTER_KEY_NAME) {
-            if let Ok(bytes) = std::fs::read(&db_key_path) {
-                if bytes.len() == DATABASE_KEY_LEN {
-                    effective.insert(MASTER_KEY_NAME.to_string(), bytes);
-                }
-            }
+        if !effective.contains_key(MASTER_KEY_NAME)
+            && let Ok(bytes) = std::fs::read(&db_key_path)
+            && bytes.len() == DATABASE_KEY_LEN
+        {
+            effective.insert(MASTER_KEY_NAME.to_string(), bytes);
         }
     }
 
@@ -336,10 +321,7 @@ pub fn migrate_legacy_secret_files(
     }
 
     // A legacy master key with the wrong length is unusable; do not migrate it.
-    if effective
-        .get(MASTER_KEY_NAME)
-        .is_some_and(|k| k.len() != DATABASE_KEY_LEN)
-    {
+    if effective.get(MASTER_KEY_NAME).is_some_and(|k| k.len() != DATABASE_KEY_LEN) {
         effective.remove(MASTER_KEY_NAME);
     }
 
@@ -355,9 +337,8 @@ pub fn migrate_legacy_secret_files(
     }
 
     for path in existing_files {
-        std::fs::remove_file(&path).map_err(|_| {
-            SecretStoreError::new("STORAGE_CORRUPT", "crypto.legacy_file_remove_failed")
-        })?;
+        std::fs::remove_file(&path)
+            .map_err(|_| SecretStoreError::new("STORAGE_CORRUPT", "crypto.legacy_file_remove_failed"))?;
         report.removed_files += 1;
     }
     let _ = std::fs::remove_file(dir.join("credentials.tmp"));
@@ -369,15 +350,10 @@ pub fn migrate_legacy_secret_files(
 /// The key lives only in the secret store. If the store cannot be read, the
 /// error is returned: generating a new key in that situation would make the
 /// existing encrypted database unreadable.
-pub fn get_or_create_master_key(
-    store: &dyn SecretStore,
-) -> Result<[u8; DATABASE_KEY_LEN], SecretStoreError> {
+pub fn get_or_create_master_key(store: &dyn SecretStore) -> Result<[u8; DATABASE_KEY_LEN], SecretStoreError> {
     if let Some(existing) = store.retrieve(MASTER_KEY_NAME)? {
         if existing.len() != DATABASE_KEY_LEN {
-            return Err(SecretStoreError::new(
-                "STORAGE_CORRUPT",
-                "crypto.master_key_invalid",
-            ));
+            return Err(SecretStoreError::new("STORAGE_CORRUPT", "crypto.master_key_invalid"));
         }
         let mut key = [0u8; DATABASE_KEY_LEN];
         key.copy_from_slice(&existing);
@@ -420,11 +396,8 @@ pub fn get_default_database_path() -> PathBuf {
 
 /// Shared in-memory store used when `EASYMAIL_SECRET_STORE=memory` (tests only).
 fn shared_memory_store() -> std::sync::Arc<dyn SecretStore> {
-    static STORE: std::sync::OnceLock<std::sync::Arc<InMemorySecretStore>> =
-        std::sync::OnceLock::new();
-    STORE
-        .get_or_init(|| std::sync::Arc::new(InMemorySecretStore::new()))
-        .clone()
+    static STORE: std::sync::OnceLock<std::sync::Arc<InMemorySecretStore>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Arc::new(InMemorySecretStore::new())).clone()
 }
 
 /// Create the production secret store: the OS credential store (§5.2).
@@ -486,22 +459,13 @@ mod tests {
 
     #[test]
     fn account_credential_key_format() {
-        assert_eq!(
-            account_credential_key("abc-123"),
-            "easymail:account:abc-123:credential"
-        );
+        assert_eq!(account_credential_key("abc-123"), "easymail:account:abc-123:credential");
     }
 
     #[test]
     fn deterministic_ids_format() {
-        assert_eq!(
-            deterministic_account_id("User@Example.CZ "),
-            "acc:user@example.cz"
-        );
-        assert_eq!(
-            deterministic_folder_id("acc:user@example.cz", "INBOX"),
-            "acc:user@example.cz:INBOX"
-        );
+        assert_eq!(deterministic_account_id("User@Example.CZ "), "acc:user@example.cz");
+        assert_eq!(deterministic_folder_id("acc:user@example.cz", "INBOX"), "acc:user@example.cz:INBOX");
     }
 
     #[test]

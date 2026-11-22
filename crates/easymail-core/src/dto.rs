@@ -16,18 +16,12 @@ pub struct CommandDto {
 impl CommandDto {
     /// Create a new command with empty params.
     pub fn new(command_type: impl Into<String>) -> Self {
-        Self {
-            command_type: command_type.into(),
-            params: serde_json::json!({}),
-        }
+        Self { command_type: command_type.into(), params: serde_json::json!({}) }
     }
 
     /// Create a command with given JSON params.
     pub fn with_params(command_type: impl Into<String>, params: serde_json::Value) -> Self {
-        Self {
-            command_type: command_type.into(),
-            params,
-        }
+        Self { command_type: command_type.into(), params }
     }
 }
 
@@ -41,18 +35,12 @@ pub struct QueryDto {
 impl QueryDto {
     /// Create a new query with empty params.
     pub fn new(query_type: impl Into<String>) -> Self {
-        Self {
-            query_type: query_type.into(),
-            params: serde_json::json!({}),
-        }
+        Self { query_type: query_type.into(), params: serde_json::json!({}) }
     }
 
     /// Create a query with given JSON params.
     pub fn with_params(query_type: impl Into<String>, params: serde_json::Value) -> Self {
-        Self {
-            query_type: query_type.into(),
-            params,
-        }
+        Self { query_type: query_type.into(), params }
     }
 }
 

@@ -282,28 +282,134 @@ pub fn decode_ibm852(bytes: &[u8]) -> String {
     bytes
         .iter()
         .map(|&b| match b {
-            0x80 => 'Ç', 0x81 => 'ü', 0x82 => 'é', 0x83 => 'â', 0x84 => 'ä', 0x85 => 'ů',
-            0x86 => 'ć', 0x87 => 'ç', 0x88 => 'ł', 0x89 => 'ë', 0x8A => 'Ő', 0x8B => 'ő',
-            0x8C => 'î', 0x8D => 'Ź', 0x8E => 'Ä', 0x8F => 'Ć', 0x90 => 'É', 0x91 => 'Ĺ',
-            0x92 => 'ĺ', 0x93 => 'ô', 0x94 => 'ö', 0x95 => 'Ľ', 0x96 => 'ľ', 0x97 => 'Ś',
-            0x98 => 'ś', 0x99 => 'Ö', 0x9A => 'Ü', 0x9B => 'Ť', 0x9C => 'ť', 0x9D => 'Ł',
-            0x9E => '×', 0x9F => 'č', 0xA0 => 'á', 0xA1 => 'í', 0xA2 => 'ó', 0xA3 => 'ú',
-            0xA4 => 'Ą', 0xA5 => 'ą', 0xA6 => 'Ž', 0xA7 => 'ž', 0xA8 => 'Ę', 0xA9 => 'ę',
-            0xAA => '¬', 0xAB => 'ź', 0xAC => 'Č', 0xAD => 'ş', 0xAE => '«', 0xAF => '»',
-            0xB0 => '░', 0xB1 => '▒', 0xB2 => '▓', 0xB3 => '│', 0xB4 => '┤', 0xB5 => 'Á',
-            0xB6 => 'Â', 0xB7 => 'Ě', 0xB8 => 'Ş', 0xB9 => '╣', 0xBA => '║', 0xBB => '╗',
-            0xBC => '╝', 0xBD => 'Ż', 0xBE => 'ż', 0xBF => '┐', 0xC0 => '└', 0xC1 => '┴',
-            0xC2 => '┬', 0xC3 => '├', 0xC4 => '─', 0xC5 => '┼', 0xC6 => 'Ă', 0xC7 => 'ă',
-            0xC8 => '╚', 0xC9 => '╔', 0xCA => '╩', 0xCB => '╦', 0xCC => '╠', 0xCD => '═',
-            0xCE => '╬', 0xCF => '¤', 0xD0 => 'đ', 0xD1 => 'Đ', 0xD2 => 'Ď', 0xD3 => 'Ë',
-            0xD4 => 'ď', 0xD5 => 'Ň', 0xD6 => 'Í', 0xD7 => 'Î', 0xD8 => 'ě', 0xD9 => '┘',
-            0xDA => '┌', 0xDB => '█', 0xDC => '▄', 0xDD => 'Ţ', 0xDE => 'Ů', 0xDF => '▀',
-            0xE0 => 'Ó', 0xE1 => 'ß', 0xE2 => 'Ô', 0xE3 => 'Ń', 0xE4 => 'ń', 0xE5 => 'ň',
-            0xE6 => 'Š', 0xE7 => 'š', 0xE8 => 'Ŕ', 0xE9 => 'Ú', 0xEA => 'ŕ', 0xEB => 'Ű',
-            0xEC => 'ý', 0xED => 'Ý', 0xEE => 'ţ', 0xEF => '´', 0xF0 => '\u{00AD}', 0xF1 => '˝',
-            0xF2 => '˛', 0xF3 => 'ˇ', 0xF4 => '˘', 0xF5 => '§', 0xF6 => '÷', 0xF7 => '¸',
-            0xF8 => '°', 0xF9 => '¨', 0xFA => '·', 0xFB => 'ű', 0xFC => 'Ř', 0xFD => 'ř',
-            0xFE => '■', 0xFF => '\u{00A0}',
+            0x80 => 'Ç',
+            0x81 => 'ü',
+            0x82 => 'é',
+            0x83 => 'â',
+            0x84 => 'ä',
+            0x85 => 'ů',
+            0x86 => 'ć',
+            0x87 => 'ç',
+            0x88 => 'ł',
+            0x89 => 'ë',
+            0x8A => 'Ő',
+            0x8B => 'ő',
+            0x8C => 'î',
+            0x8D => 'Ź',
+            0x8E => 'Ä',
+            0x8F => 'Ć',
+            0x90 => 'É',
+            0x91 => 'Ĺ',
+            0x92 => 'ĺ',
+            0x93 => 'ô',
+            0x94 => 'ö',
+            0x95 => 'Ľ',
+            0x96 => 'ľ',
+            0x97 => 'Ś',
+            0x98 => 'ś',
+            0x99 => 'Ö',
+            0x9A => 'Ü',
+            0x9B => 'Ť',
+            0x9C => 'ť',
+            0x9D => 'Ł',
+            0x9E => '×',
+            0x9F => 'č',
+            0xA0 => 'á',
+            0xA1 => 'í',
+            0xA2 => 'ó',
+            0xA3 => 'ú',
+            0xA4 => 'Ą',
+            0xA5 => 'ą',
+            0xA6 => 'Ž',
+            0xA7 => 'ž',
+            0xA8 => 'Ę',
+            0xA9 => 'ę',
+            0xAA => '¬',
+            0xAB => 'ź',
+            0xAC => 'Č',
+            0xAD => 'ş',
+            0xAE => '«',
+            0xAF => '»',
+            0xB0 => '░',
+            0xB1 => '▒',
+            0xB2 => '▓',
+            0xB3 => '│',
+            0xB4 => '┤',
+            0xB5 => 'Á',
+            0xB6 => 'Â',
+            0xB7 => 'Ě',
+            0xB8 => 'Ş',
+            0xB9 => '╣',
+            0xBA => '║',
+            0xBB => '╗',
+            0xBC => '╝',
+            0xBD => 'Ż',
+            0xBE => 'ż',
+            0xBF => '┐',
+            0xC0 => '└',
+            0xC1 => '┴',
+            0xC2 => '┬',
+            0xC3 => '├',
+            0xC4 => '─',
+            0xC5 => '┼',
+            0xC6 => 'Ă',
+            0xC7 => 'ă',
+            0xC8 => '╚',
+            0xC9 => '╔',
+            0xCA => '╩',
+            0xCB => '╦',
+            0xCC => '╠',
+            0xCD => '═',
+            0xCE => '╬',
+            0xCF => '¤',
+            0xD0 => 'đ',
+            0xD1 => 'Đ',
+            0xD2 => 'Ď',
+            0xD3 => 'Ë',
+            0xD4 => 'ď',
+            0xD5 => 'Ň',
+            0xD6 => 'Í',
+            0xD7 => 'Î',
+            0xD8 => 'ě',
+            0xD9 => '┘',
+            0xDA => '┌',
+            0xDB => '█',
+            0xDC => '▄',
+            0xDD => 'Ţ',
+            0xDE => 'Ů',
+            0xDF => '▀',
+            0xE0 => 'Ó',
+            0xE1 => 'ß',
+            0xE2 => 'Ô',
+            0xE3 => 'Ń',
+            0xE4 => 'ń',
+            0xE5 => 'ň',
+            0xE6 => 'Š',
+            0xE7 => 'š',
+            0xE8 => 'Ŕ',
+            0xE9 => 'Ú',
+            0xEA => 'ŕ',
+            0xEB => 'Ű',
+            0xEC => 'ý',
+            0xED => 'Ý',
+            0xEE => 'ţ',
+            0xEF => '´',
+            0xF0 => '\u{00AD}',
+            0xF1 => '˝',
+            0xF2 => '˛',
+            0xF3 => 'ˇ',
+            0xF4 => '˘',
+            0xF5 => '§',
+            0xF6 => '÷',
+            0xF7 => '¸',
+            0xF8 => '°',
+            0xF9 => '¨',
+            0xFA => '·',
+            0xFB => 'ű',
+            0xFC => 'Ř',
+            0xFD => 'ř',
+            0xFE => '■',
+            0xFF => '\u{00A0}',
             c if c < 0x80 => c as char,
             _ => '?',
         })
@@ -313,19 +419,13 @@ pub fn decode_ibm852(bytes: &[u8]) -> String {
 /// Decode raw bytes to UTF-8 String according to declared charset with smart Czech fallback (§9.1, §9.2).
 pub fn decode_bytes_with_charset(bytes: &[u8], charset: Option<&str>) -> String {
     // Strip UTF-8 BOM if present
-    let data = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &bytes[3..]
-    } else {
-        bytes
-    };
+    let data = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { &bytes[3..] } else { bytes };
 
     if data.is_empty() {
         return String::new();
     }
 
-    let cs = charset
-        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase())
-        .unwrap_or_default();
+    let cs = charset.map(|s| s.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase()).unwrap_or_default();
 
     if cs == "utf-8" || cs == "utf8" {
         if let Ok(s) = std::str::from_utf8(data) {
@@ -354,12 +454,15 @@ pub fn decode_bytes_with_charset(bytes: &[u8], charset: Option<&str>) -> String 
     }
 
     // Try finding via encoding_rs for other standard encodings
-    if !cs.is_empty() && cs != "us-ascii" && cs != "ascii" && cs != "iso-8859-1" {
-        if let Some(enc) = encoding_rs::Encoding::for_label(cs.as_bytes()) {
-            let (cow, _, had_errors) = enc.decode(data);
-            if !had_errors {
-                return cow.into_owned();
-            }
+    if !cs.is_empty()
+        && cs != "us-ascii"
+        && cs != "ascii"
+        && cs != "iso-8859-1"
+        && let Some(enc) = encoding_rs::Encoding::for_label(cs.as_bytes())
+    {
+        let (cow, _, had_errors) = enc.decode(data);
+        if !had_errors {
+            return cow.into_owned();
         }
     }
 
@@ -456,11 +559,7 @@ fn decode_single_encoded_word(word: &str) -> Option<String> {
 /// Unfold multi-line headers (`\r\n ` and `\r\n\t`) and decode RFC 2047 and 8-bit headers.
 pub fn decode_rfc2047(input: &str) -> String {
     // Unfold multi-line headers
-    let unfolded = input
-        .replace("\r\n\t", " ")
-        .replace("\r\n ", " ")
-        .replace("\n\t", " ")
-        .replace("\n ", " ");
+    let unfolded = input.replace("\r\n\t", " ").replace("\r\n ", " ").replace("\n\t", " ").replace("\n ", " ");
 
     if !unfolded.contains("=?") {
         let normalized = strip_control_chars_and_normalize(&unfolded);
@@ -545,15 +644,12 @@ pub fn decode_quoted_printable_bytes(bytes: &[u8]) -> Vec<u8> {
                 // Soft line break =\n
                 i += 2;
                 continue;
-            } else if i + 2 < bytes.len() {
-                if let Ok(byte_val) = u8::from_str_radix(
-                    std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
-                    16,
-                ) {
-                    output.push(byte_val);
-                    i += 3;
-                    continue;
-                }
+            } else if i + 2 < bytes.len()
+                && let Ok(byte_val) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
+                output.push(byte_val);
+                i += 3;
+                continue;
             }
         }
         output.push(bytes[i]);
@@ -571,8 +667,7 @@ pub fn decode_quoted_printable(input: &str) -> String {
 
 /// Decode Base64 string safely, ignoring whitespace and invalid padding.
 pub fn decode_base64_safely(input: &str) -> Vec<u8> {
-    const B64_TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut table = [0xFFu8; 256];
     for (idx, &byte) in B64_TABLE.iter().enumerate() {
         table[byte as usize] = idx as u8;
@@ -622,20 +717,16 @@ pub fn sanitize_html(raw_html: &str) -> (String, bool) {
                 let abs_end = abs_start + tag_end;
                 let tag_content = &raw_html[abs_start + 1..abs_end].trim();
                 let tag_lower = tag_content.to_lowercase();
-                let tag_name = tag_lower
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim_start_matches('/');
+                let tag_name = tag_lower.split_whitespace().next().unwrap_or("").trim_start_matches('/');
 
-                let is_block_tag = blocked_tag_blocks.iter().any(|&b| tag_name == b);
+                let is_block_tag = blocked_tag_blocks.contains(&tag_name);
                 if is_block_tag && !tag_lower.starts_with('/') {
                     let close_pattern = format!("</{}", tag_name);
-                    if let Some(close_idx) = lower[abs_end..].find(&close_pattern) {
-                        if let Some(close_tag_end) = raw_html[abs_end + close_idx..].find('>') {
-                            idx = abs_end + close_idx + close_tag_end + 1;
-                            continue;
-                        }
+                    if let Some(close_idx) = lower[abs_end..].find(&close_pattern)
+                        && let Some(close_tag_end) = raw_html[abs_end + close_idx..].find('>')
+                    {
+                        idx = abs_end + close_idx + close_tag_end + 1;
+                        continue;
                     }
                     idx = abs_end + 1;
                     continue;
@@ -713,13 +804,7 @@ pub fn html_to_plain_text(html: &str) -> String {
     }
 
     let with_entities = decode_html_entities(&text);
-    with_entities
-        .lines()
-        .map(|l| l.trim_end())
-        .collect::<Vec<&str>>()
-        .join("\n")
-        .trim()
-        .to_string()
+    with_entities.lines().map(|l| l.trim_end()).collect::<Vec<&str>>().join("\n").trim().to_string()
 }
 
 /// Decode named and numeric HTML entities including Czech diacritics.
@@ -731,50 +816,63 @@ pub fn decode_html_entities(input: &str) -> String {
         out.push_str(&remainder[..amp_pos]);
         let after_amp = &remainder[amp_pos + 1..];
 
-        if let Some(semi_pos) = after_amp.find(';') {
-            if semi_pos <= 12 {
-                let entity = &after_amp[..semi_pos];
-                let decoded_char = match entity {
-                    "nbsp" => Some(' '),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "amp" => Some('&'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    // Czech and Slovak diacritics
-                    "aacute" => Some('á'), "Aacute" => Some('Á'),
-                    "eacute" => Some('é'), "Eacute" => Some('É'),
-                    "iacute" => Some('í'), "Iacute" => Some('Í'),
-                    "oacute" => Some('ó'), "Oacute" => Some('Ó'),
-                    "uacute" => Some('ú'), "Uacute" => Some('Ú'),
-                    "yacute" => Some('ý'), "Yacute" => Some('Ý'),
-                    "ccaron" => Some('č'), "Ccaron" => Some('Č'),
-                    "dcaron" => Some('ď'), "Dcaron" => Some('Ď'),
-                    "ecaron" => Some('ě'), "Ecaron" => Some('Ě'),
-                    "ncaron" => Some('ň'), "Ncaron" => Some('Ň'),
-                    "rcaron" => Some('ř'), "Rcaron" => Some('Ř'),
-                    "scaron" => Some('š'), "Scaron" => Some('Š'),
-                    "tcaron" => Some('ť'), "Tcaron" => Some('Ť'),
-                    "zcaron" => Some('ž'), "Zcaron" => Some('Ž'),
-                    "uring" => Some('ů'), "Uring" => Some('Ů'),
-                    _ => {
-                        if entity.starts_with("#x") || entity.starts_with("#X") {
-                            u32::from_str_radix(&entity[2..], 16)
-                                .ok()
-                                .and_then(char::from_u32)
-                        } else if entity.starts_with('#') {
-                            entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                        } else {
-                            None
-                        }
+        if let Some(semi_pos) = after_amp.find(';')
+            && semi_pos <= 12
+        {
+            let entity = &after_amp[..semi_pos];
+            let decoded_char = match entity {
+                "nbsp" => Some(' '),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                // Czech and Slovak diacritics
+                "aacute" => Some('á'),
+                "Aacute" => Some('Á'),
+                "eacute" => Some('é'),
+                "Eacute" => Some('É'),
+                "iacute" => Some('í'),
+                "Iacute" => Some('Í'),
+                "oacute" => Some('ó'),
+                "Oacute" => Some('Ó'),
+                "uacute" => Some('ú'),
+                "Uacute" => Some('Ú'),
+                "yacute" => Some('ý'),
+                "Yacute" => Some('Ý'),
+                "ccaron" => Some('č'),
+                "Ccaron" => Some('Č'),
+                "dcaron" => Some('ď'),
+                "Dcaron" => Some('Ď'),
+                "ecaron" => Some('ě'),
+                "Ecaron" => Some('Ě'),
+                "ncaron" => Some('ň'),
+                "Ncaron" => Some('Ň'),
+                "rcaron" => Some('ř'),
+                "Rcaron" => Some('Ř'),
+                "scaron" => Some('š'),
+                "Scaron" => Some('Š'),
+                "tcaron" => Some('ť'),
+                "Tcaron" => Some('Ť'),
+                "zcaron" => Some('ž'),
+                "Zcaron" => Some('Ž'),
+                "uring" => Some('ů'),
+                "Uring" => Some('Ů'),
+                _ => {
+                    if entity.starts_with("#x") || entity.starts_with("#X") {
+                        u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+                    } else if let Some(num) = entity.strip_prefix('#') {
+                        num.parse::<u32>().ok().and_then(char::from_u32)
+                    } else {
+                        None
                     }
-                };
-
-                if let Some(c) = decoded_char {
-                    out.push(c);
-                    remainder = &after_amp[semi_pos + 1..];
-                    continue;
                 }
+            };
+
+            if let Some(c) = decoded_char {
+                out.push(c);
+                remainder = &after_amp[semi_pos + 1..];
+                continue;
             }
         }
 
@@ -848,14 +946,7 @@ fn extract_mail_part_recursive(
         }
     } else {
         for sub in &part.subparts {
-            extract_mail_part_recursive(
-                sub,
-                text_plain,
-                text_html,
-                attachments,
-                has_remote_images,
-                depth + 1,
-            );
+            extract_mail_part_recursive(sub, text_plain, text_html, attachments, has_remote_images, depth + 1);
         }
     }
 }
@@ -879,10 +970,10 @@ pub fn parse_raw_mime(raw_email: &str) -> ParsedMessage {
         );
 
         let is_html_only = text_plain.trim().is_empty() && text_html.is_some();
-        if text_plain.trim().is_empty() {
-            if let Some(ref html_content) = text_html {
-                text_plain = html_to_plain_text(html_content);
-            }
+        if text_plain.trim().is_empty()
+            && let Some(ref html_content) = text_html
+        {
+            text_plain = html_to_plain_text(html_content);
         }
 
         if !text_plain.trim().is_empty() || !attachments.is_empty() {
@@ -946,22 +1037,12 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
             content_type = line[13..].trim().to_string();
             if let Some(b_idx) = line_lower.find("boundary=") {
                 let b_part = &line[b_idx + 9..].trim();
-                let b_clean = b_part
-                    .trim_matches('"')
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim_matches('"');
+                let b_clean = b_part.trim_matches('"').split(';').next().unwrap_or("").trim_matches('"');
                 boundary = Some(b_clean.to_string());
             }
             if let Some(cs_idx) = line_lower.find("charset=") {
                 let cs_part = &line[cs_idx + 8..].trim();
-                let cs_clean = cs_part
-                    .trim_matches('"')
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim_matches('"');
+                let cs_clean = cs_part.trim_matches('"').split(';').next().unwrap_or("").trim_matches('"');
                 charset = cs_clean.to_string();
             }
         } else if line_lower.starts_with("content-transfer-encoding:") {
@@ -970,12 +1051,7 @@ fn parse_mime_part(content: &str, depth: usize) -> ParsedMessage {
             content_disposition = line[20..].trim().to_string();
             if let Some(fn_idx) = line_lower.find("filename=") {
                 let fn_part = &line[fn_idx + 9..].trim();
-                let fn_clean = fn_part
-                    .trim_matches('"')
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim_matches('"');
+                let fn_clean = fn_part.trim_matches('"').split(';').next().unwrap_or("").trim_matches('"');
                 filename = Some(clean_header_value(fn_clean));
             }
         }

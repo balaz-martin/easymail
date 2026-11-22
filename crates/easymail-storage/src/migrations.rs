@@ -15,16 +15,14 @@ pub const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_migra
 );";
 
 /// SQL statement to select applied migration versions in ascending order.
-pub const SELECT_APPLIED_VERSIONS_SQL: &str =
-    "SELECT version FROM schema_migrations ORDER BY version ASC;";
+pub const SELECT_APPLIED_VERSIONS_SQL: &str = "SELECT version FROM schema_migrations ORDER BY version ASC;";
 
 /// SQL statement template to record an applied migration.
 pub const INSERT_MIGRATION_RECORD_SQL: &str =
     "INSERT INTO schema_migrations (version, id, applied_at) VALUES (?1, ?2, ?3);";
 
 /// SQL statement template to remove a migration record during rollback.
-pub const DELETE_MIGRATION_RECORD_SQL: &str =
-    "DELETE FROM schema_migrations WHERE version = ?1;";
+pub const DELETE_MIGRATION_RECORD_SQL: &str = "DELETE FROM schema_migrations WHERE version = ?1;";
 
 /// DDL for initial core entities per specification section 4.1 and FTS5 search index.
 pub const INITIAL_SCHEMA_DDL: &str = "
@@ -203,6 +201,201 @@ DROP INDEX IF EXISTS idx_account_passwords_email;
 DROP TABLE IF EXISTS account_passwords;
 ";
 
+/// FTS row for one message, built from the message, its cached body and its
+/// attachment names. `json_valid` guards keep a malformed envelope from
+/// failing the message write itself.
+macro_rules! fts_row_select {
+    ($m:literal) => {
+        concat!(
+            "SELECT ",
+            $m,
+            ".id,
+                CASE WHEN json_valid(",
+            $m,
+            ".envelope) THEN json_extract(",
+            $m,
+            ".envelope, '$.from') END,
+                CASE WHEN json_valid(",
+            $m,
+            ".envelope) THEN json_extract(",
+            $m,
+            ".envelope, '$.to') END,
+                CASE WHEN json_valid(",
+            $m,
+            ".envelope) THEN json_extract(",
+            $m,
+            ".envelope, '$.subject') END,
+                (SELECT b.text_content FROM message_bodies b WHERE b.message_id = ",
+            $m,
+            ".id),
+                (SELECT group_concat(a.original_filename, ' ') FROM attachments a WHERE a.message_id = ",
+            $m,
+            ".id)"
+        )
+    };
+}
+
+/// FTS columns of one message (`m`), for the rows keyed by `fts_keys` (0007).
+macro_rules! fts_columns {
+    ($m:literal) => {
+        concat!(
+            $m,
+            ".id,
+                CASE WHEN json_valid(",
+            $m,
+            ".envelope) THEN json_extract(",
+            $m,
+            ".envelope, '$.from') END,
+                CASE WHEN json_valid(",
+            $m,
+            ".envelope) THEN json_extract(",
+            $m,
+            ".envelope, '$.to') END,
+                CASE WHEN json_valid(",
+            $m,
+            ".envelope) THEN json_extract(",
+            $m,
+            ".envelope, '$.subject') END,
+                (SELECT b.text_content FROM message_bodies b WHERE b.message_id = ",
+            $m,
+            ".id),
+                (SELECT group_concat(a.original_filename, ' ') FROM attachments a WHERE a.message_id = ",
+            $m,
+            ".id)"
+        )
+    };
+}
+
+/// Whether a message has a cached, non-empty body (searched in full, §14).
+macro_rules! has_body_expr {
+    ($id:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM message_bodies b WHERE b.message_id = ",
+            $id,
+            " AND trim(COALESCE(b.text_content, '')) <> '')"
+        )
+    };
+}
+
+/// Migration 0004: working full-text index (§14).
+///
+/// The index created by 0001 read `$.sender` while envelopes store `from`, so
+/// the sender was never indexed; bodies, recipients and attachment names were
+/// not indexed at all and envelope updates were not propagated. This replaces
+/// it with an index over sender, recipients, subject, cached body and
+/// attachment filenames, kept current by triggers and back-filled from the
+/// existing cache. It lives in the same SQLCipher database (§5, §14).
+/// `remove_diacritics 2` lets "zprava" find "zpráva".
+macro_rules! fulltext_0004_ddl {
+    () => {
+        concat!(
+            "
+DROP TRIGGER IF EXISTS trg_messages_ai;
+DROP TRIGGER IF EXISTS trg_messages_ad;
+DROP TABLE IF EXISTS messages_fts;
+
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+    message_id UNINDEXED,
+    sender,
+    recipients,
+    subject,
+    body,
+    attachment_names,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+INSERT INTO messages_fts(message_id, sender, recipients, subject, body, attachment_names)
+",
+            fts_row_select!("m"),
+            " FROM messages m;
+
+CREATE TRIGGER trg_messages_fts_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(message_id, sender, recipients, subject, body, attachment_names)
+    ",
+            fts_row_select!("new"),
+            ";
+END;
+
+CREATE TRIGGER trg_messages_fts_au AFTER UPDATE OF envelope ON messages BEGIN
+    DELETE FROM messages_fts WHERE message_id = old.id;
+    INSERT INTO messages_fts(message_id, sender, recipients, subject, body, attachment_names)
+    ",
+            fts_row_select!("new"),
+            ";
+END;
+
+CREATE TRIGGER trg_messages_fts_ad AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE message_id = old.id;
+END;
+
+CREATE TRIGGER trg_bodies_fts_ai AFTER INSERT ON message_bodies BEGIN
+    UPDATE messages_fts SET body = new.text_content WHERE message_id = new.message_id;
+END;
+
+CREATE TRIGGER trg_bodies_fts_au AFTER UPDATE OF text_content ON message_bodies BEGIN
+    UPDATE messages_fts SET body = new.text_content WHERE message_id = new.message_id;
+END;
+
+CREATE TRIGGER trg_bodies_fts_ad AFTER DELETE ON message_bodies BEGIN
+    UPDATE messages_fts SET body = NULL WHERE message_id = old.message_id;
+END;
+
+CREATE TRIGGER trg_attachments_fts_ai AFTER INSERT ON attachments BEGIN
+    UPDATE messages_fts SET attachment_names =
+        (SELECT group_concat(a.original_filename, ' ') FROM attachments a WHERE a.message_id = new.message_id)
+    WHERE message_id = new.message_id;
+END;
+
+CREATE TRIGGER trg_attachments_fts_ad AFTER DELETE ON attachments BEGIN
+    UPDATE messages_fts SET attachment_names =
+        (SELECT group_concat(a.original_filename, ' ') FROM attachments a WHERE a.message_id = old.message_id)
+    WHERE message_id = old.message_id;
+END;
+"
+        )
+    };
+}
+
+pub const MIGRATION_0004_FULLTEXT_DDL: &str = fulltext_0004_ddl!();
+
+/// Restores the 0001 index layout.
+pub const MIGRATION_0004_FULLTEXT_DOWN: &str = "
+DROP TRIGGER IF EXISTS trg_attachments_fts_ad;
+DROP TRIGGER IF EXISTS trg_attachments_fts_ai;
+DROP TRIGGER IF EXISTS trg_bodies_fts_ad;
+DROP TRIGGER IF EXISTS trg_bodies_fts_au;
+DROP TRIGGER IF EXISTS trg_bodies_fts_ai;
+DROP TRIGGER IF EXISTS trg_messages_fts_ad;
+DROP TRIGGER IF EXISTS trg_messages_fts_au;
+DROP TRIGGER IF EXISTS trg_messages_fts_ai;
+DROP TABLE IF EXISTS messages_fts;
+
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+    message_id UNINDEXED,
+    account_id UNINDEXED,
+    folder_id UNINDEXED,
+    sender,
+    subject,
+    date
+);
+
+CREATE TRIGGER trg_messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(message_id, account_id, folder_id, sender, subject, date)
+    VALUES (
+        new.id,
+        new.account_id,
+        new.folder_id,
+        json_extract(new.envelope, '$.sender'),
+        json_extract(new.envelope, '$.subject'),
+        new.date
+    );
+END;
+
+CREATE TRIGGER trg_messages_ad AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE message_id = old.id;
+END;
+";
+
 /// One schema migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Migration {
@@ -253,7 +446,278 @@ pub const MIGRATION_0003: Migration = Migration {
     down: "ALTER TABLE accounts ADD COLUMN password TEXT NOT NULL DEFAULT '';",
 };
 
-pub const MIGRATIONS: &[Migration] = &[MIGRATION_0001, MIGRATION_0002, MIGRATION_0003];
+pub const MIGRATION_0004: Migration = Migration {
+    id: "0004_fulltext_index",
+    version: 4,
+    up: MIGRATION_0004_FULLTEXT_DDL,
+    down: MIGRATION_0004_FULLTEXT_DOWN,
+};
+
+/// Migration 0005: SMTP envelope for the durable outbox (§7.1).
+///
+/// The outbox stored only the message bytes, which do not contain Bcc
+/// recipients, so a queued message could not be sent after a restart. The new
+/// column keeps the envelope (sender, all recipients) and queue metadata as
+/// JSON inside the encrypted database. Additive: existing rows get `{}`.
+pub const MIGRATION_0005: Migration = Migration {
+    id: "0005_outbox_envelope",
+    version: 5,
+    up: "ALTER TABLE outbox ADD COLUMN envelope TEXT NOT NULL DEFAULT '{}';",
+    down: "ALTER TABLE outbox DROP COLUMN envelope;",
+};
+
+/// Migration 0006: versioned application settings (§16, §27.4).
+///
+/// One row per settings document, separate from secrets (OS store) and from
+/// protocol state (`sync_state`). The value is a JSON object with its own
+/// `schema_version`; unknown keys are kept so newer versions can round-trip.
+pub const MIGRATION_0006: Migration = Migration {
+    id: "0006_app_settings",
+    version: 6,
+    up: "CREATE TABLE IF NOT EXISTS app_settings (
+            name TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );",
+    down: "DROP TABLE IF EXISTS app_settings;",
+};
+
+/// Migration 0007: keyed full-text index (§10.5, §14).
+///
+/// Rows of `messages_fts` were found by their `message_id` column, which FTS5
+/// cannot index: every body save, envelope update and delete scanned the whole
+/// index, and a search joined every match to `messages` by text id to sort it.
+/// `fts_keys` gives each message a stable integer key (an explicit INTEGER
+/// PRIMARY KEY survives VACUUM) that is also the rowid of its index row, plus
+/// what search needs for ordering, scope and counts (uid, folder, account,
+/// whether the body is cached). The index is rebuilt from the cache; it is
+/// derived data, nothing is lost.
+pub const MIGRATION_0007_KEYED_FTS_DDL: &str = concat!(
+    "
+DROP TRIGGER IF EXISTS trg_messages_fts_ai;
+DROP TRIGGER IF EXISTS trg_messages_fts_au;
+DROP TRIGGER IF EXISTS trg_messages_fts_ad;
+DROP TRIGGER IF EXISTS trg_bodies_fts_ai;
+DROP TRIGGER IF EXISTS trg_bodies_fts_au;
+DROP TRIGGER IF EXISTS trg_bodies_fts_ad;
+DROP TRIGGER IF EXISTS trg_attachments_fts_ai;
+DROP TRIGGER IF EXISTS trg_attachments_fts_ad;
+DROP TABLE IF EXISTS messages_fts;
+
+CREATE TABLE fts_keys (
+    fts_rowid INTEGER PRIMARY KEY,
+    message_id TEXT NOT NULL UNIQUE,
+    account_id TEXT NOT NULL,
+    folder_id TEXT NOT NULL,
+    uid INTEGER NOT NULL,
+    has_body INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_fts_keys_folder ON fts_keys(folder_id, has_body);
+CREATE INDEX idx_fts_keys_account ON fts_keys(account_id, has_body);
+
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+    message_id UNINDEXED,
+    sender,
+    recipients,
+    subject,
+    body,
+    attachment_names,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+INSERT INTO fts_keys(message_id, account_id, folder_id, uid, has_body)
+    SELECT m.id, m.account_id, m.folder_id, m.uid, ",
+    has_body_expr!("m.id"),
+    " FROM messages m;
+
+INSERT INTO messages_fts(rowid, message_id, sender, recipients, subject, body, attachment_names)
+    SELECT k.fts_rowid, ",
+    fts_columns!("m"),
+    " FROM fts_keys k JOIN messages m ON m.id = k.message_id;
+
+CREATE TRIGGER trg_fts_messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO fts_keys(message_id, account_id, folder_id, uid, has_body)
+        VALUES (new.id, new.account_id, new.folder_id, new.uid, ",
+    has_body_expr!("new.id"),
+    ");
+    INSERT INTO messages_fts(rowid, message_id, sender, recipients, subject, body, attachment_names)
+        SELECT k.fts_rowid, ",
+    fts_columns!("new"),
+    " FROM fts_keys k WHERE k.message_id = new.id;
+END;
+
+CREATE TRIGGER trg_fts_messages_au AFTER UPDATE OF id, account_id, folder_id, uid, envelope ON messages BEGIN
+    UPDATE fts_keys SET message_id = new.id, account_id = new.account_id, folder_id = new.folder_id, uid = new.uid
+        WHERE message_id = old.id;
+    DELETE FROM messages_fts WHERE rowid = (SELECT fts_rowid FROM fts_keys WHERE message_id = new.id);
+    INSERT INTO messages_fts(rowid, message_id, sender, recipients, subject, body, attachment_names)
+        SELECT k.fts_rowid, ",
+    fts_columns!("new"),
+    " FROM fts_keys k WHERE k.message_id = new.id;
+END;
+
+CREATE TRIGGER trg_fts_messages_ad AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid = (SELECT fts_rowid FROM fts_keys WHERE message_id = old.id);
+    DELETE FROM fts_keys WHERE message_id = old.id;
+END;
+
+CREATE TRIGGER trg_fts_bodies_ai AFTER INSERT ON message_bodies BEGIN
+    UPDATE messages_fts SET body = new.text_content
+        WHERE rowid = (SELECT fts_rowid FROM fts_keys WHERE message_id = new.message_id);
+    UPDATE fts_keys SET has_body = (trim(COALESCE(new.text_content, '')) <> '') WHERE message_id = new.message_id;
+END;
+
+CREATE TRIGGER trg_fts_bodies_au AFTER UPDATE OF text_content ON message_bodies BEGIN
+    UPDATE messages_fts SET body = new.text_content
+        WHERE rowid = (SELECT fts_rowid FROM fts_keys WHERE message_id = new.message_id);
+    UPDATE fts_keys SET has_body = (trim(COALESCE(new.text_content, '')) <> '') WHERE message_id = new.message_id;
+END;
+
+CREATE TRIGGER trg_fts_bodies_ad AFTER DELETE ON message_bodies BEGIN
+    UPDATE messages_fts SET body = NULL
+        WHERE rowid = (SELECT fts_rowid FROM fts_keys WHERE message_id = old.message_id);
+    UPDATE fts_keys SET has_body = 0 WHERE message_id = old.message_id;
+END;
+
+CREATE TRIGGER trg_fts_attachments_ai AFTER INSERT ON attachments BEGIN
+    UPDATE messages_fts SET attachment_names =
+        (SELECT group_concat(a.original_filename, ' ') FROM attachments a WHERE a.message_id = new.message_id)
+        WHERE rowid = (SELECT fts_rowid FROM fts_keys WHERE message_id = new.message_id);
+END;
+
+CREATE TRIGGER trg_fts_attachments_ad AFTER DELETE ON attachments BEGIN
+    UPDATE messages_fts SET attachment_names =
+        (SELECT group_concat(a.original_filename, ' ') FROM attachments a WHERE a.message_id = old.message_id)
+        WHERE rowid = (SELECT fts_rowid FROM fts_keys WHERE message_id = old.message_id);
+END;
+"
+);
+
+/// Back to the 0004 index (unkeyed), rebuilt from the cache.
+pub const MIGRATION_0007_KEYED_FTS_DOWN: &str = concat!(
+    "
+DROP TRIGGER IF EXISTS trg_fts_messages_ai;
+DROP TRIGGER IF EXISTS trg_fts_messages_au;
+DROP TRIGGER IF EXISTS trg_fts_messages_ad;
+DROP TRIGGER IF EXISTS trg_fts_bodies_ai;
+DROP TRIGGER IF EXISTS trg_fts_bodies_au;
+DROP TRIGGER IF EXISTS trg_fts_bodies_ad;
+DROP TRIGGER IF EXISTS trg_fts_attachments_ai;
+DROP TRIGGER IF EXISTS trg_fts_attachments_ad;
+DROP TABLE IF EXISTS fts_keys;
+",
+    fulltext_0004_ddl!()
+);
+
+pub const MIGRATION_0007: Migration = Migration {
+    id: "0007_keyed_fulltext_index",
+    version: 7,
+    up: MIGRATION_0007_KEYED_FTS_DDL,
+    down: MIGRATION_0007_KEYED_FTS_DOWN,
+};
+
+/// Whether a message's flags JSON (`$flags`) contains the IMAP flag
+/// `\$flag` (case-insensitive); malformed JSON counts as "not set". CASE, not
+/// AND: SQLite does not promise to skip `json_each` when `json_valid` is
+/// false, and `json_each` fails on malformed JSON, which would make the
+/// message write (trigger) or this migration fail.
+macro_rules! has_flag_expr {
+    ($flags:literal, $flag:literal) => {
+        concat!(
+            "(CASE WHEN json_valid(",
+            $flags,
+            ") THEN EXISTS (SELECT 1 FROM json_each(",
+            $flags,
+            ") WHERE lower(value) = '\\",
+            $flag,
+            "') ELSE 0 END)"
+        )
+    };
+}
+
+/// Migration 0008: read and starred state in `fts_keys` (§10.5, §14).
+///
+/// The unread and starred filters parsed the flags JSON of every message in
+/// scope. The two states are kept next to the search key instead, by the
+/// insert trigger (replaced) and a trigger on every flag change, so the
+/// filters read only the small key table. Back-filled from the cache.
+pub const MIGRATION_0008_FLAG_KEYS_DDL: &str = concat!(
+    "
+ALTER TABLE fts_keys ADD COLUMN is_seen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE fts_keys ADD COLUMN is_flagged INTEGER NOT NULL DEFAULT 0;
+
+UPDATE fts_keys SET
+    is_seen = COALESCE((SELECT ",
+    has_flag_expr!("m.flags", "seen"),
+    " FROM messages m WHERE m.id = fts_keys.message_id), 0),
+    is_flagged = COALESCE((SELECT ",
+    has_flag_expr!("m.flags", "flagged"),
+    " FROM messages m WHERE m.id = fts_keys.message_id), 0);
+
+DROP TRIGGER IF EXISTS trg_fts_messages_ai;
+CREATE TRIGGER trg_fts_messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO fts_keys(message_id, account_id, folder_id, uid, has_body, is_seen, is_flagged)
+        VALUES (new.id, new.account_id, new.folder_id, new.uid, ",
+    has_body_expr!("new.id"),
+    ", ",
+    has_flag_expr!("new.flags", "seen"),
+    ", ",
+    has_flag_expr!("new.flags", "flagged"),
+    ");
+    INSERT INTO messages_fts(rowid, message_id, sender, recipients, subject, body, attachment_names)
+        SELECT k.fts_rowid, ",
+    fts_columns!("new"),
+    " FROM fts_keys k WHERE k.message_id = new.id;
+END;
+
+CREATE TRIGGER trg_fts_messages_flags_au AFTER UPDATE OF flags ON messages BEGIN
+    UPDATE fts_keys SET is_seen = ",
+    has_flag_expr!("new.flags", "seen"),
+    ", is_flagged = ",
+    has_flag_expr!("new.flags", "flagged"),
+    "
+        WHERE message_id = new.id;
+END;
+"
+);
+
+/// Back to 0007: the flag trigger goes, the insert trigger is the 0007 one again.
+pub const MIGRATION_0008_FLAG_KEYS_DOWN: &str = concat!(
+    "
+DROP TRIGGER IF EXISTS trg_fts_messages_flags_au;
+DROP TRIGGER IF EXISTS trg_fts_messages_ai;
+CREATE TRIGGER trg_fts_messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO fts_keys(message_id, account_id, folder_id, uid, has_body)
+        VALUES (new.id, new.account_id, new.folder_id, new.uid, ",
+    has_body_expr!("new.id"),
+    ");
+    INSERT INTO messages_fts(rowid, message_id, sender, recipients, subject, body, attachment_names)
+        SELECT k.fts_rowid, ",
+    fts_columns!("new"),
+    " FROM fts_keys k WHERE k.message_id = new.id;
+END;
+ALTER TABLE fts_keys DROP COLUMN is_flagged;
+ALTER TABLE fts_keys DROP COLUMN is_seen;
+"
+);
+
+pub const MIGRATION_0008: Migration = Migration {
+    id: "0008_flags_in_search_keys",
+    version: 8,
+    up: MIGRATION_0008_FLAG_KEYS_DDL,
+    down: MIGRATION_0008_FLAG_KEYS_DOWN,
+};
+
+pub const MIGRATIONS: &[Migration] = &[
+    MIGRATION_0001,
+    MIGRATION_0002,
+    MIGRATION_0003,
+    MIGRATION_0004,
+    MIGRATION_0005,
+    MIGRATION_0006,
+    MIGRATION_0007,
+    MIGRATION_0008,
+];
 
 pub fn validate_registry(migrations: &[Migration]) -> Result<(), String> {
     for pair in migrations.windows(2) {
@@ -274,20 +738,14 @@ pub fn validate_registry(migrations: &[Migration]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn plan_migrations<'a>(
-    migrations: &'a [Migration],
-    applied: &[u32],
-) -> Result<Vec<&'a Migration>, String> {
+pub fn plan_migrations<'a>(migrations: &'a [Migration], applied: &[u32]) -> Result<Vec<&'a Migration>, String> {
     validate_registry(migrations)?;
     for version in applied {
         if !migrations.iter().any(|m| m.version == *version) {
             return Err(format!("applied version {version} is not in the registry"));
         }
     }
-    Ok(migrations
-        .iter()
-        .filter(|m| !applied.contains(&m.version))
-        .collect())
+    Ok(migrations.iter().filter(|m| !applied.contains(&m.version)).collect())
 }
 
 #[cfg(test)]
@@ -295,12 +753,7 @@ mod tests {
     use super::*;
 
     fn migration(id: &'static str, version: u32) -> Migration {
-        Migration {
-            id,
-            version,
-            up: "",
-            down: "",
-        }
+        Migration { id, version, up: "", down: "" }
     }
 
     #[test]
@@ -353,10 +806,7 @@ mod tests {
     #[test]
     fn schema_migrations_ddl_defines_required_columns() {
         for column in ["version", "id", "applied_at"] {
-            assert!(
-                SCHEMA_MIGRATIONS_DDL.contains(column),
-                "schema_migrations DDL must define column {column}"
-            );
+            assert!(SCHEMA_MIGRATIONS_DDL.contains(column), "schema_migrations DDL must define column {column}");
         }
     }
 
@@ -370,9 +820,12 @@ mod tests {
     #[test]
     fn default_registry_is_valid() {
         validate_registry(MIGRATIONS).unwrap();
-        assert_eq!(MIGRATIONS.len(), 3);
+        assert_eq!(MIGRATIONS.last().unwrap().version as usize, MIGRATIONS.len(), "versions are 1..=n");
         assert_eq!(MIGRATIONS[0].version, 1);
         assert_eq!(MIGRATIONS[1].version, 2);
         assert_eq!(MIGRATIONS[2].version, 3);
+        assert_eq!(MIGRATIONS[3].version, 4);
+        assert_eq!(MIGRATIONS[4].version, 5);
+        assert_eq!(MIGRATIONS[5].version, 6);
     }
 }

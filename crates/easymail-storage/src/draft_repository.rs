@@ -4,7 +4,7 @@
 //! recipients, subject, body, attachment metadata, and threading headers.
 
 use easymail_core::{CoreError, CoreResult, ErrorCode};
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -12,8 +12,8 @@ pub struct DraftRecord {
     pub id: String,
     pub account_id: String,
     pub revision: u32,
-    pub to_addresses: String, // JSON array string
-    pub cc_addresses: String, // JSON array string
+    pub to_addresses: String,  // JSON array string
+    pub cc_addresses: String,  // JSON array string
     pub bcc_addresses: String, // JSON array string
     pub subject: String,
     pub body_plain: String,
@@ -76,9 +76,9 @@ impl<'a> DraftRepository<'a> {
             .query(params![draft_id])
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "draft.query_failed"))?;
 
-        if let Some(row) = rows.next().map_err(|_| {
-            CoreError::new_code(ErrorCode::StorageCorrupt, "draft.read_failed")
-        })? {
+        if let Some(row) =
+            rows.next().map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "draft.read_failed"))?
+        {
             let db_revision: u32 = row.get(2).unwrap();
             let content_str: String = row.get(3).unwrap_or_default();
             if let Ok(mut rec) = serde_json::from_str::<DraftRecord>(&content_str) {
@@ -108,18 +108,28 @@ impl<'a> DraftRepository<'a> {
         }
     }
 
-    /// List all drafts for a given account.
+    /// List all drafts for a given account, newest first.
     pub fn list_by_account(&self, account_id: &str) -> CoreResult<Vec<DraftRecord>> {
+        self.list_where("WHERE account_id = ?1", &[&account_id])
+    }
+
+    /// List the drafts of every account, newest first (drafts folder view, §12).
+    pub fn list_all(&self) -> CoreResult<Vec<DraftRecord>> {
+        self.list_where("", &[])
+    }
+
+    fn list_where(&self, filter: &str, args: &[&dyn rusqlite::ToSql]) -> CoreResult<Vec<DraftRecord>> {
+        let sql = format!(
+            "SELECT id, account_id, revision, content, autosave_at, remote_sync_state, updated_at
+             FROM drafts {filter} ORDER BY updated_at DESC;"
+        );
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT id, account_id, revision, content, autosave_at, remote_sync_state, updated_at
-                 FROM drafts WHERE account_id = ?1 ORDER BY updated_at DESC;",
-            )
+            .prepare(&sql)
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "draft.query_failed"))?;
 
         let rows = stmt
-            .query_map(params![account_id], |row| {
+            .query_map(args, |row| {
                 let id: String = row.get(0)?;
                 let account_id: String = row.get(1)?;
                 let revision: u32 = row.get(2)?;

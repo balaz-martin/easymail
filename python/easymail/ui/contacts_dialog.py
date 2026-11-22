@@ -4,6 +4,7 @@ Accessible list of contacts, search filter, add contact, edit, favorite toggle, 
 """
 
 import json
+import uuid
 from typing import Any, Dict, List, Optional
 import wx
 
@@ -93,7 +94,7 @@ class ContactsDialog(wx.Dialog):
         panel.SetSizer(sizer)
 
     def _load_contacts(self) -> None:
-        """Load contacts from core or mock storage."""
+        """Load contacts from the encrypted address book."""
         self.contacts = []
         if self.core:
             try:
@@ -184,21 +185,16 @@ class ContactsDialog(wx.Dialog):
                     name_dlg.Destroy()
 
                 new_contact = {
-                    "id": f"c-{len(self.contacts) + 1}",
+                    "id": str(uuid.uuid4()),
                     "email_address": email,
                     "display_name": name or email,
                     "is_favorite": False,
                     "source": "manual",
                 }
 
-                if self.core:
-                    try:
-                        self.core.execute("contact.create", json.dumps(new_contact))
-                    except Exception:
-                        pass
-
-                self.contacts.append(new_contact)
-                self._populate_list(self.contacts)
+                if not self._store("contact.create", new_contact, "Kontakt se nepodařilo uložit."):
+                    return
+                self._load_contacts()
         finally:
             dlg.Destroy()
 
@@ -214,23 +210,30 @@ class ContactsDialog(wx.Dialog):
             wx.YES_NO | wx.ICON_QUESTION,
             self,
         )
-        if confirm == wx.YES:
-            if self.core:
-                try:
-                    self.core.execute("contact.delete", json.dumps({"id": contact.get("id")}))
-                except Exception:
-                    pass
-            self.contacts.pop(idx)
-            self._populate_list(self.contacts)
+        if confirm == wx.YES and self._store("contact.delete", {"id": contact.get("id")}, "Kontakt se nepodařilo smazat."):
+            self._load_contacts()
 
     def on_toggle_favorite(self, _event: wx.CommandEvent) -> None:
         idx = self.list_ctrl.GetFirstSelected()
         if idx != wx.NOT_FOUND and idx < len(self.contacts):
-            c = self.contacts[idx]
+            c = dict(self.contacts[idx])
             c["is_favorite"] = not c.get("is_favorite", False)
-            if self.core:
-                try:
-                    self.core.execute("contact.create", json.dumps(c))
-                except Exception:
-                    pass
-            self._populate_list(self.contacts)
+            if self._store("contact.create", c, "Změnu oblíbeného kontaktu se nepodařilo uložit."):
+                self._load_contacts()
+                for i, item in enumerate(self.contacts):
+                    if item.get("email_address") == c.get("email_address"):
+                        self.list_ctrl.Select(i)
+                        self.list_ctrl.Focus(i)
+
+    def _store(self, command: str, params: Dict[str, Any], failure: str) -> bool:
+        """Write to the encrypted address book; the list changes only after it succeeded."""
+        if not self.core:
+            wx.MessageBox("Adresář není dostupný: jádro aplikace neběží.", "Kontakty", wx.OK | wx.ICON_ERROR, self)
+            return False
+        try:
+            self.core.execute(command, json.dumps(params))
+            return True
+        except Exception as e:
+            wx.MessageBox(f"{failure}\n{getattr(e, 'code', '')} {getattr(e, 'message_key', e)}", "Kontakty",
+                          wx.OK | wx.ICON_ERROR, self)
+            return False

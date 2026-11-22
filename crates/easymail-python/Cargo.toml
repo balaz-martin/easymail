@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "easymail-python"
 version.workspace = true
 edition.workspace = true
@@ -13,13 +13,20 @@ easymail-core = { path = "../easymail-core" }
 easymail-crypto = { path = "../easymail-crypto" }
 easymail-storage = { path = "../easymail-storage" }
 chrono = { version = "0.4" }
-pyo3 = { version = "0.22", features = ["extension-module"] }
+pyo3 = { version = "0.29.3", features = ["extension-module"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 
-# Poznámka: pro sestavení je potřeba nainstalovat maturin a Python 3.12 dev headers.
-# `maturin develop` nebo `maturin build` provede kompilaci rozšíření.
+# PoznĂˇmka: pro sestavenĂ­ je potĹ™eba nainstalovat maturin a Python 3.12 dev headers.
+# `maturin develop` nebo `maturin build` provede kompilaci rozĹˇĂ­Ĺ™enĂ­.
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true
+
+[features]
+# Test-only, as in easymail-core: trust the local test CA for the tests against GreenMail.
+integration-tests = ["easymail-core/integration-tests"]

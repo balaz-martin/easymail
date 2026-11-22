@@ -1,7 +1,6 @@
 """Unit tests for Composer, Draft management, Reply/Forward and Attachments (§9.4, §12, §14)."""
 
 import json
-from unittest.mock import MagicMock
 import pytest
 import wx
 

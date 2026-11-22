@@ -25,10 +25,16 @@ import json
 import os
 import re
 import threading
+import uuid
 from typing import Any, Dict, List, Optional
 import wx
 
 from easymail.actions.registry import ActionRegistry, get_default_registry
+
+# Draft autosave after this much inactivity (§12, §28).
+AUTOSAVE_INACTIVITY_MS = 30_000
+# Default undo-send delay in seconds (§7.2, §28).
+DEFAULT_SEND_DELAY_SECONDS = 5
 
 
 def extract_email_address(raw_str: str) -> str:
@@ -87,7 +93,7 @@ ATTACHMENT_KEYWORDS = [
 
 
 class MessageComposerWindow(wx.Frame):
-    """Accessible message composer window for EasyMail 3.0."""
+    """Accessible message composer window for EasyMail."""
 
     def __init__(
         self,
@@ -97,6 +103,7 @@ class MessageComposerWindow(wx.Frame):
         accounts: Optional[List[Dict[str, Any]]] = None,
         initial_draft: Optional[Dict[str, Any]] = None,
         title: str = "Nová zpráva",
+        settings: Optional[Any] = None,
     ):
         super().__init__(
             parent,
@@ -109,6 +116,14 @@ class MessageComposerWindow(wx.Frame):
         self.accounts = accounts or []
         self.draft_id: Optional[str] = None
         self.revision: int = 1
+        # Settings (§27.4); without them the §28 defaults apply.
+        get = (lambda k, d: settings.get(k)) if settings is not None else (lambda k, d: d)
+        self.send_delay_seconds: int = int(get("composer.send_delay", DEFAULT_SEND_DELAY_SECONDS))
+        self.autosave_ms: int = int(get("composer.autosave_seconds", AUTOSAVE_INACTIVITY_MS // 1000)) * 1000
+        self.attachment_reminder: bool = bool(get("composer.attachment_reminder", True))
+        self.signatures: Dict[str, str] = dict(get("composer.signatures", {}) or {})
+        self.default_account_id: str = str(get("composer.default_account", "") or "")
+        self._signature_block: Optional[str] = None
         self.is_dirty: bool = False
         self.in_reply_to: Optional[str] = None
         self.references: Optional[str] = None
@@ -122,8 +137,13 @@ class MessageComposerWindow(wx.Frame):
         self._setup_shortcuts()
         self._setup_autosave_timer()
 
+        self._select_default_account(initial_draft)
         if initial_draft:
             self._load_draft_data(initial_draft)
+        if not (initial_draft and initial_draft.get("id")):
+            # New message, reply or forward; a reopened draft already has its signature.
+            self._insert_signature(at_end=not (initial_draft and initial_draft.get("body")))
+            self.is_dirty = False
 
         self.Bind(wx.EVT_CLOSE, self.on_close)
         self.CentreOnParent()
@@ -315,13 +335,21 @@ class MessageComposerWindow(wx.Frame):
         )
 
     def _setup_autosave_timer(self) -> None:
-        """Autosave timer (30 seconds of inactivity per §12 and §28)."""
+        """Autosave after 30 seconds of inactivity (§12, §28).
+
+        One-shot timer restarted by every edit (debounce), so an idle editor
+        does not save repeatedly and typing never saves mid-word.
+        """
         self.autosave_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self._on_autosave_timer, self.autosave_timer)
-        self.autosave_timer.Start(30_000)
+
+    def _mark_dirty(self) -> None:
+        self.is_dirty = True
+        if hasattr(self, "autosave_timer"):
+            self.autosave_timer.StartOnce(self.autosave_ms)
 
     def _on_to_text_changed(self, event: wx.CommandEvent) -> None:
-        self.is_dirty = True
+        self._mark_dirty()
         val = self.txt_to.GetValue().strip()
         last_token = val.split(",")[-1].strip().lower()
 
@@ -337,7 +365,7 @@ class MessageComposerWindow(wx.Frame):
         event.Skip()
 
     def _on_field_changed(self, event: wx.CommandEvent) -> None:
-        self.is_dirty = True
+        self._mark_dirty()
         event.Skip()
 
     def _on_autosave_timer(self, _event: wx.TimerEvent) -> None:
@@ -488,7 +516,56 @@ class MessageComposerWindow(wx.Frame):
             self._refresh_attachments_ui()
 
         self.is_dirty = False
+        if self.autosave_timer.IsRunning():
+            self.autosave_timer.Stop()
         self.lbl_status.SetLabel("Koncept načten.")
+
+    # --- signatures (§12) --------------------------------------------------------
+
+    def _select_default_account(self, draft: Optional[Dict[str, Any]]) -> None:
+        wanted = str((draft or {}).get("account_id") or self.default_account_id or "")
+        for i, a in enumerate(self.accounts):
+            if str(a.get("id")) == wanted:
+                self.choice_account.SetSelection(i)
+                break
+        self.choice_account.Bind(wx.EVT_CHOICE, self._on_account_changed)
+
+    def signature_block(self) -> Optional[str]:
+        acct = self.get_selected_account()
+        text = self.signatures.get(str(acct.get("id"))) if acct else None
+        return f"-- \n{text.strip()}" if text and text.strip() else None
+
+    def _insert_signature(self, at_end: bool) -> None:
+        """New message: signature at the end; reply/forward: above the quoted text."""
+        block = self.signature_block()
+        self._signature_block = block
+        if not block:
+            return
+        body = self.txt_body.GetValue()
+        if at_end:
+            self.txt_body.ChangeValue((body.rstrip("\n") + "\n\n" if body.strip() else "\n\n") + block)
+            self.txt_body.SetInsertionPoint(0)
+        else:
+            self.txt_body.ChangeValue("\n\n" + block + "\n" + body.lstrip("\n"))
+            self.txt_body.SetInsertionPoint(0)
+
+    def _on_account_changed(self, event: wx.CommandEvent) -> None:
+        """Switching accounts swaps the signature; it is never duplicated (§12)."""
+        new_block = self.signature_block()
+        body = self.txt_body.GetValue()
+        old = self._signature_block
+        if old and old in body:
+            body = body.replace(old, new_block or "", 1)
+            if not new_block:
+                body = body.rstrip() + "\n"
+            self.txt_body.ChangeValue(body)
+            self._signature_block = new_block
+        elif not old and new_block:
+            self.txt_body.ChangeValue(body.rstrip("\n") + "\n\n" + new_block)
+            self._signature_block = new_block
+        # An edited signature is left alone rather than duplicated.
+        self._mark_dirty()
+        event.Skip()
 
     def get_selected_account(self) -> Optional[Dict[str, Any]]:
         idx = self.choice_account.GetSelection()
@@ -496,9 +573,26 @@ class MessageComposerWindow(wx.Frame):
             return self.accounts[idx]
         return None
 
-    def save_draft(self, manual: bool = False) -> None:
+    def _report_draft_not_saved(self, message: str, manual: bool) -> bool:
+        self.lbl_status.SetLabel(message)
+        if manual:
+            wx.MessageBox(message, "Chyba uložení", wx.OK | wx.ICON_ERROR, self)
+        return False
+
+    def save_draft(self, manual: bool = False) -> bool:
+        """Store the draft in the encrypted database; return whether it was saved.
+
+        The draft id is fixed on the first save, so later manual saves and
+        autosaves update that draft instead of creating copies (§12).
+        """
+        if not self.core:
+            return self._report_draft_not_saved("Koncept nelze uložit: jádro aplikace neběží.", manual)
         acct = self.get_selected_account()
-        acct_id = acct.get("id", "acc-default") if acct else "acc-default"
+        if not acct or not acct.get("id"):
+            return self._report_draft_not_saved("Koncept nelze uložit: nejdříve přidejte e-mailový účet.", manual)
+        acct_id = acct["id"]
+        if not self.draft_id:
+            self.draft_id = str(uuid.uuid4())
 
         to_addrs = extract_email_addresses(self.txt_to.GetValue())
         cc_addrs = extract_email_addresses(self.txt_cc.GetValue())
@@ -519,39 +613,21 @@ class MessageComposerWindow(wx.Frame):
             "references": self.references,
         }
 
-        if self.core:
-            try:
-                self.core.execute("composer.save_draft", json.dumps(params))
-                self.is_dirty = False
-                msg = "Koncept byl úspěšně uložen." if manual else "Koncept byl automaticky uložen."
-                self.lbl_status.SetLabel(msg)
-                if manual:
-                    wx.MessageBox(
-                        "Koncept byl úspěšně uložen.",
-                        "Uložení konceptu",
-                        wx.OK | wx.ICON_INFORMATION,
-                        self,
-                    )
-            except Exception as e:
-                self.lbl_status.SetLabel(f"Chyba při ukládání konceptu: {e}")
-                if manual:
-                    wx.MessageBox(
-                        f"Chyba při ukládání konceptu:\n{e}",
-                        "Chyba uložení",
-                        wx.OK | wx.ICON_ERROR,
-                        self,
-                    )
-        else:
-            self.is_dirty = False
-            msg = "Koncept byl úspěšně uložen (lokálně)." if manual else "Koncept automaticky uložen (lokálně)."
-            self.lbl_status.SetLabel(msg)
-            if manual:
-                wx.MessageBox(
-                    "Koncept byl úspěšně uložen.",
-                    "Uložení konceptu",
-                    wx.OK | wx.ICON_INFORMATION,
-                    self,
-                )
+        try:
+            # The backend writes the draft to the encrypted database before
+            # returning, so success here means it is stored on disk.
+            self.core.execute("composer.save_draft", json.dumps(params))
+        except Exception as e:
+            return self._report_draft_not_saved(f"Chyba při ukládání konceptu: {e}", manual)
+
+        self.is_dirty = False
+        if self.autosave_timer.IsRunning():
+            self.autosave_timer.Stop()
+        msg = "Koncept byl uložen." if manual else "Koncept byl automaticky uložen."
+        self.lbl_status.SetLabel(msg)
+        if manual:
+            wx.MessageBox(msg, "Uložení konceptu", wx.OK | wx.ICON_INFORMATION, self)
+        return True
 
     def on_send(self, _event: Optional[wx.CommandEvent]) -> None:
         to_raw = self.txt_to.GetValue().strip()
@@ -590,7 +666,7 @@ class MessageComposerWindow(wx.Frame):
                 self.txt_subject.SetFocus()
                 return
 
-        if not self.attachments:
+        if not self.attachments and self.attachment_reminder:
             body_lower = body.lower()
             subject_lower = subject.lower()
             combined = f"{subject_lower} {body_lower}"
@@ -606,85 +682,68 @@ class MessageComposerWindow(wx.Frame):
                     self.on_attach_file(None)
                     return
 
-        acct = self.get_selected_account()
-        acct_id = acct.get("id", "acc-default") if acct else "acc-default"
-        sender_addr = acct.get("email_address", "me@example.cz") if acct else "me@example.cz"
+        # The draft is stored first: it is the user's copy until the server
+        # confirms the message (it is removed only when the message is SENT),
+        # so a cancelled, failed or ambiguous send never loses the text.
+        if not self.save_draft(manual=False):
+            wx.MessageBox(
+                f"Zprávu nelze zařadit k odeslání.\n{self.lbl_status.GetLabel()}",
+                "Zpráva nebyla odeslána",
+                wx.OK | wx.ICON_ERROR,
+                self,
+            )
+            return
 
-        attachment_paths = [
-            att["file_path"] for att in self.attachments if att.get("file_path") and os.path.exists(att.get("file_path"))
-        ]
+        acct = self.get_selected_account() or {}
+        enqueue_params = {
+            "account_id": acct.get("id"),
+            "draft_id": self.draft_id,
+            "to": to_addrs,
+            "cc": cc_addrs,
+            "bcc": bcc_addrs,
+            "subject": subject,
+            "body": body,
+            "in_reply_to": self.in_reply_to,
+            "references": self.references,
+            "attachments": self.attachments,
+            "send_delay_seconds": self.send_delay_seconds,
+        }
 
         self.btn_send.Disable()
-        self.lbl_status.SetLabel("Odesílám zprávu přes SMTP...")
+        self.lbl_status.SetLabel("Ukládám zprávu do fronty k odeslání…")
 
-        def _send_worker() -> None:
-            if self.core and hasattr(self.core, "send_composed_message"):
-                try:
-                    res = self.core.send_composed_message(
-                        acct_id,
-                        to_addrs,
-                        cc_addrs,
-                        bcc_addrs,
-                        subject,
-                        body,
-                        attachment_paths,
-                    )
-                    wx.CallAfter(self._on_send_success, res)
-                except Exception as ex:
-                    wx.CallAfter(self._on_send_error, str(ex))
-            elif self.core:
-                enqueue_params = {
-                    "account_id": acct_id,
-                    "sender": sender_addr,
-                    "to": to_addrs,
-                    "cc": cc_addrs,
-                    "bcc": bcc_addrs,
-                    "subject": subject,
-                    "body": body,
-                    "in_reply_to": self.in_reply_to,
-                    "references": self.references,
-                    "attachments": self.attachments,
-                    "send_delay_seconds": 5,
-                }
-                try:
-                    self.core.execute("outbox.enqueue", json.dumps(enqueue_params))
-                    wx.CallAfter(self._on_send_success, "Zpráva byla úspěšně odeslána.")
-                except Exception as ex:
-                    wx.CallAfter(self._on_send_error, str(ex))
-            else:
-                wx.CallAfter(self._on_send_success, "Zpráva byla odeslána (offline simulace).")
-
-        t = threading.Thread(target=_send_worker, daemon=True)
-        t.start()
-
-    def _on_send_success(self, message: str) -> None:
-        self.is_dirty = False
-        if hasattr(self, "autosave_timer") and self.autosave_timer.IsRunning():
-            self.autosave_timer.Stop()
-
-        if self.draft_id and self.core:
+        def _enqueue_worker() -> None:
+            # Reads attachments and writes the encrypted database: off the GUI thread.
             try:
-                self.core.execute(
-                    "composer.delete_draft",
-                    json.dumps({"draft_id": self.draft_id}),
-                )
-            except Exception:
-                pass
+                result = json.loads(self.core.enqueue_outbox(json.dumps(enqueue_params)))
+            except Exception as ex:
+                wx.CallAfter(self._on_send_error, str(ex))
+                return
+            wx.CallAfter(self._on_enqueued, result, subject)
 
-        wx.MessageBox(
-            message or "Zpráva byla úspěšně odeslána.",
-            "Zpráva odeslána",
-            wx.OK | wx.ICON_INFORMATION,
-            self,
-        )
+        threading.Thread(target=_enqueue_worker, daemon=True).start()
+
+    def _on_enqueued(self, result: Dict[str, Any], subject: str) -> None:
+        """The message is safely in the outbox; hand over to the main window."""
+        self.is_dirty = False
+        if self.autosave_timer.IsRunning():
+            self.autosave_timer.Stop()
+        parent = self.GetParent()
+        if parent is not None and hasattr(parent, "on_message_enqueued"):
+            parent.on_message_enqueued(
+                str(result.get("outbox_id") or ""),
+                subject,
+                int(result.get("send_delay_seconds") or 0),
+            )
         self.Destroy()
 
     def _on_send_error(self, err_msg: str) -> None:
         self.btn_send.Enable()
-        self.lbl_status.SetLabel(f"Chyba při odesílání: {err_msg}")
+        self.lbl_status.SetLabel(f"Zpráva nebyla zařazena k odeslání: {err_msg}")
         wx.MessageBox(
-            f"Zprávu se nepodařilo odeslat:\n{err_msg}",
-            "Chyba při odesílání zprávy",
+            "Zprávu se nepodařilo zařadit k odeslání; nic nebylo odesláno.\n"
+            f"Koncept zůstává uložen.\n\n{err_msg}",
+            "Zpráva nebyla odeslána",
             wx.OK | wx.ICON_ERROR,
             self,
         )
@@ -702,7 +761,10 @@ class MessageComposerWindow(wx.Frame):
             dlg.Destroy()
 
             if res == wx.ID_YES:
-                self.save_draft(manual=True)
+                if not self.save_draft(manual=True):
+                    # Keep the editor open rather than lose the text (§12).
+                    event.Veto()
+                    return
             elif res == wx.ID_CANCEL:
                 event.Veto()
                 return

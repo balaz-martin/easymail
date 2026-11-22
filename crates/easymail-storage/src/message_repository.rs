@@ -4,7 +4,7 @@
 //! The persistent remote message identifier is at least `(account_id, folder_id, uidvalidity, uid)`.
 
 use easymail_core::{CoreError, CoreResult, ErrorCode};
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +53,7 @@ impl<'a> MessageRepository<'a> {
                     body_cache_state, created_at, updated_at
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                 ON CONFLICT(account_id, folder_id, uidvalidity, uid) DO UPDATE SET
+                    message_id = COALESCE(excluded.message_id, messages.message_id),
                     flags = excluded.flags,
                     size = excluded.size,
                     envelope = excluded.envelope,
@@ -94,7 +95,7 @@ impl<'a> MessageRepository<'a> {
         let updated = self
             .conn
             .execute(
-                "UPDATE messages SET flags = ?1, updated_at = ?2 WHERE id = ?3 OR uid = ?3;",
+                "UPDATE messages SET flags = ?1, updated_at = ?2 WHERE id = ?3;",
                 params![flags_json, chrono::Utc::now().to_rfc3339(), message_id],
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.update_flags_failed"))?;
@@ -110,7 +111,7 @@ impl<'a> MessageRepository<'a> {
         let updated = self
             .conn
             .execute(
-                "UPDATE messages SET folder_id = ?1, updated_at = ?2 WHERE id = ?3 OR uid = ?3;",
+                "UPDATE messages SET folder_id = ?1, updated_at = ?2 WHERE id = ?3;",
                 params![target_folder_id, chrono::Utc::now().to_rfc3339(), message_id],
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.move_failed"))?;
@@ -123,13 +124,11 @@ impl<'a> MessageRepository<'a> {
 
     /// Permanently delete message from local database cache (§4.3).
     pub fn delete_permanent(&self, message_id: &str) -> CoreResult<()> {
-        let _ = self
-            .conn
-            .execute("DELETE FROM message_bodies WHERE message_id = ?1;", params![message_id]);
+        let _ = self.conn.execute("DELETE FROM message_bodies WHERE message_id = ?1;", params![message_id]);
 
         let deleted = self
             .conn
-            .execute("DELETE FROM messages WHERE id = ?1 OR uid = ?1;", params![message_id])
+            .execute("DELETE FROM messages WHERE id = ?1;", params![message_id])
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.delete_failed"))?;
 
         if deleted == 0 {
@@ -140,12 +139,10 @@ impl<'a> MessageRepository<'a> {
 
     /// Delete all messages in a folder (Empty Trash §26.5).
     pub fn delete_all_in_folder(&self, folder_id: &str) -> CoreResult<usize> {
-        let _ = self
-            .conn
-            .execute(
-                "DELETE FROM message_bodies WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1);",
-                params![folder_id],
-            );
+        let _ = self.conn.execute(
+            "DELETE FROM message_bodies WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1);",
+            params![folder_id],
+        );
 
         let deleted = self
             .conn
@@ -201,9 +198,9 @@ impl<'a> MessageRepository<'a> {
             .query(params![message_id])
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.body_query_failed"))?;
 
-        if let Some(row) = rows.next().map_err(|_| {
-            CoreError::new_code(ErrorCode::StorageCorrupt, "message.body_read_failed")
-        })? {
+        if let Some(row) =
+            rows.next().map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.body_read_failed"))?
+        {
             let text: Option<String> = row.get(1).unwrap_or(None);
             if let Some(ref t) = text {
                 if t.trim().is_empty() {
@@ -234,7 +231,7 @@ impl<'a> MessageRepository<'a> {
                 "SELECT id, account_id, folder_id, uidvalidity, uid,
                         message_id, envelope, date, size, flags,
                         body_cache_state, created_at, updated_at
-                 FROM messages WHERE id = ?1 OR uid = ?1;",
+                 FROM messages WHERE id = ?1;",
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
 
@@ -242,9 +239,9 @@ impl<'a> MessageRepository<'a> {
             .query(params![message_id])
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
 
-        if let Some(row) = rows.next().map_err(|_| {
-            CoreError::new_code(ErrorCode::StorageCorrupt, "message.read_failed")
-        })? {
+        if let Some(row) =
+            rows.next().map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.read_failed"))?
+        {
             Ok(Some(MessageRecord {
                 id: row.get(0).unwrap(),
                 account_id: row.get(1).unwrap(),
@@ -279,8 +276,9 @@ impl<'a> MessageRepository<'a> {
     pub fn get_all_uids(&self, account_id: &str, folder_id: &str) -> CoreResult<Vec<u32>> {
         let is_inbox = Self::is_inbox_folder(folder_id);
         let query = if is_inbox {
+            // `?2 = ?2` keeps the bound parameter count at two (see list_by_folder).
             "SELECT uid FROM messages
-             WHERE (account_id = ?1 OR ?1 = '')
+             WHERE (account_id = ?1 OR ?1 = '') AND ?2 = ?2
                AND (UPPER(folder_id) = 'INBOX' OR UPPER(folder_id) LIKE '%:INBOX' OR folder_id = 'Doručená pošta')
              ORDER BY uid DESC;"
         } else {
@@ -299,12 +297,89 @@ impl<'a> MessageRepository<'a> {
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
 
         let mut uids = Vec::new();
-        for u in rows {
-            if let Ok(uid) = u {
-                uids.push(uid);
-            }
+        for uid in rows.flatten() {
+            uids.push(uid);
         }
         Ok(uids)
+    }
+
+    /// SQL condition selecting one account's folder (INBOX ids are normalised).
+    fn folder_condition(folder_id: &str) -> &'static str {
+        if Self::is_inbox_folder(folder_id) {
+            // `?2 = ?2` keeps the parameter count identical for both variants.
+            // The inbox folders come from the small `folders` table, so the
+            // `(account_id, folder_id, ...)` index serves the query; a LIKE on
+            // `messages.folder_id` scanned the whole table on every sync batch.
+            "account_id = ?1 AND ?2 = ?2 AND folder_id IN (SELECT f.id FROM folders f WHERE f.account_id = ?1
+                AND (UPPER(f.id) = 'INBOX' OR UPPER(f.id) LIKE '%:INBOX' OR f.id = 'Doručená pošta'))"
+        } else {
+            "account_id = ?1 AND folder_id = ?2"
+        }
+    }
+
+    /// Incremental-sync state of one account's folder (§4.2): the UIDVALIDITY of
+    /// the most recently stored headers and the UIDs stored under it.
+    /// `None` when nothing is stored yet.
+    pub fn known_folder_state(&self, account_id: &str, folder_id: &str) -> CoreResult<Option<(u32, Vec<u32>)>> {
+        let cond = Self::folder_condition(folder_id);
+        let latest: Option<u32> = self
+            .conn
+            .query_row(
+                &format!("SELECT uidvalidity FROM messages WHERE {cond} ORDER BY updated_at DESC LIMIT 1;"),
+                params![account_id, folder_id],
+                |row| row.get(0),
+            )
+            .ok();
+        let Some(uidvalidity) = latest else {
+            return Ok(None);
+        };
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT uid FROM messages WHERE {cond} AND uidvalidity = ?3;"))
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+        let uids = stmt
+            .query_map(params![account_id, folder_id, uidvalidity], |row| row.get::<_, u32>(0))
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?
+            .flatten()
+            .collect();
+        Ok(Some((uidvalidity, uids)))
+    }
+
+    /// After a UIDVALIDITY change the cached headers of that folder describe other
+    /// messages; remove only those cached server headers (and their cached bodies).
+    /// Local-only data (drafts, outbox) is untouched (§4.2).
+    pub fn delete_stale_uidvalidity(&self, account_id: &str, folder_id: &str, uidvalidity: u32) -> CoreResult<usize> {
+        let cond = Self::folder_condition(folder_id);
+        let _ = self.conn.execute(
+            &format!(
+                "DELETE FROM message_bodies WHERE message_id IN
+                     (SELECT id FROM messages WHERE {cond} AND (uidvalidity < ?3 OR uidvalidity > ?3));"
+            ),
+            params![account_id, folder_id, uidvalidity],
+        );
+        self.conn
+            .execute(
+                // Two index ranges instead of `<>`: no scan when nothing is stale.
+                &format!("DELETE FROM messages WHERE {cond} AND (uidvalidity < ?3 OR uidvalidity > ?3);"),
+                params![account_id, folder_id, uidvalidity],
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.delete_failed"))
+    }
+
+    /// Folder of the most recently stored message whose id starts with `prefix`
+    /// (e.g. `acc:x:SENT:`), or `None`.
+    pub fn folder_of_id_prefix(&self, account_id: &str, prefix: &str) -> Option<String> {
+        // Escape LIKE wildcards in the prefix (account ids may contain `_`).
+        let escaped = prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let pattern = format!("{escaped}%");
+        self.conn
+            .query_row(
+                "SELECT folder_id FROM messages WHERE account_id = ?1 AND id LIKE ?2 ESCAPE '\\'
+                 ORDER BY updated_at DESC LIMIT 1;",
+                params![account_id, pattern],
+                |row| row.get(0),
+            )
+            .ok()
     }
 
     /// List all existing UIDs in a folder to detect missing messages for progressive sync.
@@ -315,33 +390,69 @@ impl<'a> MessageRepository<'a> {
 
     /// List messages in a folder ordered by date and UID descending without truncation.
     /// Normalizes inbox identifiers so that "INBOX", "Doručená pošta", etc. find all messages.
+    /// UIDs of stored messages synced before Content-Type and threading
+    /// headers were recorded (their envelope has no `content_type`).
+    pub fn uids_missing_header_fields(&self, account_id: &str, folder_id: &str, limit: usize) -> CoreResult<Vec<u32>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT uid FROM messages WHERE account_id = ?1 AND folder_id = ?2
+                   AND (NOT json_valid(envelope) OR json_extract(envelope, '$.content_type') IS NULL)
+                 ORDER BY uid DESC LIMIT ?3;",
+            )
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+        let rows = stmt
+            .query_map(params![account_id, folder_id, limit as i64], |r| r.get::<_, u32>(0))
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Messages of a folder, newest UID first (`limit` 0: all). An inbox id
+    /// (`INBOX`, `{account}:INBOX`, ...) means the unified inbox of every account.
+    ///
+    /// Every query is `folder_id = ?` on the `(folder_id, uid DESC)` index and
+    /// stops after `limit` rows, so the first page of a folder with 100,000
+    /// messages costs the same as of a small one (§10.5). The unified inbox
+    /// reads one page per inbox and merges them.
     pub fn list_by_folder(&self, folder_id: &str, limit: usize) -> CoreResult<Vec<MessageRecord>> {
+        if !Self::is_inbox_folder(folder_id) {
+            return self.list_one_folder(folder_id, limit);
+        }
+        let inboxes: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id FROM folders
+                     WHERE UPPER(id) = 'INBOX' OR UPPER(id) LIKE '%:INBOX' OR id = 'Doručená pošta';",
+                )
+                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
+            rows.filter_map(Result::ok).collect()
+        };
         let mut list = Vec::new();
-        let is_inbox = Self::is_inbox_folder(folder_id);
+        for inbox in &inboxes {
+            list.extend(self.list_one_folder(inbox, limit)?);
+        }
+        if inboxes.len() > 1 {
+            list.sort_by(|a, b| b.uid.cmp(&a.uid).then_with(|| b.date.cmp(&a.date)));
+            if limit > 0 {
+                list.truncate(limit);
+            }
+        }
+        Ok(list)
+    }
 
-        let where_clause = if is_inbox {
-            "(UPPER(folder_id) = 'INBOX' OR UPPER(folder_id) LIKE '%:INBOX' OR folder_id = 'Doručená pošta')"
-        } else {
-            "folder_id = ?1"
-        };
-
-        let query = if limit == 0 {
-            format!(
-                "SELECT id, account_id, folder_id, uidvalidity, uid,
-                        message_id, envelope, date, size, flags,
-                        body_cache_state, created_at, updated_at
-                 FROM messages WHERE {} ORDER BY uid DESC, date DESC;",
-                where_clause
-            )
-        } else {
-            format!(
-                "SELECT id, account_id, folder_id, uidvalidity, uid,
-                        message_id, envelope, date, size, flags,
-                        body_cache_state, created_at, updated_at
-                 FROM messages WHERE {} ORDER BY uid DESC, date DESC LIMIT {};",
-                where_clause, limit
-            )
-        };
+    fn list_one_folder(&self, folder_id: &str, limit: usize) -> CoreResult<Vec<MessageRecord>> {
+        let mut list = Vec::new();
+        let limit_sql = if limit == 0 { String::new() } else { format!(" LIMIT {limit}") };
+        let query = format!(
+            "SELECT id, account_id, folder_id, uidvalidity, uid,
+                    message_id, envelope, date, size, flags,
+                    body_cache_state, created_at, updated_at
+             FROM messages WHERE folder_id = ?1 ORDER BY uid DESC, date DESC{limit_sql};"
+        );
 
         let mut stmt = self
             .conn
@@ -369,103 +480,8 @@ impl<'a> MessageRepository<'a> {
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
 
         for m in rows {
-            list.push(
-                m.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.read_failed"))?,
-            );
+            list.push(m.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.read_failed"))?);
         }
         Ok(list)
-    }
-
-    /// Filtered search over locally cached messages (§14).
-    pub fn search_filtered(
-        &self,
-        folder_id: Option<&str>,
-        term: &str,
-        only_unread: bool,
-        only_starred: bool,
-        limit: usize,
-    ) -> CoreResult<Vec<MessageRecord>> {
-        let pattern = format!("%{}%", term.trim());
-        let mut query = String::from(
-            "SELECT id, account_id, folder_id, uidvalidity, uid,
-                    message_id, envelope, date, size, flags,
-                    body_cache_state, created_at, updated_at
-             FROM messages WHERE 1=1",
-        );
-
-        if let Some(fid) = folder_id {
-            if Self::is_inbox_folder(fid) {
-                query.push_str(" AND (UPPER(folder_id) = 'INBOX' OR UPPER(folder_id) LIKE '%:INBOX' OR folder_id = 'Doručená pošta')");
-            } else {
-                query.push_str(" AND folder_id = ?1");
-            }
-        }
-        if !term.trim().is_empty() {
-            query.push_str(" AND (envelope LIKE ?2 OR date LIKE ?2)");
-        }
-        if only_unread {
-            query.push_str(" AND flags NOT LIKE '%\\Seen%'");
-        }
-        if only_starred {
-            query.push_str(" AND flags LIKE '%\\Flagged%'");
-        }
-        query.push_str(" ORDER BY uid DESC LIMIT ?3;");
-
-        let mut stmt = self
-            .conn
-            .prepare(&query)
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.search_failed"))?;
-
-        let fid_str = folder_id.unwrap_or("").to_string();
-        let rows = stmt
-            .query_map(params![fid_str, pattern, limit as i64], |row| {
-                Ok(MessageRecord {
-                    id: row.get(0)?,
-                    account_id: row.get(1)?,
-                    folder_id: row.get(2)?,
-                    uidvalidity: row.get(3)?,
-                    uid: row.get(4)?,
-                    message_id: row.get(5)?,
-                    envelope: row.get(6)?,
-                    date: row.get(7)?,
-                    size: row.get(8)?,
-                    flags: row.get(9)?,
-                    body_cache_state: row.get(10)?,
-                    created_at: row.get(11)?,
-                    updated_at: row.get(12)?,
-                })
-            })
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.search_failed"))?;
-
-        let mut list = Vec::new();
-        for m in rows {
-            list.push(
-                m.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.read_failed"))?,
-            );
-        }
-        Ok(list)
-    }
-
-    /// Full-text search over indexed messages using FTS5 (§14).
-    pub fn search_fts(&self, query_text: &str, limit: usize) -> CoreResult<Vec<String>> {
-        let clean_q = query_text.replace('"', "\"\"");
-        let match_expr = format!("\"{}\"*", clean_q);
-
-        let mut stmt = self
-            .conn
-            .prepare("SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?1 LIMIT ?2;")
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "fts5.query_failed"))?;
-
-        let rows = stmt
-            .query_map(params![match_expr, limit as i64], |row| row.get::<_, String>(0))
-            .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "fts5.query_failed"))?;
-
-        let mut ids = Vec::new();
-        for id in rows {
-            if let Ok(item) = id {
-                ids.push(item);
-            }
-        }
-        Ok(ids)
     }
 }

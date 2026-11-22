@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """Tests for Stage 4 & 5 Import/Export (EML, MBOX, VCF) and Link Security Phishing Check (§9.3, §15, §17)."""
 
-import json
-from unittest.mock import MagicMock
 import pytest
 import wx
 
@@ -12,10 +10,15 @@ from easymail.ui.link_security_dialog import SuspiciousLinkDialog
 
 @pytest.fixture(scope="module")
 def wx_app():
+    # Destroy the app this module created, like the other modules: queued
+    # CallAfter work of destroyed windows must not leak into later modules.
     app = wx.App.Get()
-    if app is None:
+    created = app is None
+    if created:
         app = wx.App()
     yield app
+    if created:
+        app.Destroy()
 
 
 def test_suspicious_link_dialog_accessible(wx_app):

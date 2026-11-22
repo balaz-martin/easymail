@@ -1,7 +1,7 @@
 //! Repository for accounts table per specification sections 4.1, 5 and 27.5.
 
 use easymail_core::{CoreError, CoreResult, ErrorCode};
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 /// Account entity per specification section 4.1.
@@ -139,9 +139,9 @@ impl<'a> AccountRepository<'a> {
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.query_failed"))?;
 
         match rows.next() {
-            Some(row) => row
-                .map(Some)
-                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.read_failed")),
+            Some(row) => {
+                row.map(Some).map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.read_failed"))
+            }
             None => Ok(None),
         }
     }
@@ -164,9 +164,7 @@ impl<'a> AccountRepository<'a> {
 
         let mut accounts = Vec::new();
         for acct in rows {
-            accounts.push(
-                acct.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.read_failed"))?,
-            );
+            accounts.push(acct.map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "account.read_failed"))?);
         }
         Ok(accounts)
     }
@@ -188,8 +186,8 @@ impl<'a> AccountRepository<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migrations::MIGRATIONS;
     use crate::Database;
+    use crate::migrations::MIGRATIONS;
     use easymail_crypto::generate_database_key;
 
     #[test]
