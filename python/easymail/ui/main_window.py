@@ -32,7 +32,19 @@ from easymail.ui.composer_window import (
 )
 from easymail.ui.event_log_dialog import EventLog, EventLogDialog
 from easymail.ui.import_export_dialog import ImportExportDialog
-from easymail.ui.main_actions import MainWindowActions, account_label, is_unread, message_timestamp
+from easymail.ui.main_actions import (
+    READ_TEXT,
+    UNREAD_TEXT,
+    MainWindowActions,
+    account_label,
+    is_starred,
+    is_unread,
+    message_timestamp,
+    read_state_from_flags,
+    set_read_state,
+    set_star_state,
+    take_flag_state,
+)
 from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
 from easymail.ui.move_dialog import MoveMessageDialog, folder_label
 from easymail.ui.reader_window import MessageReaderWindow, clean_display_text, clean_header_text
@@ -115,6 +127,26 @@ REMOTE_ERROR_TEXTS = {
     "message.invalid_uid": "Zpráva nemá na serveru platný identifikátor; nejdříve spusťte synchronizaci (F5).",
     "folder.unknown_mailbox": "Složka zprávy na serveru není známá; nejdříve spusťte synchronizaci (F5).",
 }
+
+
+def pending_flags_text(report: Dict[str, Any]) -> str:
+    """What happened to read/star changes made offline, once online again (§6.4)."""
+    applied, already = int(report.get("applied") or 0), int(report.get("already") or 0)
+    failed, remaining = int(report.get("failed") or 0), int(report.get("remaining") or 0)
+    conflicts = [c for c in report.get("conflicts") or [] if isinstance(c, dict)]
+    text = f"Na server bylo odesláno {applied} změn stavu zpráv provedených offline."
+    if already:
+        text += f" {already} změn už na serveru bylo (provedl je jiný program nebo zařízení)."
+    if conflicts:
+        subjects = ", ".join(f"„{c.get('subject') or 'bez předmětu'}“" for c in conflicts[:5])
+        more = f" a další ({len(conflicts) - 5})" if len(conflicts) > 5 else ""
+        text += (f" {len(conflicts)} zpráv mezitím jiný program nebo zařízení smazal či přesunul, "
+                 f"jejich změnu nelze provést: {subjects}{more}.")
+    if failed:
+        text += f" {failed} změn server nepřijal."
+    if remaining:
+        text += f" Čeká ještě {remaining} změn (bez připojení nebo přihlášení)."
+    return text
 
 
 def remote_error_text(error: Exception) -> str:
@@ -509,7 +541,10 @@ class VirtualMessageListCtrl(wx.ListCtrl):
             if column == 0:
                 # The star is also spelled out: state never by symbol alone (§11.1).
                 flagged = ", s hvězdičkou" if m.get("is_flagged") or m.get("flagged") else ""
-                status_txt = str(m.get("status", "Nová"))
+                if "is_read" in m and not (m.get("outbox") or m.get("draft")):
+                    status_txt = UNREAD_TEXT if is_unread(m) else READ_TEXT
+                else:
+                    status_txt = str(m.get("status", UNREAD_TEXT))
                 pending = ", čeká na připojení" if m.get("pending_flags") else ""
                 return f"{status_txt}{flagged}{pending}"
             elif column == 1:
@@ -579,6 +614,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         load_keybindings(core, self.registry)
         self.registry.safe_single_letter = bool(self.settings.get("accessibility.safe_single_letter"))
         self._sync_timer: Optional[wx.Timer] = None
+        self._mark_read_timer: Optional[wx.Timer] = None
+        self._mark_read_target: Optional[Dict[str, Any]] = None
         self.event_log = EventLog()
 
         self.accounts: List[Dict[str, Any]] = []
@@ -1536,9 +1573,9 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             self.SetStatusText(f"Pravidlo přesunulo zprávu {label}do jiné složky.", 0)
         elif msg is not None:
             if action == "mark_read":
-                msg["status"], msg["is_read"] = "Přečteno", True
+                set_read_state(msg, True)
             elif action == "star":
-                msg["is_flagged"] = True
+                set_star_state(msg, True)
             self.list_messages.Refresh()
             self.SetStatusText(f"Pravidlo upravilo zprávu {label.strip()}.", 0)
 
@@ -1630,16 +1667,13 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             return
 
         if event_type == "flags.pending_applied":
-            applied, failed = int(payload.get("applied") or 0), int(payload.get("failed") or 0)
-            text = f"Na server bylo odesláno {applied} změn stavu zpráv provedených offline."
-            if failed:
-                text += f" {failed} změn server nepřijal (zpráva už možná neexistuje)."
-            if payload.get("remaining"):
-                text += f" Čeká ještě {payload['remaining']} změn."
+            self.SetStatusText(pending_flags_text(payload if isinstance(payload, dict) else {}), 0)
             for m in self.all_messages:
                 m.pop("pending_flags", None)
             self.list_messages.Refresh()
-            self.SetStatusText(text, 0)
+            if (payload or {}).get("conflicts"):
+                # Not overwritten silently (§6.4): the user hears which messages.
+                self.announce(self.GetStatusBar().GetStatusText(0))
             return
 
         if event_type == "folders.renamed":
@@ -1660,7 +1694,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         if event_type == "rule.target_missing":
             names = ", ".join(f"„{r.get('name')}“" for r in payload.get("rules") or [] if isinstance(r, dict))
             self.SetStatusText(f"Pravidlo {names} se neprovedlo: jeho cílová složka už neexistuje. "
-                               "Zvolte novou v Nástroje, Pravidla a filtry.", 0)
+                               "Zvolte novou v nabídce Nástroje, Pravidla zpráv.", 0)
             return
 
         if event_type == "rule.applied":
@@ -1775,9 +1809,6 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                     m["body"] = text_body
                     m["attachments"] = attachments
                     m["body_loaded"] = True
-                    if m.get("status") != "Přečteno":
-                        m["status"] = "Přečteno"
-                        self.list_messages.RefreshItem(idx)
 
             idx = self.list_messages.GetFirstSelected()
             if 0 <= idx < len(self.messages):
@@ -1803,12 +1834,17 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
 
         elif event_type == "message.flags_changed":
             msg_id = payload.get("message_id")
-            is_read = payload.get("is_read", True)
             for idx, m in enumerate(self.messages):
                 if m.get("id") == msg_id or str(m.get("uid")) == str(msg_id):
-                    m["status"] = "Přečteno" if is_read else "Nová"
+                    if "is_read" in payload:
+                        set_read_state(m, bool(payload["is_read"]))
+                    if "is_flagged" in payload:
+                        set_star_state(m, bool(payload["is_flagged"]))
                     self.list_messages.RefreshItem(idx)
                     break
+
+        elif event_type == "messages.flags_updated":
+            self.on_server_flags_updated(payload if isinstance(payload, dict) else {})
 
     def _add_account_to_tree(self, account_data: Dict[str, Any]) -> wx.TreeItemId:
         # Avoid duplicate tree additions
@@ -1918,6 +1954,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             else:
                 item["sender"] = clean_header_text(item.get("sender", ""))
             item["date"] = clean_header_text(item.get("date", ""))
+            read_state_from_flags(item)
             message_timestamp(item)  # computed once, cached on the row
             cleaned_incoming.append(item)
         return cleaned_incoming
@@ -1934,8 +1971,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             if old is None:
                 rows.append(item)
                 continue
-            if item.get("status") and old.get("status") != item.get("status"):
-                status_updates.append((old, item["status"]))
+            if is_unread(old) != is_unread(item) or is_starred(old) != is_starred(item):
+                status_updates.append((old, item))
             rows.append(old)
         rows.sort(key=lambda x: int(x.get("uid") or 0), reverse=True)
         ordered = self.ordered_view(rows, order_state)
@@ -1945,8 +1982,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
     def _apply_loaded_view(self, prepared: Dict[str, Any]) -> None:
         """GUI part of a folder load: swap the prepared view in. Live headers
         that arrived meanwhile and are not stored yet are kept."""
-        for row, status in prepared["status"]:
-            row["status"] = status
+        for row, fresh in prepared["status"]:
+            take_flag_state(row, fresh)
         rows, ordered = prepared["rows"], prepared["ordered"]
         ids = prepared["ids"]
         extras = [m for m in self.all_messages if self._message_key(m) not in ids]
@@ -1981,8 +2018,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             old = index.get(self._message_key(c_item))
             if old is None:
                 new_items.append(c_item)
-            elif c_item.get("status") and old.get("status") != c_item.get("status"):
-                old["status"] = c_item["status"]
+            elif take_flag_state(old, c_item):
                 changed = True
 
         if not new_items:
@@ -2185,6 +2221,29 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                     self._request_message_body(msg)
 
             self.SetStatusText(f"Zpráva: {clean_subj} od {clean_sender}", 0)
+            self._schedule_mark_read(msg)
+
+    def _schedule_mark_read(self, msg: Dict[str, Any]) -> None:
+        """Setting "mark read on display": immediately or after the set delay,
+        and only if the same message is still selected then."""
+        if self._mark_read_timer is not None:
+            self._mark_read_timer.Stop()
+        if not is_unread(msg) or msg.get("local_only") or not self.settings.get("display.mark_read_on_view"):
+            return
+        delay = int(self.settings.get("display.mark_read_delay") or 0)
+        if delay <= 0:
+            self.change_flag(msg, "seen", True, quiet=True)
+            return
+        if self._mark_read_timer is None:
+            self._mark_read_timer = wx.Timer(self)
+            self.Bind(wx.EVT_TIMER, lambda _e: self._mark_read_due(), self._mark_read_timer)
+        self._mark_read_target = msg
+        self._mark_read_timer.StartOnce(delay * 1000)
+
+    def _mark_read_due(self) -> None:
+        msg = getattr(self, "_mark_read_target", None)
+        if msg is not None and self._get_selected_message() is msg and is_unread(msg):
+            self.change_flag(msg, "seen", True, quiet=True)
 
     def on_message_activated(self, event: wx.ListEvent) -> None:
         idx = event.GetIndex()
@@ -2213,6 +2272,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         if isinstance(msg.get("outbox"), dict):
             self.handle_outbox_item(msg["outbox"])
             return
+        if is_unread(msg) and not msg.get("local_only") and self.settings.get("display.mark_read_on_view"):
+            self.change_flag(msg, "seen", True, quiet=True)  # opened in its own window: read now
         reader = MessageReaderWindow(self, msg, core=self.core, accounts=self.accounts)
         self.open_readers.append(reader)
         reader.Bind(wx.EVT_CLOSE, lambda evt, r=reader: self._on_reader_closed(evt, r))
@@ -2778,40 +2839,82 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         """Add or remove the star of the selected message."""
         msg = self._get_selected_message()
         if msg is not None:
-            self.change_flag(msg, "flagged", not bool(msg.get("is_flagged") or msg.get("flagged")))
+            self.change_flag(msg, "flagged", not is_starred(msg))
 
-    def change_flag(self, msg: Dict[str, Any], flag: str, value: bool) -> None:
-        """Read / star change: shown only after the server confirmed it, or as
-        waiting for a connection when offline (§6.2, §6.4). A refusal keeps the
-        old state and is announced."""
+    def change_flag(self, msg: Dict[str, Any], flag: str, value: bool, quiet: bool = False) -> None:
+        """Read / star change (§6.2, §6.4): shown in the list at once, then
+        sent to the server in the background. Until the server confirms it the
+        row says so; offline it waits for the connection; a refusal puts the
+        old state back and is announced. `quiet`: no status text on success
+        (marking read on display)."""
         if not self.core or not hasattr(self.core, "change_message_flag"):
             self.SetStatusText("Stav zprávy nelze změnit: jádro aplikace neběží.", 0)
             return
         msg_id = str(msg.get("id") or msg.get("uid") or "")
         label = {("seen", True): "přečtenou", ("seen", False): "nepřečtenou",
                  ("flagged", True): "s hvězdičkou", ("flagged", False): "bez hvězdičky"}[(flag, value)]
-        self.SetStatusText(f"Označuji zprávu jako {label}…", 0)
+        before = not is_unread(msg) if flag == "seen" else is_starred(msg)
+        (set_read_state if flag == "seen" else set_star_state)(msg, value)
+        msg["flag_unconfirmed"] = True
+        self.refresh_message_row(msg)
+        if not quiet:
+            self.SetStatusText(f"Zpráva označena jako {label}.", 0)
         self._in_background(
             lambda: self.core.change_message_flag(msg_id, flag, value),
-            lambda status, error: self._on_flag_changed(msg, flag, value, label, status, error),
+            lambda status, error: self._on_flag_changed(msg, flag, before, label, status, error, quiet),
         )
 
-    def _on_flag_changed(self, msg: Dict[str, Any], flag: str, value: bool, label: str,
-                         status: Optional[str], error: Optional[Exception]) -> None:
+    def _on_flag_changed(self, msg: Dict[str, Any], flag: str, before: bool, label: str,
+                         status: Optional[str], error: Optional[Exception], quiet: bool = False) -> None:
+        msg.pop("flag_unconfirmed", None)
         if error is not None:
-            self.SetStatusText(f"Zprávu se nepodařilo označit jako {label}: {remote_error_text(error)}", 0)
+            (set_read_state if flag == "seen" else set_star_state)(msg, before)
+            self.refresh_message_row(msg)
+            text = f"Zprávu se nepodařilo označit jako {label}: {remote_error_text(error)}"
+            self.SetStatusText(text, 0)
+            self.announce(text)
             return
-        if flag == "seen":
-            msg["is_read"] = value
-            msg["status"] = "Přečteno" if value else "Nepřečteno"
-        else:
-            msg["is_flagged"] = msg["flagged"] = value
         msg["pending_flags"] = status == "pending"
-        self.list_messages.Refresh()
-        if status == "pending":
+        self.refresh_message_row(msg)
+        if status == "pending" and not quiet:
             self.SetStatusText(f"Zpráva je označena jako {label}; změna se na server odešle po připojení.", 0)
-        else:
-            self.SetStatusText(f"Zpráva označena jako {label}.", 0)
+
+    def refresh_message_row(self, msg: Dict[str, Any]) -> None:
+        """Redraw the row of this message (and the reader windows showing it)."""
+        for idx, m in enumerate(self.messages):
+            if m is msg:
+                self.list_messages.RefreshItem(idx)
+                break
+        for reader in list(getattr(self, "open_readers", [])):
+            if getattr(reader, "message", None) is msg and hasattr(reader, "show_read_state"):
+                reader.show_read_state()
+
+    def on_server_flags_updated(self, payload: Dict[str, Any]) -> None:
+        """Read / star changes and removals made by another program or device,
+        found by the sync (§6.3 syncing_flags): applied to the open list at once."""
+        changed = {str(c.get("id")): c for c in payload.get("changed") or [] if isinstance(c, dict)}
+        removed = {str(r) for r in payload.get("removed") or []}
+        if not changed and not removed:
+            return
+        touched = False
+        for m in self.all_messages:
+            c = changed.get(str(m.get("id")))
+            if c is not None and not m.get("flag_unconfirmed"):
+                touched |= take_flag_state(m, {"is_read": c.get("is_read"), "is_flagged": c.get("is_flagged")})
+        if removed and any(str(m.get("id")) in removed for m in self.all_messages):
+            index = self.list_messages.GetFirstSelected()
+            self.all_messages = [m for m in self.all_messages if str(m.get("id")) not in removed]
+            self.messages = self.ordered_view(self.all_messages)
+            # The neighbour takes the place of a removed selected message.
+            self._populate_message_list(preferred_index=max(index, 0))
+            return
+        if touched:
+            sort_key, _desc, view_filter, _threads = self._order_state()
+            if view_filter != "all" or sort_key == "read":
+                self.messages = self.ordered_view(self.all_messages)  # filter / order by state
+                self._populate_message_list()
+            else:
+                self.list_messages.Refresh()
 
     def focus_folders(self) -> None:
         self.tree_folders.SetFocus()

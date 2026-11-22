@@ -345,6 +345,28 @@ impl<'a> MessageRepository<'a> {
         Ok(Some((uidvalidity, uids)))
     }
 
+    /// Id, UID and flags (JSON) of the folder's stored messages with this
+    /// UIDVALIDITY: just what is needed to compare read / star state.
+    pub fn flag_rows(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        uidvalidity: u32,
+    ) -> CoreResult<Vec<(String, u32, String)>> {
+        let cond = Self::folder_condition(folder_id);
+        let fail = |_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed");
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT id, uid, flags FROM messages WHERE {cond} AND uidvalidity = ?3;"))
+            .map_err(fail)?;
+        let rows = stmt
+            .query_map(params![account_id, folder_id, uidvalidity], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(fail)?
+            .flatten()
+            .collect();
+        Ok(rows)
+    }
+
     /// After a UIDVALIDITY change the cached headers of that folder describe other
     /// messages; remove only those cached server headers (and their cached bodies).
     /// Local-only data (drafts, outbox) is untouched (§4.2).

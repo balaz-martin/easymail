@@ -570,7 +570,7 @@ def test_deleting_a_folder_asks_with_the_message_count_and_removes_it(win):
     core.delete_folder.assert_called_once_with(ACCT, "Projekty")
     assert "Projekty" not in _labels(w)
     status = w.GetStatusBar().GetStatusText(0)
-    assert "smazána na serveru" in status and "odebráno 2 zpráv" in status and "Pravidla a filtry" in status
+    assert "smazána na serveru" in status and "odebráno 2 zpráv" in status and "Pravidla zpráv" in status
 
 
 def test_declined_delete_and_special_folders_change_nothing(win, monkeypatch):

@@ -51,8 +51,14 @@ SETTINGS: List[Setting] = [
             "Panel náhledu vpravo od seznamu zpráv (F8). Bez náhledu otevře Enter zprávu v samostatném okně.", True),
     Setting("display.show_status_bar", "display", "Zobrazit stavový řádek",
             "Stavový řádek dole v okně s hlášeními o průběhu.", True),
-    Setting("display.compact_braille", "display", "Kompaktní zobrazení pro Braillský řádek",
+    Setting("display.compact_braille", "display", "Kompaktní zobrazení pro braillský řádek",
             "Kratší texty v seznamu zpráv (jen jméno odesílatele, krátké datum). Stavy zpráv se nemění.", False),
+    Setting("display.mark_read_on_view", "display", "Označit zprávu jako přečtenou po zobrazení",
+            "Zpráva vybraná v seznamu nebo otevřená v okně se označí jako přečtená (i na serveru). "
+            "Vypnuto: jen ručně (Ctrl+Q).", True),
+    Setting("display.mark_read_delay", "display", "Prodleva před označením jako přečtené (sekundy)",
+            "0 znamená ihned. Delší prodleva zabrání tomu, aby se při procházení seznamu šipkami "
+            "označovaly všechny zprávy, přes které přejdete.", 0, kind="int", minimum=0, maximum=60),
     Setting("accessibility.safe_single_letter", "accessibility", "Bezpečný režim jednopísmenných zkratek",
             "Je-li zapnuto, žádná jednopísmenná zkratka nefunguje, i když je ve správci zkratek povolená.", True),
     Setting("accessibility.announce_progress", "accessibility", "Hlásit průběh synchronizace",

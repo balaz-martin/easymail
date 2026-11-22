@@ -212,6 +212,60 @@ pub fn store_flag(
     Ok(())
 }
 
+/// Result of applying a change made offline after looking at the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlagOutcome {
+    /// The server had the old state; the change was stored.
+    Stored,
+    /// Another client had already made the same change; nothing was written.
+    AlreadySet,
+    /// The message is no longer in the folder (deleted or moved elsewhere).
+    Missing,
+}
+
+/// Flags of `uid` from the FETCH responses (other messages' unsolicited
+/// FETCH lines are ignored).
+fn fetched_flags(lines: &[String], uid: u32) -> Option<Vec<String>> {
+    lines.iter().filter(|l| l.contains(" FETCH (")).find_map(|line| {
+        let upper = line.to_ascii_uppercase();
+        let pos = upper.find("UID ")?;
+        let digits: String = upper[pos + 4..].chars().take_while(char::is_ascii_digit).collect();
+        if digits.parse::<u32>().ok()? != uid {
+            return None;
+        }
+        let start = upper.find("FLAGS (")? + 7;
+        let end = start + upper[start..].find(')')?;
+        Some(upper[start..end].split_whitespace().map(str::to_string).collect())
+    })
+}
+
+/// Apply a flag change made offline (§6.4): first look at the message on the
+/// server, so a change another client made in the meantime is never written
+/// over blindly and a message that is gone is reported, not "changed".
+pub fn store_flag_checked(
+    runner: &mut dyn ImapCommandRunner,
+    mailbox: &str,
+    uid: u32,
+    flag: &str,
+    add: bool,
+) -> Result<FlagOutcome, CoreError> {
+    if uid == 0 {
+        return Err(CoreError::new_code(ErrorCode::MessageNotFound, "message.invalid_uid"));
+    }
+    if let Err(e) = select(runner, mailbox) {
+        // The folder itself is gone (deleted or renamed by another client).
+        return if e.message_key == "imap.folder_select_failed" { Ok(FlagOutcome::Missing) } else { Err(e) };
+    }
+    let reply = require_ok(runner.run(&format!("UID FETCH {uid} (FLAGS)"))?, "imap.fetch_failed")?;
+    let Some(flags) = fetched_flags(&reply.untagged, uid) else { return Ok(FlagOutcome::Missing) };
+    if flags.iter().any(|f| f.eq_ignore_ascii_case(flag)) == add {
+        return Ok(FlagOutcome::AlreadySet);
+    }
+    let op = if add { "+FLAGS.SILENT" } else { "-FLAGS.SILENT" };
+    require_ok(runner.run(&format!("UID STORE {uid} {op} ({flag})"))?, "imap.store_failed")?;
+    Ok(FlagOutcome::Stored)
+}
+
 /// Whether a message with this Message-ID is in the mailbox (UID SEARCH HEADER).
 pub fn mailbox_has_message_id(
     runner: &mut dyn ImapCommandRunner,
@@ -463,11 +517,21 @@ pub(crate) mod tests {
         pub fail_on: Option<&'static str>,
         pub drop_on: Option<&'static str>,
         pub mailbox_messages: u32,
+        /// Flags `UID FETCH` reports for any UID; `None`: the message is gone.
+        pub fetch_flags: Option<&'static str>,
     }
 
     impl FakeServer {
         pub fn new(caps: &'static str) -> Self {
-            Self { caps, log: vec![], deleted: vec![], fail_on: None, drop_on: None, mailbox_messages: 3 }
+            Self {
+                caps,
+                log: vec![],
+                deleted: vec![],
+                fail_on: None,
+                drop_on: None,
+                mailbox_messages: 3,
+                fetch_flags: None,
+            }
         }
     }
 
@@ -500,6 +564,18 @@ pub(crate) mod tests {
                 } else {
                     self.deleted.retain(|&d| d != uid);
                 }
+            }
+            if let Some(rest) = command.strip_prefix("UID FETCH ") {
+                let uid = rest.split_whitespace().next().unwrap_or("0");
+                return ok(self
+                    .fetch_flags
+                    .map(|f| {
+                        vec![
+                            "* 2 FETCH (FLAGS (\\Recent) UID 999)".to_string(),
+                            format!("* 1 FETCH (UID {uid} FLAGS ({f}))"),
+                        ]
+                    })
+                    .unwrap_or_default());
             }
             if let Some(rest) = command.strip_prefix("LIST \"\" ") {
                 let name = rest.trim_matches('"').to_string();
@@ -561,6 +637,29 @@ pub(crate) mod tests {
         let mut s = FakeServer::new("");
         s.fail_on = Some("DELETE");
         assert_eq!(delete_mailbox(&mut s, "Projekty").unwrap_err().message_key, "imap.delete_folder_failed");
+    }
+
+    #[test]
+    fn offline_flag_changes_look_at_the_server_first() {
+        // The server still has the old state: the change is stored.
+        let mut s = FakeServer::new("");
+        s.fetch_flags = Some("\\Seen");
+        assert_eq!(store_flag_checked(&mut s, "INBOX", 4, "\\Seen", false).unwrap(), FlagOutcome::Stored);
+        assert_eq!(sent(&s), vec!["SELECT \"INBOX\"", "UID FETCH 4 (FLAGS)", "UID STORE 4 -FLAGS.SILENT (\\Seen)"]);
+        // Another client already did the same: nothing is written.
+        let mut s = FakeServer::new("");
+        s.fetch_flags = Some("\\Seen \\Flagged");
+        assert_eq!(store_flag_checked(&mut s, "INBOX", 4, "\\flagged", true).unwrap(), FlagOutcome::AlreadySet);
+        assert!(!s.log.iter().any(|c| c.starts_with("UID STORE")));
+        // The message is gone; so is a folder that cannot be selected.
+        let mut s = FakeServer::new("");
+        assert_eq!(store_flag_checked(&mut s, "INBOX", 4, "\\Seen", true).unwrap(), FlagOutcome::Missing);
+        s.fail_on = Some("SELECT");
+        assert_eq!(store_flag_checked(&mut s, "Stara", 4, "\\Seen", true).unwrap(), FlagOutcome::Missing);
+        // A lost connection is an error, never "missing".
+        let mut s = FakeServer::new("");
+        s.drop_on = Some("UID FETCH");
+        assert!(store_flag_checked(&mut s, "INBOX", 4, "\\Seen", true).is_err());
     }
 
     #[test]

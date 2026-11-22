@@ -139,7 +139,7 @@ def test_move_message_dialog_lists_real_server_folders(wx_app, monkeypatch):
 def test_rules_dialog_accessible(wx_app):
     mock_core = MockCoreStage4()
     dlg = MessageRulesDialog(None, core=mock_core)
-    assert dlg.GetName() == "Pravidla a filtry zpráv"
+    assert dlg.GetName() == "Pravidla zpráv"
     assert dlg.list_rules.GetItemCount() == 1
     dlg.Destroy()
 

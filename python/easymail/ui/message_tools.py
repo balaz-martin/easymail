@@ -253,7 +253,7 @@ def print_message(parent: wx.Window, headers: Dict[str, str], body: str) -> bool
 
 AUDIO_TEST_TEXT = (
     "Test odečítače obrazovky a zvuku.\n\n"
-    "Pokud čtete tento text odečítačem obrazovky nebo na Braillském řádku, přístupnost funguje.\n"
+    "Pokud čtete tento text odečítačem obrazovky nebo na braillském řádku, přístupnost funguje.\n"
     "Tlačítkem Přehrát zvuk uslyšíte systémový zvukový signál.\n\n"
     "EasyMail používá standardní rozhraní přístupnosti systému a nepotřebuje zvláštní ovladač odečítače."
 )

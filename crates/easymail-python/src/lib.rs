@@ -564,6 +564,98 @@ fn prune_unlisted_folders(db: &Database, evt: &easymail_core::EventEnvelope) -> 
     Some(serde_json::json!({ "account_id": account_id, "folders": folders }))
 }
 
+/// Messages whose read / star state the user changed in the last minutes: a
+/// server answer read before that change reached the server must not undo it.
+static RECENT_LOCAL_FLAGS: std::sync::LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const LOCAL_FLAG_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn note_local_flag_change(message_id: &str) {
+    if let Ok(mut map) = RECENT_LOCAL_FLAGS.lock() {
+        map.retain(|_, t| t.elapsed() < LOCAL_FLAG_GRACE);
+        map.insert(message_id.to_string(), std::time::Instant::now());
+    }
+}
+
+fn changed_locally_just_now(message_id: &str) -> bool {
+    RECENT_LOCAL_FLAGS
+        .lock()
+        .map(|m| m.get(message_id).is_some_and(|t| t.elapsed() < LOCAL_FLAG_GRACE))
+        .unwrap_or(false)
+}
+
+/// Bring the cache in line with the server's read / star state of one folder
+/// (`folder.flags`) and drop messages the server no longer has. Changes the
+/// user made locally and that still wait for the server are kept (§6.2, §6.4).
+/// Returns what changed for the UI: `{account_id, changed: [{id, is_read,
+/// is_flagged}], removed: [ids]}`, or `None` when nothing changed.
+fn apply_flag_state(db: &Database, evt: &easymail_core::EventEnvelope) -> Option<serde_json::Value> {
+    let p = &evt.payload;
+    let account_id = p.get("account_id").and_then(|v| v.as_str()).or(evt.account_id.as_deref())?.to_string();
+    let role = p.get("role").and_then(|v| v.as_str()).unwrap_or("");
+    let folder = p.get("folder").and_then(|v| v.as_str()).unwrap_or("");
+    let uidvalidity = p.get("uidvalidity").and_then(|v| v.as_u64())? as u32;
+    let folder_id = match role {
+        imap_folders::ROLE_INBOX | imap_folders::ROLE_SENT => role_folder_id(db, &account_id, role)?,
+        _ => deterministic_folder_id(&account_id, folder),
+    };
+    let set = |key: &str| -> HashSet<u32> {
+        p.get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|u| u.as_u64()).map(|u| u as u32).collect())
+            .unwrap_or_default()
+    };
+    let (unseen, flagged, removed) = (set("unseen"), set("flagged"), set("removed"));
+    let pending: HashSet<(String, String)> = load_pending_flags(db)
+        .iter()
+        .map(|i| (i["message_id"].as_str().unwrap_or("").to_string(), i["flag"].as_str().unwrap_or("").to_string()))
+        .collect();
+    let rows = db.messages().flag_rows(&account_id, &folder_id, uidvalidity).ok()?;
+    let (mut changed, mut gone) = (Vec::new(), Vec::new());
+    db.connection().execute_batch("BEGIN IMMEDIATE;").ok()?;
+    for (id, uid, flags_json) in rows {
+        if removed.contains(&uid) {
+            if db.messages().delete_permanent(&id).is_ok() {
+                gone.push(id);
+            }
+            continue;
+        }
+        if changed_locally_just_now(&id) {
+            continue;
+        }
+        let mut flags: Vec<String> = serde_json::from_str(&flags_json).unwrap_or_default();
+        let has = |flags: &[String], f: &str| flags.iter().any(|x| x.eq_ignore_ascii_case(f));
+        let target = |flags: &mut Vec<String>, f: &str, key: &str, on: bool| {
+            if pending.contains(&(id.clone(), key.to_string())) || has(flags, f) == on {
+                return false;
+            }
+            if on {
+                flags.push(f.to_string());
+            } else {
+                flags.retain(|x| !x.eq_ignore_ascii_case(f));
+            }
+            true
+        };
+        let seen_changed = target(&mut flags, "\\Seen", "seen", !unseen.contains(&uid));
+        let star_changed = target(&mut flags, "\\Flagged", "flagged", flagged.contains(&uid));
+        if (seen_changed || star_changed)
+            && db.messages().update_flags(&id, &serde_json::to_string(&flags).unwrap_or_else(|_| "[]".into())).is_ok()
+        {
+            changed.push(serde_json::json!({
+                "id": id, "is_read": has(&flags, "\\Seen"), "is_flagged": has(&flags, "\\Flagged"),
+            }));
+        }
+    }
+    if db.connection().execute_batch("COMMIT;").is_err() {
+        let _ = db.connection().execute_batch("ROLLBACK;");
+        return None;
+    }
+    if changed.is_empty() && gone.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({ "account_id": account_id, "folder_id": folder_id, "changed": changed, "removed": gone }))
+}
+
 /// Enabled rules from the database; rows that do not parse are skipped.
 fn load_rules(db: &Database) -> Vec<rules::Rule> {
     db.list_rules().unwrap_or_default().into_iter().filter_map(|r| rule_from_record(&r)).collect()
@@ -982,27 +1074,59 @@ fn save_pending_flags(db: &Database, items: &[serde_json::Value]) -> Result<(), 
     db.save_settings("pending_flags", &serde_json::json!({ "items": items }).to_string())
 }
 
-/// Add or replace (same message and flag: the last change wins).
+/// Add or replace (same message and flag: the last change wins). `base` is
+/// the state before the first offline change; a change back to it cancels
+/// the pending item, so a change another client made meanwhile is kept.
 fn add_pending_flag(db: &Database, message_id: &str, flag: &str, value: bool) -> Result<(), CoreError> {
-    let mut items: Vec<serde_json::Value> =
-        load_pending_flags(db).into_iter().filter(|i| !(i["message_id"] == message_id && i["flag"] == flag)).collect();
-    items.push(serde_json::json!({ "message_id": message_id, "flag": flag, "value": value }));
+    let (same, mut items): (Vec<serde_json::Value>, Vec<serde_json::Value>) =
+        load_pending_flags(db).into_iter().partition(|i| i["message_id"] == message_id && i["flag"] == flag);
+    let base = same
+        .first()
+        .map(|i| i["base"].as_bool().unwrap_or_else(|| !i["value"].as_bool().unwrap_or(value)))
+        .unwrap_or(!value);
+    if value != base {
+        items.push(serde_json::json!({ "message_id": message_id, "flag": flag, "value": value, "base": base }));
+    }
     save_pending_flags(db, &items)
 }
 
-/// Apply pending flag changes on the server, oldest first. A change the
-/// server refuses (e.g. the message was deleted) is dropped and counted;
-/// a lost connection keeps the rest for the next time.
+/// Apply pending flag changes on the server, oldest first, each after a look
+/// at the message's current state (§6.4: conflicts are never overwritten
+/// silently). Reported: `applied`, `already` (another client made the same
+/// change), `conflicts` (messages deleted or moved elsewhere meanwhile, with
+/// subject), `failed` (refused by the server) and `remaining` (no connection or
+/// sign-in yet: kept for the next time).
 fn apply_pending_flags(db_arc: &Arc<Mutex<Option<Database>>>, inner: &Arc<RwLock<EasyMailCore>>) -> serde_json::Value {
+    use easymail_core::imap_ops::FlagOutcome;
     let items = db_arc.lock().ok().and_then(|g| g.as_ref().map(load_pending_flags)).unwrap_or_default();
-    let (mut applied, mut failed) = (0, 0);
-    let mut remaining = Vec::new();
+    let (mut applied, mut already, mut failed) = (0, 0, 0);
+    let (mut remaining, mut conflicts) = (Vec::new(), Vec::new());
     for (i, item) in items.iter().enumerate() {
         let id = item["message_id"].as_str().unwrap_or("");
         let flag = if item["flag"] == "flagged" { "\\Flagged" } else { "\\Seen" };
-        match inner.read().unwrap().set_remote_flag(id, flag, item["value"].as_bool().unwrap_or(true)) {
-            Ok(()) => applied += 1,
-            Err(e) if e.message_key == "app.offline" || e.code == "NETWORK_UNAVAILABLE" => {
+        let value = item["value"].as_bool().unwrap_or(true);
+        let outcome = inner.read().unwrap().set_remote_flag_checked(id, flag, value);
+        match outcome {
+            Ok(FlagOutcome::Stored) => applied += 1,
+            Ok(FlagOutcome::AlreadySet) => already += 1,
+            Ok(FlagOutcome::Missing) => {
+                let subject = db_arc
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|db| db.messages().get_by_id(id).ok().flatten()))
+                    .map(|rec| message_row_json(&rec)["subject"].as_str().unwrap_or("").to_string())
+                    .unwrap_or_default();
+                conflicts.push(serde_json::json!({
+                    "message_id": id, "subject": subject, "flag": item["flag"], "value": value,
+                }));
+            }
+            Err(e)
+                if e.message_key == "app.offline"
+                    || matches!(
+                        e.code.as_str(),
+                        "NETWORK_UNAVAILABLE" | "AUTH_REQUIRED" | "AUTH_REJECTED" | "TOKEN_EXPIRED"
+                    ) =>
+            {
                 remaining.extend(items[i..].iter().cloned());
                 break;
             }
@@ -1014,7 +1138,10 @@ fn apply_pending_flags(db_arc: &Arc<Mutex<Option<Database>>>, inner: &Arc<RwLock
     {
         let _ = save_pending_flags(db, &remaining);
     }
-    serde_json::json!({ "applied": applied, "failed": failed, "remaining": remaining.len() })
+    serde_json::json!({
+        "applied": applied, "already": already, "failed": failed,
+        "remaining": remaining.len(), "conflicts": conflicts,
+    })
 }
 
 /// Read / star change (§4.3, §6.4): on the server first, then in the cache.
@@ -1033,6 +1160,7 @@ fn change_flag(
         "flagged" => "\\Flagged",
         _ => return Err(CoreError::new_code(ErrorCode::InternalError, "flag.unknown")),
     };
+    note_local_flag_change(message_id);
     let status = match inner.read().unwrap().set_remote_flag(message_id, imap_flag, value) {
         Ok(()) => "done",
         Err(e) if e.message_key == "app.offline" || e.code == "NETWORK_UNAVAILABLE" => "pending",
@@ -1310,10 +1438,17 @@ impl EasyMailCorePy {
                     let mut removed_events = Vec::new();
                     let mut renamed_events = Vec::new();
                     let mut broken_rules = Vec::new();
+                    let mut flag_events = Vec::new();
                     if let Ok(mut guard) = db_arc.lock()
                         && let Some(ref mut db) = *guard
                     {
                         let fresh = persist_events(db, &batch);
+                        // After the headers of the same batch: new messages are stored first.
+                        for evt in batch.iter().filter(|e| e.event_type == "folder.flags") {
+                            if let Some(payload) = apply_flag_state(db, evt) {
+                                flag_events.push(payload);
+                            }
+                        }
                         if !fresh.is_empty() {
                             let (runnable, broken) = split_broken_rules(db, load_rules(db));
                             work = rule_work(&runnable, &fresh);
@@ -1338,6 +1473,11 @@ impl EasyMailCorePy {
                         inner_arc.read().unwrap().push_event(
                             easymail_core::EventEnvelope::new("rule.target_missing", None)
                                 .with_payload(serde_json::json!({ "rules": broken_rules })),
+                        );
+                    }
+                    for payload in flag_events {
+                        inner_arc.read().unwrap().push_event(
+                            easymail_core::EventEnvelope::new("messages.flags_updated", None).with_payload(payload),
                         );
                     }
                     for payload in renamed_events {
@@ -3212,14 +3352,72 @@ mod sync_persistence_tests {
     }
 
     #[test]
+    fn server_flag_state_updates_the_cache_but_never_a_waiting_local_change() {
+        let acct = "acc:jan@seznam.cz";
+        let db = db_with_account(acct);
+        let mut read = header(1, 7, "inbox", "INBOX");
+        read["flags"] = serde_json::json!(["\\Seen"]);
+        persist_sync_batch(
+            &db,
+            acct,
+            &serde_json::json!({"folders": [{"remote_name": "INBOX"}],
+                "messages": [read, header(2, 7, "inbox", "INBOX"), header(3, 7, "inbox", "INBOX"),
+                             header(4, 7, "inbox", "INBOX")]}),
+        );
+        let id = |uid: u32| imap_folders::message_id(acct, imap_folders::ROLE_INBOX, "INBOX", uid);
+        // Message 3: marked read offline, still waiting for the server.
+        db.set_message_flag(&id(3), "\\Seen", true).unwrap();
+        add_pending_flag(&db, &id(3), "seen", true).unwrap();
+        // On the server: 1 unread again, 2 read and starred, 3 still unread, 4 gone.
+        let evt = easymail_core::EventEnvelope::new("folder.flags", None)
+            .with_account_id(acct.to_string())
+            .with_payload(serde_json::json!({"account_id": acct, "folder": "INBOX", "role": "inbox", "uidvalidity": 7,
+                               "unseen": [1, 3], "flagged": [2], "removed": [4]}));
+        let report = apply_flag_state(&db, &evt).unwrap();
+        assert_eq!(report["removed"], serde_json::json!([id(4)]));
+        let changed: HashMap<String, (bool, bool)> = report["changed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["id"].as_str().unwrap().to_string(), (c["is_read"] == true, c["is_flagged"] == true)))
+            .collect();
+        assert_eq!(changed.get(&id(1)), Some(&(false, false)));
+        assert_eq!(changed.get(&id(2)), Some(&(true, true)));
+        assert!(!changed.contains_key(&id(3)), "the waiting local change wins");
+        let row = |uid| message_row_json(&db.messages().get_by_id(&id(uid)).unwrap().unwrap());
+        assert_eq!((row(1)["is_read"].clone(), row(2)["is_flagged"].clone()), (false.into(), true.into()));
+        assert_eq!(row(3)["is_read"], true);
+        assert!(db.messages().get_by_id(&id(4)).unwrap().is_none());
+        // Nothing new: nothing to report.
+        assert!(apply_flag_state(&db, &evt).is_none());
+        // A change the user just made is not undone by an older server answer.
+        note_local_flag_change(&id(2));
+        let evt2 = easymail_core::EventEnvelope::new("folder.flags", None).with_payload(serde_json::json!({
+            "account_id": acct, "folder": "INBOX", "role": "inbox", "uidvalidity": 7,
+            "unseen": [1, 2, 3], "flagged": [], "removed": []}));
+        assert!(apply_flag_state(&db, &evt2).is_none());
+    }
+
+    #[test]
     fn pending_flags_replace_each_other_and_survive_in_the_db() {
         let db = db_with_account("acc:jan@seznam.cz");
         add_pending_flag(&db, "m1", "seen", true).unwrap();
         add_pending_flag(&db, "m1", "flagged", true).unwrap();
         add_pending_flag(&db, "m1", "seen", false).unwrap();
         let items = load_pending_flags(&db);
-        assert_eq!(items.len(), 2, "the last change of one flag wins");
-        assert_eq!(items[1], serde_json::json!({ "message_id": "m1", "flag": "seen", "value": false }));
+        assert_eq!(items.len(), 1, "read and back to unread offline: nothing to send");
+        assert_eq!(
+            items[0],
+            serde_json::json!({ "message_id": "m1", "flag": "flagged", "value": true, "base": false })
+        );
+        add_pending_flag(&db, "m2", "seen", false).unwrap();
+        add_pending_flag(&db, "m2", "seen", true).unwrap();
+        add_pending_flag(&db, "m2", "seen", false).unwrap();
+        assert_eq!(load_pending_flags(&db)[1]["base"], true, "the state before the first change is kept");
+        // Items stored before `base` existed: the opposite of their value.
+        save_pending_flags(&db, &[serde_json::json!({ "message_id": "m3", "flag": "seen", "value": true })]).unwrap();
+        add_pending_flag(&db, "m3", "seen", false).unwrap();
+        assert!(load_pending_flags(&db).is_empty());
         save_pending_flags(&db, &[]).unwrap();
         assert!(load_pending_flags(&db).is_empty());
     }
@@ -3918,14 +4116,24 @@ mod pending_flags_integration {
 
         let folder = format!("IT-Pending-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let remote = inner.read().unwrap().create_remote_folder(ACCT, &folder, None).unwrap();
-        let msg = b"From: eva@example.test\r\nTo: jan@example.test\r\nSubject: Offline\r\nMessage-ID: <offline@x>\r\n\r\nText\r\n".to_vec();
-        inner.read().unwrap().append_messages(ACCT, &remote, &[msg], None).unwrap();
+        let msg = |subject: &str| {
+            format!("From: eva@example.test\r\nTo: jan@example.test\r\nSubject: {subject}\r\nMessage-ID: <{subject}@x>\r\n\r\nText\r\n")
+                .into_bytes()
+        };
+        inner
+            .read()
+            .unwrap()
+            .append_messages(ACCT, &remote, &[msg("Offline"), msg("Telefon"), msg("Smazana")], None)
+            .unwrap();
         let headers = {
             let guard = db_arc.lock().unwrap();
             sync_folder(&inner.read().unwrap(), guard.as_ref().unwrap(), &remote)
         };
-        let uid = headers[0]["uid"].as_u64().unwrap() as u32;
-        let id = imap_folders::message_id(ACCT, imap_folders::ROLE_FOLDER, &remote, uid);
+        let id_of = |subject: &str| {
+            let h = headers.iter().find(|h| h["subject"] == subject).expect(subject);
+            imap_folders::message_id(ACCT, imap_folders::ROLE_FOLDER, &remote, h["uid"].as_u64().unwrap() as u32)
+        };
+        let (id, phone, gone) = (id_of("Offline"), id_of("Telefon"), id_of("Smazana"));
         // Imported messages are stored as read on the server.
         let lower = |h: &serde_json::Value| -> Vec<String> {
             h["flags"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_ascii_lowercase()).collect()
@@ -3937,10 +4145,15 @@ mod pending_flags_integration {
         inner.read().unwrap().set_offline(true).unwrap();
         assert_eq!(change_flag(&db_arc, &inner, &id, "seen", false).unwrap(), "pending");
         assert_eq!(change_flag(&db_arc, &inner, &id, "flagged", true).unwrap(), "pending");
+        assert_eq!(change_flag(&db_arc, &inner, &phone, "seen", false).unwrap(), "pending");
+        assert_eq!(change_flag(&db_arc, &inner, &gone, "flagged", true).unwrap(), "pending");
+        // Starred and unstarred again offline: nothing to send for it.
+        assert_eq!(change_flag(&db_arc, &inner, &phone, "flagged", true).unwrap(), "pending");
+        assert_eq!(change_flag(&db_arc, &inner, &phone, "flagged", false).unwrap(), "pending");
         {
             let guard = db_arc.lock().unwrap();
             let db = guard.as_ref().unwrap();
-            assert_eq!(load_pending_flags(db).len(), 2);
+            assert_eq!(load_pending_flags(db).len(), 4);
             let row = message_row_json(&db.messages().get_by_id(&id).unwrap().unwrap());
             assert_eq!(
                 (row["is_read"].clone(), row["is_flagged"].clone()),
@@ -3948,10 +4161,20 @@ mod pending_flags_integration {
             );
         }
 
-        // Online again: applied on the server, nothing left waiting.
+        // Meanwhile another client (a phone) marked one message unread too and
+        // deleted another one.
         inner.read().unwrap().set_offline(false).unwrap();
+        inner.read().unwrap().set_remote_flag(&phone, "\\Seen", false).unwrap();
+        inner.read().unwrap().apply_remote_message_op(&gone, &easymail_core::RemoteMessageOp::Permanent).unwrap();
+
+        // Online again: each change after a look at the server; the deleted
+        // message is reported by subject, nothing is written blindly.
         let report = apply_pending_flags(&db_arc, &inner);
-        assert_eq!(report, serde_json::json!({"applied": 2, "failed": 0, "remaining": 0}));
+        assert_eq!(
+            report,
+            serde_json::json!({"applied": 2, "already": 1, "failed": 0, "remaining": 0, "conflicts": [
+                {"message_id": gone, "subject": "Smazana", "flag": "flagged", "value": true}]})
+        );
         {
             let guard = db_arc.lock().unwrap();
             let db = guard.as_ref().unwrap();
@@ -3959,6 +4182,8 @@ mod pending_flags_integration {
             // A fresh look at the server (stored state cleared) shows both flags.
             db.connection().execute("DELETE FROM messages WHERE id = ?1", [&id]).unwrap();
             let again = sync_folder(&inner.read().unwrap(), db, &remote);
+            let again: Vec<_> = again.into_iter().filter(|h| h["subject"] == "Offline").collect();
+            assert_eq!(again.len(), 1, "only the cleared message is fetched again");
             let flags = lower(&again[0]);
             assert!(!flags.contains(&"\\seen".to_string()) && flags.contains(&"\\flagged".to_string()), "{flags:?}");
         }

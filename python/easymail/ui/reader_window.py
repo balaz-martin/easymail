@@ -161,7 +161,7 @@ class MessageReaderWindow(wx.Frame):
         lbl_status = wx.StaticText(panel, label="Stav:")
         self.txt_status = wx.TextCtrl(
             panel,
-            value=self.message.get("status", "Přečteno"),
+            value="Nepřečteno" if self.message.get("is_read") is False else "Přečteno",
             style=wx.TE_READONLY | wx.BORDER_NONE,
         )
         self.txt_status.SetName("Stav přečtení zprávy")
@@ -517,7 +517,13 @@ class MessageReaderWindow(wx.Frame):
             return
         if not self.core or not self.message.get("id") or not hasattr(self.core, "change_message_flag"):
             return
-        new_read = self.txt_status.GetValue() != "Přečteno"
+        new_read = self.message.get("is_read") is False
+        parent = self.GetParent()
+        if parent is not None and hasattr(parent, "change_flag"):
+            # The list and this window share the row: both change at once.
+            parent.change_flag(self.message, "seen", new_read, quiet=True)
+            self.announce("Označeno jako přečtené." if new_read else "Označeno jako nepřečtené.")
+            return
         msg_id = str(self.message.get("id"))
         self.announce("Měním stav přečtení…")
 
@@ -529,6 +535,11 @@ class MessageReaderWindow(wx.Frame):
             wx.CallAfter(self._on_read_changed, new_read, status, error)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def show_read_state(self) -> None:
+        """The shared row changed (here, in the list or on the server)."""
+        if self:
+            self.txt_status.SetValue("Nepřečteno" if self.message.get("is_read") is False else "Přečteno")
 
     def _on_read_changed(self, new_read: bool, status: Optional[str], error: Optional[Exception]) -> None:
         """The state shown only changes after the server confirmed it (or offline: pending)."""

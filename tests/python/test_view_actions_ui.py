@@ -85,6 +85,7 @@ def win(wx_app, monkeypatch):
     core.list_folders.return_value = json.dumps([])
     core.is_offline.return_value = False
     w = EasyMailMainWindow(core=core)
+    w.settings.values["display.mark_read_on_view"] = False  # these tests select rows freely
     w._trigger_background_list_messages = lambda force=False: None
     monkeypatch.setattr(main_window.threading, "Thread", InlineThread)
     monkeypatch.setattr(main_actions.threading, "Thread", InlineThread)
@@ -192,7 +193,7 @@ def test_threads_and_compact_rows_keep_meaning(win):
     w.on_action("view.compact_braille")
     row = w.messages.index(next(m for m in w.messages if m["subject"] == "S1"))
     assert w.list_messages.OnGetItemText(row, 1) == "Eva 1", "compact: name only"
-    assert w.list_messages.OnGetItemText(row, 0) == "Nová, s hvězdičkou", "states are unchanged and spelled out"
+    assert w.list_messages.OnGetItemText(row, 0) == "Nepřečteno, s hvězdičkou", "states are unchanged and spelled out"
     assert w.GetMenuBar().items_by_action["view.compact_braille"][0].IsChecked()
 
 
@@ -268,7 +269,7 @@ def test_mark_all_read_reports_partial_failure(win):
     w.on_action("msg.mark_all_read")
     assert "Označeno jako přečtené: 1" in status(w) and "Nepodařilo se: 1" in status(w)
     assert next(m for m in w.all_messages if m["uid"] == 1)["status"] == "Přečteno"
-    assert next(m for m in w.all_messages if m["uid"] == 3)["status"] == "Nová"
+    assert next(m for m in w.all_messages if m["uid"] == 3)["is_read"] is False, "the refused one is put back"
 
 
 def test_spam_needs_a_real_junk_folder(win):
@@ -384,3 +385,78 @@ def test_eml_reader_never_contacts_the_server(wx_app, monkeypatch):
         core.save_message_attachment.assert_not_called()
     finally:
         r.Destroy()
+
+
+class _Sel:
+    def __init__(self, index):
+        self.index = index
+
+    def GetIndex(self):
+        return self.index
+
+
+def _row(w, uid):
+    return next(i for i, m in enumerate(w.messages) if m["uid"] == uid)
+
+
+def test_viewing_a_message_marks_it_read_at_once_on_the_server_too(win):
+    w, core, _ = win
+    w.settings.values["display.mark_read_on_view"] = True
+    core.change_message_flag.return_value = "done"
+    core.get_message_body.return_value = None
+    row = _row(w, 3)
+    w.on_message_selected(_Sel(row))
+    core.change_message_flag.assert_called_with(f"{ACCT}:INBOX:3", "seen", True)
+    assert w.messages[row]["is_read"] is True
+    assert w.list_messages.OnGetItemText(row, 0) == "Přečteno"
+
+
+def test_with_a_delay_only_the_message_still_selected_is_marked(win):
+    w, core, _ = win
+    w.settings.values.update({"display.mark_read_on_view": True, "display.mark_read_delay": 2})
+    core.change_message_flag.reset_mock()
+    w.on_message_selected(_Sel(_row(w, 3)))
+    assert w._mark_read_timer.IsRunning() and not core.change_message_flag.called
+    w._mark_read_timer.Stop()
+    w.list_messages.Select(_row(w, 1))  # moved on before the delay ran out
+    w._mark_read_due()
+    assert not any(c.args[0].endswith(":3") for c in core.change_message_flag.call_args_list)
+
+
+def test_a_star_shows_at_once_and_a_refusal_puts_it_back(win):
+    w, core, _ = win
+    row = _row(w, 3)
+    w.list_messages.Select(row)
+    seen = {}
+
+    def server(*_a):
+        seen["shown_before_server"] = w.messages[row]["is_flagged"]
+        raise RuntimeError("IMAP_CONFLICT")
+
+    core.change_message_flag.side_effect = server
+    w.toggle_current_flagged_state()
+    assert seen["shown_before_server"] is True, "the list changes before the server answers"
+    assert not w.messages[row].get("is_flagged") and "nepodařilo" in status(w)
+
+
+def test_changes_from_another_device_reach_the_open_list(win):
+    w, core, _ = win
+    m3 = next(m for m in w.all_messages if m["uid"] == 3)
+    m1 = next(m for m in w.all_messages if m["uid"] == 1)
+    m1["flag_unconfirmed"] = True  # the user is changing this one right now
+    w.on_server_flags_updated({"changed": [
+        {"id": f"{ACCT}:INBOX:3", "is_read": True, "is_flagged": True},
+        {"id": f"{ACCT}:INBOX:1", "is_read": True, "is_flagged": False}],
+        "removed": [f"{ACCT}:INBOX:2"]})
+    assert m3["is_read"] is True and m3["is_flagged"] is True and m3["status"] == "Přečteno"
+    assert m1["is_read"] is False and m1["is_flagged"] is True, "a change in progress is not undone"
+    assert [m["uid"] for m in w.messages if m["uid"] == 2] == [], "deleted elsewhere: gone from the list"
+
+
+def test_synced_rows_bring_the_read_state_with_them(win):
+    w, _core, _ = win
+    m3 = next(m for m in w.all_messages if m["uid"] == 3)
+    # A live header from the server carries IMAP flags only.
+    w._merge_incoming_messages([{"uid": 3, "account_id": ACCT, "folder_role": "inbox", "subject": "S3",
+                                 "sender": "Eva", "date": "", "flags": ["\\Seen", "\\Flagged"]}])
+    assert m3["is_read"] is True and m3["is_flagged"] is True

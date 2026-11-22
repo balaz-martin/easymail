@@ -178,14 +178,14 @@ class MessageRulesDialog(wx.Dialog):
 
     def __init__(self, parent: Optional[wx.Window], core: Optional[Any] = None, prefill_sender: Optional[str] = None,
                  accounts: Optional[List[Dict[str, Any]]] = None):
-        super().__init__(parent, title="Pravidla a filtry zpráv", size=(760, 500),
+        super().__init__(parent, title="Pravidla zpráv", size=(760, 500),
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.core = core
         self.accounts = accounts or []
         self.rules: List[Dict[str, Any]] = []
         self._folder_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._in_background = self._run_in_thread
-        self.SetName("Pravidla a filtry zpráv")
+        self.SetName("Pravidla zpráv")
         self._init_ui()
         self._load_rules()
         self.CentreOnParent()

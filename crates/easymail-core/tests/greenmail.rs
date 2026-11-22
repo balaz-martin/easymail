@@ -949,3 +949,44 @@ fn folders_are_renamed_at_their_level_and_deleted_on_the_server() {
     assert_eq!(core.delete_remote_folder(&acct, "INBOX").unwrap_err().message_key, "folder.cannot_delete");
     core.shutdown(2000).unwrap();
 }
+
+#[test]
+fn sync_finds_read_star_and_deletions_made_by_another_client() {
+    let mut core = new_core(None);
+    let acct = add_account(&core, smtps_port(), "Sent");
+    let mut raw = Raw::login(JAN);
+    let folder = unique("IT-Flags");
+    raw.create(&folder);
+    let u1 = raw.append(&folder, &message("Precteno", &format!("{}@x", unique("a"))), "\\Seen");
+    let u2 = raw.append(&folder, &message("Nove", &format!("{}@x", unique("b"))), "");
+    let u3 = raw.append(&folder, &message("Smazat", &format!("{}@x", unique("c"))), "");
+    let select = raw.ok(&format!("SELECT \"{folder}\""));
+    let uidvalidity: u64 = select
+        .iter()
+        .find_map(|l| l.split("UIDVALIDITY ").nth(1))
+        .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse().ok())
+        .expect("UIDVALIDITY");
+
+    // Another client: u1 unread again, u2 read and starred, u3 deleted.
+    raw.ok(&format!("UID STORE {u1} -FLAGS (\\Seen)"));
+    raw.ok(&format!("UID STORE {u2} +FLAGS (\\Seen \\Flagged)"));
+    raw.ok(&format!("UID STORE {u3} +FLAGS (\\Deleted)"));
+    raw.ok("EXPUNGE");
+
+    let known =
+        serde_json::json!({ acct.clone(): { folder.clone(): { "uidvalidity": uidvalidity, "uids": [u1, u2, u3] } } });
+    core.execute(CommandDto::with_params(
+        "sync.folder",
+        serde_json::json!({"account_id": acct, "folder": folder, "known": known}),
+    ))
+    .unwrap();
+    let evt = wait_for(&core, |t| t == "folder.flags", 60_000).expect("folder.flags");
+    let uids =
+        |k: &str| -> Vec<u64> { evt.payload[k].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect() };
+    assert_eq!(evt.payload["folder"], folder.as_str());
+    assert_eq!(uids("unseen"), vec![u1 as u64]);
+    assert_eq!(uids("flagged"), vec![u2 as u64]);
+    assert_eq!(uids("removed"), vec![u3 as u64]);
+    core.shutdown(2000).unwrap();
+}

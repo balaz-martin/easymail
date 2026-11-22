@@ -1249,8 +1249,14 @@ fn header_from_block(uid: u32, uidvalidity: u32, size: u32, flags: Vec<String>, 
     }
 }
 
-fn query_all_server_uids(stream: &mut BufReader<native_tls::TlsStream<TcpStream>>) -> Result<Vec<u32>, CoreError> {
-    let search_cmd = "S01 UID SEARCH ALL\r\n";
+/// `UID SEARCH <criteria>` in the selected folder. `None` unless the server
+/// finished with OK, so an interrupted answer is never taken as complete.
+fn search_uids(
+    stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
+    tag: &str,
+    criteria: &str,
+) -> Result<Option<Vec<u32>>, CoreError> {
+    let search_cmd = format!("{tag} UID SEARCH {criteria}\r\n");
     stream
         .get_mut()
         .write_all(search_cmd.as_bytes())
@@ -1261,21 +1267,81 @@ fn query_all_server_uids(stream: &mut BufReader<native_tls::TlsStream<TcpStream>
     loop {
         let mut line = String::new();
         if stream.read_line(&mut line).is_err() || line.is_empty() {
-            break;
+            return Ok(None);
         }
         if let Some(rest) = line.strip_prefix("* SEARCH") {
-            for token in rest.split_whitespace() {
-                if let Ok(uid) = token.parse::<u32>() {
-                    uids.push(uid);
-                }
-            }
+            uids.extend(rest.split_whitespace().filter_map(|t| t.parse::<u32>().ok()));
         }
-        if line.starts_with("S01 OK") || line.starts_with("S01 NO") || line.starts_with("S01 BAD") {
-            break;
+        if line.starts_with(&format!("{tag} OK")) {
+            return Ok(Some(uids));
+        }
+        if line.starts_with(&format!("{tag} NO")) || line.starts_with(&format!("{tag} BAD")) {
+            return Ok(None);
         }
     }
+}
 
-    Ok(uids)
+/// Read / star state and removals of the stored messages of one folder,
+/// as the server has them now (§6.3 `syncing_flags`): changes made by other
+/// programs or devices, found without downloading anything per message.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FolderFlagState {
+    pub folder: String,
+    pub role: String,
+    pub uidvalidity: u32,
+    /// Stored UIDs that are unread on the server (all others are read).
+    pub unseen: Vec<u32>,
+    /// Stored UIDs that carry a star on the server.
+    pub flagged: Vec<u32>,
+    /// Stored UIDs the server no longer has (deleted or moved elsewhere).
+    pub removed: Vec<u32>,
+}
+
+/// Compare the server's UNSEEN / FLAGGED / ALL answers with the stored UIDs.
+/// `all`: `None` when the list of the folder's UIDs is not known to be
+/// complete; nothing is reported as removed then.
+pub fn folder_flag_state(
+    folder: &str,
+    role: &str,
+    uidvalidity: u32,
+    known: &imap_folders::KnownFolder,
+    all: Option<&[u32]>,
+    unseen: &[u32],
+    flagged: &[u32],
+) -> FolderFlagState {
+    let only_known = |uids: &[u32]| {
+        let mut v: Vec<u32> = uids.iter().copied().filter(|u| known.uids.contains(u)).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let removed = all
+        .map(|all| {
+            let present: std::collections::HashSet<u32> = all.iter().copied().collect();
+            let mut v: Vec<u32> = known.uids.iter().copied().filter(|u| !present.contains(u)).collect();
+            v.sort_unstable();
+            v
+        })
+        .unwrap_or_default();
+    FolderFlagState {
+        folder: folder.to_string(),
+        role: role.to_string(),
+        uidvalidity,
+        unseen: only_known(unseen),
+        flagged: only_known(flagged),
+        removed,
+    }
+}
+
+/// Report a folder's server-side read / star state as `folder.flags`.
+fn push_flag_state(queue: &EventQueue, request_id: &str, account_id: &str, state: FolderFlagState) {
+    let mut payload = serde_json::to_value(&state).unwrap_or_default();
+    payload["account_id"] = serde_json::json!(account_id);
+    queue.push(
+        EventEnvelope::new("folder.flags", Some(request_id.to_string()))
+            .with_account_id(account_id.to_string())
+            .with_payload(payload),
+    );
 }
 
 fn sync_imap_account_progressive<F>(
@@ -1288,6 +1354,7 @@ fn sync_imap_account_progressive<F>(
     cancel_flag: &AtomicBool,
     opts: &SyncOptions,
     mut on_batch: F,
+    on_flags: &mut dyn FnMut(FolderFlagState),
 ) -> Result<ImapSyncResult, CoreError>
 where
     F: FnMut(&[DiscoveredFolder], &[FetchedHeader], usize, bool) -> Result<(), CoreError>,
@@ -1470,11 +1537,22 @@ where
                 break;
             }
         }
-        if !selected || exists_count == 0 {
+        if !selected {
+            continue;
+        }
+        // Known state is keyed by role, or by the remote name for on-demand folders.
+        let known_key = if *role == imap_folders::ROLE_FOLDER { mailbox.as_str() } else { *role };
+        let known_same = known.and_then(|k| k.get(known_key)).filter(|k| k.uidvalidity == uidvalidity);
+        if exists_count == 0 {
+            // An empty folder: every stored message was removed elsewhere.
+            if let Some(k) = known_same.filter(|k| !k.uids.is_empty()) {
+                on_flags(folder_flag_state(mailbox, role, uidvalidity, k, Some(&[]), &[], &[]));
+            }
             continue;
         }
 
-        let mut server_uids = query_all_server_uids(&mut stream)?;
+        let all_complete = search_uids(&mut stream, "S01", "ALL")?;
+        let mut server_uids = all_complete.clone().unwrap_or_default();
         if server_uids.is_empty() {
             let uid_cmd = format!("S02 FETCH 1:{} (UID)\r\n", exists_count);
             let _ = stream.get_mut().write_all(uid_cmd.as_bytes());
@@ -1500,8 +1578,6 @@ where
         }
 
         // Only what is not stored locally yet (UIDVALIDITY-aware, §4.2).
-        // Known state is keyed by role, or by the remote name for on-demand folders.
-        let known_key = if *role == imap_folders::ROLE_FOLDER { mailbox.as_str() } else { *role };
         let missing = imap_folders::missing_uids(&server_uids, uidvalidity, known.and_then(|k| k.get(known_key)));
         let total_missing = missing.len();
         let mut processed_so_far = 0;
@@ -1549,6 +1625,19 @@ where
             }
             if !batch_headers.is_empty() {
                 on_batch(&folders, &batch_headers, 0, false)?;
+            }
+        }
+
+        // Read / star changes and removals made by other programs, for the
+        // messages stored before this sync: two short searches per folder.
+        if let Some(k) = known_same.filter(|k| !k.uids.is_empty())
+            && !cancel_flag.load(Ordering::SeqCst)
+        {
+            let unseen = search_uids(&mut stream, "F01", "UNSEEN")?;
+            let flagged = search_uids(&mut stream, "F02", "FLAGGED")?;
+            if let (Some(unseen), Some(flagged)) = (unseen, flagged) {
+                let all = all_complete.as_deref();
+                on_flags(folder_flag_state(mailbox, role, uidvalidity, k, all, &unseen, &flagged));
             }
         }
     }
@@ -3069,6 +3158,8 @@ impl EasyMailCore {
                         // Locally stored UIDs per folder for this account only (§4.2).
                         let known_c = imap_folders::parse_known(&params, &acct.id);
                         let opts_c = SyncOptions::from_params(&params, &acct.id, only_folder.clone());
+                        let (flags_q, flags_req, flags_acct) =
+                            (event_queue.clone(), request_id_task.clone(), acct.id.clone());
 
                         let res = tokio::task::spawn_blocking(move || {
                             sync_imap_account_progressive(
@@ -3094,6 +3185,7 @@ impl EasyMailCore {
                                     eq_c.push(evt);
                                     Ok(())
                                 },
+                                &mut |state| push_flag_state(&flags_q, &flags_req, &flags_acct, state),
                             )
                         })
                         .await;
@@ -3420,6 +3512,8 @@ impl EasyMailCore {
                                 }
                                 Ok(())
                             },
+                            // A new account has nothing stored to compare with.
+                            &mut |_| {},
                         )
                     })
                     .await;
@@ -4054,6 +4148,18 @@ impl EasyMailCore {
     pub fn set_remote_flag(&self, message_id: &str, flag: &str, add: bool) -> CoreResult<()> {
         let (acct, mailbox, uid) = resolve_message_target(&self.accounts, &self.folder_names, message_id.trim())?;
         self.with_imap(&acct, |imap| imap_ops::store_flag(imap, &mailbox, uid, flag, add))
+    }
+
+    /// Apply a flag change made offline after checking the server's current
+    /// state (§6.4 conflict detection).
+    pub fn set_remote_flag_checked(
+        &self,
+        message_id: &str,
+        flag: &str,
+        add: bool,
+    ) -> CoreResult<imap_ops::FlagOutcome> {
+        let (acct, mailbox, uid) = resolve_message_target(&self.accounts, &self.folder_names, message_id.trim())?;
+        self.with_imap(&acct, |imap| imap_ops::store_flag_checked(imap, &mailbox, uid, flag, add))
     }
 
     /// Run rule actions for messages on the runtime (never on the caller's

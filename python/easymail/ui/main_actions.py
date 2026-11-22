@@ -104,6 +104,45 @@ def is_unread(msg: Dict[str, Any]) -> bool:
     return str(msg.get("status") or "Nová") not in ("Přečteno", "Viděno")
 
 
+READ_TEXT, UNREAD_TEXT = "Přečteno", "Nepřečteno"
+
+
+def is_starred(msg: Dict[str, Any]) -> bool:
+    return bool(msg.get("is_flagged") or msg.get("flagged"))
+
+
+def set_read_state(msg: Dict[str, Any], read: bool) -> None:
+    """The only way a row's read state changes: flag and text together."""
+    msg["is_read"] = bool(read)
+    msg["status"] = READ_TEXT if read else UNREAD_TEXT
+
+
+def set_star_state(msg: Dict[str, Any], starred: bool) -> None:
+    msg["is_flagged"] = msg["flagged"] = bool(starred)
+
+
+def read_state_from_flags(msg: Dict[str, Any]) -> None:
+    """Rows built from server headers carry IMAP flags only (`\\Seen`, `\\Flagged`)."""
+    flags = msg.get("flags")
+    if "is_read" in msg or not isinstance(flags, list):
+        return
+    lower = {str(f).lower() for f in flags}
+    set_read_state(msg, "\\seen" in lower)
+    set_star_state(msg, "\\flagged" in lower)
+
+
+def take_flag_state(target: Dict[str, Any], source: Dict[str, Any]) -> bool:
+    """Copy the read / star state of a fresher row; True when it differed."""
+    changed = False
+    if "is_read" in source and is_unread(target) != is_unread(source):
+        set_read_state(target, not is_unread(source))
+        changed = True
+    if ("is_flagged" in source or "flagged" in source) and is_starred(target) != is_starred(source):
+        set_star_state(target, is_starred(source))
+        changed = True
+    return changed
+
+
 def sender_address(raw: str) -> Tuple[str, str]:
     name, addr = email.utils.parseaddr(raw or "")
     return name.strip(), addr.strip()
@@ -479,6 +518,10 @@ class MainWindowActions:
             self.announce("Ve složce nejsou žádné nepřečtené zprávy.")
             return
         ids = [str(m.get("id") or "") for m in unread]
+        for m in unread:  # shown at once; what the server refuses is put back
+            set_read_state(m, True)
+        self.messages = self.ordered_view(self.all_messages)
+        self._populate_message_list()
 
         def work() -> List[str]:
             failed = []
@@ -491,11 +534,12 @@ class MainWindowActions:
 
         def done(failed: Any, error: Optional[Exception]) -> None:
             failed = set(failed or [])
-            for m in unread:
-                if str(m.get("id")) not in failed:
-                    m["status"], m["is_read"] = "Přečteno", True
-            self.messages = self.ordered_view(self.all_messages)
-            self._populate_message_list()
+            if failed:
+                for m in unread:
+                    if str(m.get("id")) in failed:
+                        set_read_state(m, False)
+                self.messages = self.ordered_view(self.all_messages)
+                self._populate_message_list()
             ok = len(ids) - len(failed)
             self.announce(f"Označeno jako přečtené: {ok} zpráv." + (f" Nepodařilo se: {len(failed)}." if failed else ""))
 
@@ -785,7 +829,7 @@ class MainWindowActions:
                 text += f"; z místní mezipaměti bylo odebráno {report['cached_messages']} zpráv"
             if report.get("rules"):
                 text += (f"; pravidel, která do ní přesouvala zprávy, je {report['rules']}: "
-                         "neprovádějí se, upravte je v Nástroje, Pravidla a filtry")
+                         "neprovádějí se, upravte je v nabídce Nástroje, Pravidla zpráv")
             self.announce(text + ".")
 
         self._in_background(lambda: self.core.folder_status(account_id, remote), counted)

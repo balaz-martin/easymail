@@ -32,6 +32,13 @@ folder's cache.
    then refresh up to 500 older headers that lack Content-Type / threading
    fields. The stored state of every folder is passed along, so each folder
    fetches only new mail.
+   Then, for the messages stored before (same UIDVALIDITY), the read / star
+   state as the server has it now (`syncing_flags`): `UID SEARCH UNSEEN` and
+   `UID SEARCH FLAGGED`, compared with the stored UIDs, plus the UIDs the
+   server no longer has (`UID SEARCH ALL` finished with OK; an empty folder
+   counts too). The cache follows (`folder.flags` → `messages.flags_updated`
+   for the open list), except changes the user made locally that still wait
+   for the server or were made in the last two minutes.
 4. Store folders (parent from the delimiter, only if the parent is listed);
    after a `LIST` that ended with OK, remove folders the server no longer has
    (never INBOX) and report what was removed.
@@ -54,11 +61,27 @@ opt-in. Attachments are decoded from the cached message only when saved.
 | Copy | `UID COPY` | — |
 | Delete | move to `\Trash` | no Trash → error, never a permanent delete |
 | Delete in Trash / Shift+Delete | `\Deleted` + `UID EXPUNGE` (UIDPLUS) | plain `EXPUNGE` only if `UID SEARCH DELETED` finds no other message; otherwise the flag is removed and an error reported |
-| Read / star | `UID STORE ±FLAGS.SILENT` | offline: kept as pending, applied when online |
+| Read / star | shown in the list at once, then `UID STORE ±FLAGS.SILENT`; a refusal puts the old state back. Viewing a message marks it read (setting, optional delay) | offline: kept as pending, applied when online (see below) |
 | New folder | `CREATE` (+`SUBSCRIBE`); subfolder name uses the parent's delimiter from `LIST` | `NIL` delimiter or `\Noinferiors` → error |
 | Rename folder | `RENAME` at the same level (parent and delimiter from `LIST`), subscription moved; cache, search index and move rules follow | INBOX, special folders and folders with subfolders are refused |
 | Delete folder | `UNSUBSCRIBE` + `DELETE` after a confirmation that names the server's message count; cache removed, rules that moved mail there are reported | INBOX, special folders and folders with subfolders are refused |
 | Empty Trash | `STORE 1:* +FLAGS (\Deleted)` + `EXPUNGE` in Trash, after confirmation | — |
+
+### Offline changes and other clients (§6.4)
+
+Each pending read / star change keeps the state before the first offline
+change (`base`); changing it back offline cancels the item, so nothing is sent.
+When online again every item is applied only after `UID FETCH uid (FLAGS)`:
+
+* the server still has the old state → `UID STORE`;
+* another client already made the same change → nothing is written;
+* the message (or its folder) is gone, deleted or moved by another client →
+  a conflict reported to the user with the subject; the next sync updates the cache;
+* no connection or sign-in → the item and all later ones are kept for the next time.
+
+Without CONDSTORE (`UNCHANGEDSINCE`) the time between the FETCH and the STORE
+is not protected; for a single on/off flag the only effect is that a change
+made by another client in that moment is followed by the user's one.
 
 A connection lost after a command was sent → `IMAP_CONFLICT` / `imap.result_unknown`;
 the local cache is not changed and the next sync re-checks.

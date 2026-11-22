@@ -282,7 +282,7 @@ def create_default_actions() -> List[Action]:
         ),
         Action(
             action_id="view.toggle_preview",
-            name_cs="Zobrazit/skrýt náhled zprávy",
+            name_cs="Zobrazit nebo skrýt náhled zprávy",
             description_cs="Přepnout viditelnost panelu náhledu zprávy",
             scope=ActionScope.GLOBAL,
             default_shortcut="F8",
@@ -370,7 +370,7 @@ def create_default_actions() -> List[Action]:
         ),
         Action(
             action_id="view.compact_braille",
-            name_cs="Kompaktní zobrazení pro Braillský řádek",
+            name_cs="Kompaktní zobrazení pro braillský řádek",
             description_cs="Kratší texty řádků seznamu zpráv; význam stavů se nemění",
             scope=ActionScope.GLOBAL,
             checkable=True,
@@ -453,7 +453,7 @@ def create_default_actions() -> List[Action]:
         ),
         Action(
             action_id="msg.mark_read",
-            name_cs="Označit jako přečtené / nepřečtené",
+            name_cs="Označit jako přečtené nebo nepřečtené",
             description_cs="Přepnout stav přečtení zprávy",
             scope=ActionScope.MESSAGE_LIST,
             default_shortcut="Ctrl+Q",
@@ -540,7 +540,7 @@ def create_default_actions() -> List[Action]:
         ),
         Action(
             action_id="composer.toggle_bcc",
-            name_cs="Zobrazit/skrýt Skrytá (Bcc)",
+            name_cs="Zobrazit nebo skrýt pole Skrytá kopie (Bcc)",
             description_cs="Přepnout zobrazení pole skryté kopie",
             scope=ActionScope.COMPOSER,
             default_shortcut="Ctrl+Shift+B",
@@ -565,11 +565,11 @@ def create_default_actions() -> List[Action]:
         ),
         Action(
             action_id="tools.rules",
-            name_cs="Pravidla a filtry zpráv...",
-            description_cs="Nastavení automatických pravidel pro poštu",
+            name_cs="Pravidla zpráv...",
+            description_cs="Pravidla, která automaticky třídí příchozí zprávy",
             scope=ActionScope.GLOBAL,
             default_shortcut=None,
-            announcement_template="Pravidla pro zprávy",
+            announcement_template="Pravidla zpráv",
         ),
         Action(
             action_id="tools.empty_trash",
@@ -590,11 +590,11 @@ def create_default_actions() -> List[Action]:
         ),
         Action(
             action_id="tools.settings",
-            name_cs="Předvolby a nastavení...",
-            description_cs="Zobrazit globální nastavení programu",
+            name_cs="Nastavení...",
+            description_cs="Nastavení programu EasyMail",
             scope=ActionScope.GLOBAL,
             default_shortcut="Ctrl+,",
-            announcement_template="Nastavení aplikace",
+            announcement_template="Nastavení",
         ),
         # Help / Nápověda
         Action(

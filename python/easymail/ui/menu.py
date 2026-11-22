@@ -67,7 +67,7 @@ def show_about_dialog(parent: Optional[wx.Window] = None) -> None:
         f"EasyMail {APP_VERSION}\n\n"
         "© Martin Baláž, 2026\n\n"
         "Přístupný, bezpečný a spolehlivý poštovní klient pro Windows a Linux, "
-        "ovladatelný z klávesnice a s podporou odečítačů obrazovky a Braillských řádků.\n\n"
+        "ovladatelný z klávesnice a s podporou odečítačů obrazovky a braillských řádků.\n\n"
         "Licence: proprietární software, všechna práva vyhrazena.\n\n"
         f"Komponenty třetích stran: {THIRD_PARTY}."
     )

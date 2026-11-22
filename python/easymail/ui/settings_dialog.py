@@ -18,7 +18,7 @@ class SettingsDialog(wx.Dialog):
     def __init__(
         self,
         parent: Optional[wx.Window],
-        title: str = "Předvolby a nastavení",
+        title: str = "Nastavení",
         settings: Optional[Settings] = None,
         accounts: Optional[List[Dict[str, Any]]] = None,
     ):

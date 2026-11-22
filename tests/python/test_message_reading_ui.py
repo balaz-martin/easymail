@@ -138,6 +138,7 @@ def test_main_window_toggle_read_state(wx_app):
     mock_core.change_message_flag.return_value = "done"
 
     frame = EasyMailMainWindow(core=mock_core)
+    frame.settings.values["display.mark_read_on_view"] = False
     frame._in_background = run_inline
     try:
         frame.messages = [
@@ -146,7 +147,7 @@ def test_main_window_toggle_read_state(wx_app):
         frame._populate_message_list()
         frame.list_messages.Select(0)
 
-        # Toggle read: changed only after the server confirmed it
+        # Toggle read: shown at once, sent to the server in the background
         frame.toggle_current_read_state()
         mock_core.change_message_flag.assert_called_with("m-1", "seen", True)
         assert frame.messages[0]["status"] == "P\u0159e\u010dteno"
@@ -157,7 +158,7 @@ def test_main_window_toggle_read_state(wx_app):
         assert frame.messages[0]["status"] == "Nep\u0159e\u010dteno"
         assert frame.list_messages.GetItemText(0, 0) == "Nep\u0159e\u010dteno"
 
-        # Server refuses: the state stays and the refusal is announced.
+        # Server refuses: the old state is put back and the refusal is announced.
         mock_core.change_message_flag.side_effect = RuntimeError("IMAP_CONFLICT")
         frame.toggle_current_read_state()
         assert frame.messages[0]["status"] == "Nep\u0159e\u010dteno"
