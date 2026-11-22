@@ -820,6 +820,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
 
                 # Preload cached messages from local SQLite storage immediately
                 self._load_cached_messages_sync()
+                wx.CallAfter(self.startup_storage_tasks)
 
                 if first_inbox_item:
                     self.tree_folders.SelectItem(first_inbox_item)
@@ -3174,7 +3175,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
 
     def show_settings_dialog(self) -> None:
         """Settings (§27.4): stored in the encrypted database and applied at once."""
-        dlg = SettingsDialog(self, settings=self.settings, accounts=self.accounts)
+        dlg = SettingsDialog(self, settings=self.settings, accounts=self.accounts, core=self.core)
         try:
             if dlg.ShowModal() != wx.ID_OK or dlg.result is None:
                 self.SetStatusText("Změny nastavení zrušeny", 0)
@@ -3328,6 +3329,49 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 self.SetStatusText("Offline", 1)
             except Exception:
                 pass
+
+    def startup_storage_tasks(self) -> None:
+        """At start: announce a restore done at this start, then make the
+        automatic backup when the newest one is older than the setting."""
+        if not self.core or not hasattr(self.core, "storage_info"):
+            return
+        try:
+            raw = self.core.take_restore_result() if hasattr(self.core, "take_restore_result") else None
+            if raw:
+                result = json.loads(raw)
+                if result.get("ok"):
+                    text = "Záloha byla obnovena. Předchozí stav databáze je uložen mezi zálohami."
+                else:
+                    text = (f"Zálohu se nepodařilo obnovit ({result.get('code') or 'chyba'}); "
+                            "aplikace pokračuje s dosavadní databází.")
+                wx.MessageBox(text, "Obnova zálohy", wx.OK | wx.ICON_INFORMATION, self)
+                self.SetStatusText(text, 0)
+        except Exception:
+            pass
+        days = int(self.settings.get("storage.backup_interval_days") or 0)
+        if days <= 0:
+            return
+        try:
+            info = json.loads(self.core.storage_info())
+        except Exception:
+            return
+        import datetime
+
+        newest = next((b for b in info.get("backups") or [] if str(b.get("name", "")).startswith("easymail-")), None)
+        if newest:
+            try:
+                age = datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(newest["modified"])
+                if age < datetime.timedelta(days=days):
+                    return
+            except (KeyError, TypeError, ValueError):
+                pass
+        keep = int(self.settings.get("storage.backup_keep"))
+
+        def done(_r: Any, error: Optional[Exception]) -> None:
+            if error is not None:
+                self.SetStatusText(f"Automatickou zálohu se nepodařilo vytvořit ({getattr(error, 'code', error)}).", 0)
+
+        self._in_background(lambda: self.core.backup_database(keep), done)
 
     def _on_periodic_sync(self) -> None:
         if self.core and self.accounts and not self._core_offline():

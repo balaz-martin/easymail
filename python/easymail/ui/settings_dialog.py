@@ -21,11 +21,13 @@ class SettingsDialog(wx.Dialog):
         title: str = "Nastavení",
         settings: Optional[Settings] = None,
         accounts: Optional[List[Dict[str, Any]]] = None,
+        core: Any = None,
     ):
         super().__init__(parent, title=title, size=(720, 560), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.SetName(title)
         self.original = settings or Settings()
         self.accounts = accounts or []
+        self.core = core  # Úložiště: backups and restore run through the core
         self.controls: Dict[str, wx.Window] = {}
         self.signatures: Dict[str, str] = dict(self.original.get("composer.signatures"))
         self.result: Optional[Settings] = None
@@ -101,6 +103,11 @@ class SettingsDialog(wx.Dialog):
             desc = wx.StaticText(page, label=self._description(spec))
             desc.Wrap(620)
             sizer.Add(desc, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        if category == "storage" and self.core is not None and hasattr(self.core, "storage_info"):
+            from easymail.ui.storage_panel import StoragePanel
+
+            self.storage_panel = StoragePanel(page, self.core, self.original)
+            sizer.Add(self.storage_panel, 1, wx.EXPAND)
         page.SetSizer(sizer)
         return page
 

@@ -8,7 +8,7 @@
 //! and dedicated draft/outbox/sending methods with persistent SQLite storage.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use easymail_core::logging::{LogEvent, LogLevel, Logger, RotatingFileSink};
@@ -114,6 +114,7 @@ pub(crate) fn open_encrypted_storage_with(
     if let Some(parent) = db_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    apply_pending_restore(db_path, &key);
     let mut db = Database::open(db_path, &key)?;
 
     let legacy = db.legacy_account_passwords()?;
@@ -130,6 +131,106 @@ pub(crate) fn open_encrypted_storage_with(
     }
     let _ = db.deduplicate_accounts();
     Ok(db)
+}
+
+// --- backups and restore (§5.5, §27.4 Storage) ----------------------------
+
+const RESTORE_MARKER: &str = "restore-pending.json";
+const RESTORE_RESULT: &str = "restore-result.json";
+
+fn backups_dir(db_path: &Path) -> PathBuf {
+    db_path.parent().unwrap_or_else(|| Path::new(".")).join("backups")
+}
+
+/// A backup named by the user interface: only a file name inside the backups
+/// folder, never a path elsewhere.
+fn backup_file(db_path: &Path, name: &str) -> Result<PathBuf, CoreError> {
+    let bad = || CoreError::new_code(ErrorCode::StorageCorrupt, "backup.invalid_name");
+    let file = Path::new(name).file_name().and_then(|f| f.to_str()).ok_or_else(bad)?;
+    if file != name || !file.ends_with(".db") {
+        return Err(bad());
+    }
+    Ok(backups_dir(db_path).join(file))
+}
+
+/// Backups, newest first: `(name, bytes, modified RFC 3339)`.
+fn list_backups(db_path: &Path) -> Vec<(String, u64, String)> {
+    let mut out: Vec<(String, u64, String, std::time::SystemTime)> = std::fs::read_dir(backups_dir(db_path))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let meta = e.metadata().ok()?;
+            (meta.is_file() && name.ends_with(".db")).then(|| {
+                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                let at: chrono::DateTime<chrono::Utc> = modified.into();
+                (name, meta.len(), at.to_rfc3339(), modified)
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.0.cmp(&a.0)));
+    out.into_iter().map(|(n, b, at, _)| (n, b, at)).collect()
+}
+
+/// Open a backup with the key and check it: the same test a restore needs.
+fn verify_backup(path: &Path, key: &[u8; easymail_storage::DATABASE_KEY_LEN]) -> Result<(), CoreError> {
+    let copy = Database::open(path, key)?;
+    copy.integrity_check()?;
+    copy.get_applied_versions()?;
+    Ok(())
+}
+
+/// Restore scheduled by the user, done before the database is opened. The
+/// backup is checked again; the current database is kept as a backup
+/// (`pre-restore-…`); the outcome is left for the UI to announce. A failed
+/// restore leaves the current database as it is.
+fn apply_pending_restore(db_path: &Path, key: &[u8; easymail_storage::DATABASE_KEY_LEN]) {
+    let dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let marker = dir.join(RESTORE_MARKER);
+    let Ok(text) = std::fs::read_to_string(&marker) else { return };
+    let _ = std::fs::remove_file(&marker); // never a restore loop
+    let name = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("backup").and_then(|b| b.as_str()).map(str::to_string))
+        .unwrap_or_default();
+    let outcome = (|| -> Result<String, CoreError> {
+        let source = backup_file(db_path, &name)?;
+        verify_backup(&source, key)?;
+        let fail = |k: &str| CoreError::new_code(ErrorCode::StorageCorrupt, k);
+        let keep = backups_dir(db_path).join(format!("pre-restore-{}.db", chrono::Utc::now().format("%Y%m%d-%H%M%S")));
+        if db_path.exists() {
+            std::fs::rename(db_path, &keep).map_err(|_| fail("restore.keep_failed"))?;
+            for ext in ["-wal", "-shm"] {
+                let side = PathBuf::from(format!("{}{ext}", db_path.display()));
+                if side.exists() {
+                    let _ = std::fs::rename(&side, PathBuf::from(format!("{}{ext}", keep.display())));
+                }
+            }
+        }
+        if std::fs::copy(&source, db_path).is_err() {
+            let _ = std::fs::rename(&keep, db_path); // put the current one back
+            return Err(fail("restore.copy_failed"));
+        }
+        Ok(keep.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())
+    })();
+    let result = match outcome {
+        Ok(kept) => serde_json::json!({ "ok": true, "backup": name, "previous_kept_as": kept }),
+        Err(e) => serde_json::json!({ "ok": false, "backup": name, "code": e.code, "message_key": e.message_key }),
+    };
+    let _ = std::fs::write(dir.join(RESTORE_RESULT), result.to_string());
+}
+
+/// Delete the oldest automatic backups beyond `keep` (`easymail-*.db`; backups
+/// kept before a restore are left alone). Returns the removed names.
+fn prune_backups(db_path: &Path, keep: usize) -> Vec<String> {
+    list_backups(db_path)
+        .into_iter()
+        .filter(|(n, ..)| n.starts_with("easymail-"))
+        .skip(keep.max(1))
+        .filter(|(n, ..)| std::fs::remove_file(backups_dir(db_path).join(n)).is_ok())
+        .map(|(n, ..)| n)
+        .collect()
 }
 
 fn open_encrypted_storage(db_path: &str) -> Result<Database, CoreError> {
@@ -2717,6 +2818,96 @@ impl EasyMailCorePy {
         self.inner.read().unwrap().is_offline()
     }
 
+    /// Storage overview (§27.4): JSON `{data_dir, database_path, database_bytes,
+    /// backups: [{name, bytes, modified}], restore_pending}`.
+    fn storage_info(&self) -> String {
+        let db_path = PathBuf::from(&self.db_path);
+        let dir = db_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+        let pending = std::fs::read_to_string(dir.join(RESTORE_MARKER))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("backup").cloned());
+        serde_json::json!({
+            "data_dir": dir.to_string_lossy(),
+            "database_path": db_path.to_string_lossy(),
+            "database_bytes": size(&db_path) + size(&wal),
+            "backups": list_backups(&db_path).into_iter()
+                .map(|(name, bytes, modified)| serde_json::json!({ "name": name, "bytes": bytes, "modified": modified }))
+                .collect::<Vec<_>>(),
+            "restore_pending": pending,
+        })
+        .to_string()
+    }
+
+    /// Encrypted, verified backup now (§5.5); afterwards only the newest
+    /// `keep` automatic backups are kept. JSON `{backup, counts, removed}`.
+    #[pyo3(signature = (keep = 5))]
+    fn backup_database(&self, py: Python<'_>, keep: usize) -> PyResult<String> {
+        if self.db_path == ":memory:" {
+            return Err(core_error_to_pyerr(&CoreError::new_code(ErrorCode::StorageLocked, "storage.not_persistent")));
+        }
+        let db_arc = self.database.clone();
+        let db_path = PathBuf::from(&self.db_path);
+        py.detach(move || {
+            let key = get_or_create_master_key(create_default_secret_store().as_ref()).map_err(secret_error)?;
+            let dir = backups_dir(&db_path);
+            std::fs::create_dir_all(&dir)
+                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "backup.dir_failed"))?;
+            let name = format!("easymail-{}.db", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+            let counts = {
+                let guard = db_arc.lock().map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.busy"))?;
+                let db =
+                    guard.as_ref().ok_or_else(|| CoreError::new_code(ErrorCode::StorageLocked, "storage.not_open"))?;
+                db.backup_to(&dir.join(&name), &key)?
+            };
+            let removed = prune_backups(&db_path, keep);
+            Ok(serde_json::json!({
+                "backup": name,
+                "counts": counts.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+                "removed": removed,
+            })
+            .to_string())
+        })
+        .map_err(|e: CoreError| core_error_to_pyerr(&e))
+    }
+
+    /// Check a backup and restore it at the next start (the open database is
+    /// never replaced while running). Raises when the backup cannot be used.
+    fn schedule_restore(&self, py: Python<'_>, backup_name: String) -> PyResult<()> {
+        let db_path = PathBuf::from(&self.db_path);
+        py.detach(move || {
+            let key = get_or_create_master_key(create_default_secret_store().as_ref()).map_err(secret_error)?;
+            let path = backup_file(&db_path, &backup_name)?;
+            verify_backup(&path, &key)?;
+            let dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+            std::fs::write(dir.join(RESTORE_MARKER), serde_json::json!({ "backup": backup_name }).to_string())
+                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "restore.schedule_failed"))
+        })
+        .map_err(|e: CoreError| core_error_to_pyerr(&e))
+    }
+
+    fn cancel_restore(&self) {
+        let db_path = PathBuf::from(&self.db_path);
+        let _ = std::fs::remove_file(db_path.parent().unwrap_or_else(|| Path::new(".")).join(RESTORE_MARKER));
+    }
+
+    fn delete_backup(&self, backup_name: String) -> PyResult<()> {
+        let path = backup_file(Path::new(&self.db_path), &backup_name).map_err(|e| core_error_to_pyerr(&e))?;
+        std::fs::remove_file(path)
+            .map_err(|_| core_error_to_pyerr(&CoreError::new_code(ErrorCode::StorageCorrupt, "backup.delete_failed")))
+    }
+
+    /// Outcome of a restore done at this start (JSON), once; `None` otherwise.
+    fn take_restore_result(&self) -> Option<String> {
+        let db_path = PathBuf::from(&self.db_path);
+        let file = db_path.parent().unwrap_or_else(|| Path::new(".")).join(RESTORE_RESULT);
+        let text = std::fs::read_to_string(&file).ok()?;
+        let _ = std::fs::remove_file(&file);
+        Some(text)
+    }
+
     /// Database maintenance (§26.5): a safe checkpoint, an encrypted backup
     /// that is verified by opening it like a restore, and only then VACUUM and
     /// an integrity check. Returns JSON `{backup_path, counts}`; nothing is
@@ -3474,6 +3665,64 @@ mod sync_persistence_tests {
             "account_id": acct, "folder": "INBOX", "role": "inbox", "uidvalidity": 7,
             "unseen": [1, 2, 3], "flagged": [], "removed": []}));
         assert!(apply_flag_state(&db, &evt2).is_none());
+    }
+
+    #[test]
+    fn backups_are_listed_pruned_and_restored_at_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("em-restore-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("easymail.db");
+        let key = easymail_crypto::generate_database_key();
+        {
+            let mut db = Database::open(&db_path, &key).unwrap();
+            db.apply_migrations(easymail_storage::migrations::MIGRATIONS).unwrap();
+            db.save_settings("marker", "{\"v\":1}").unwrap();
+            std::fs::create_dir_all(backups_dir(&db_path)).unwrap();
+            db.backup_to(&backups_dir(&db_path).join("easymail-20260101-000000.db"), &key).unwrap();
+            db.save_settings("marker", "{\"v\":2}").unwrap(); // a later change
+        }
+        // Only file names inside the backups folder are accepted.
+        assert!(backup_file(&db_path, "..\\x.db").is_err() && backup_file(&db_path, "x.txt").is_err());
+        assert_eq!(list_backups(&db_path)[0].0, "easymail-20260101-000000.db");
+
+        // Scheduled restore: applied before the database opens; the current one is kept.
+        std::fs::write(dir.join(RESTORE_MARKER), r#"{"backup": "easymail-20260101-000000.db"}"#).unwrap();
+        apply_pending_restore(&db_path, &key);
+        assert!(!dir.join(RESTORE_MARKER).exists(), "never a restore loop");
+        let result: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(RESTORE_RESULT)).unwrap()).unwrap();
+        assert_eq!(result["ok"], true);
+        let db = Database::open(&db_path, &key).unwrap();
+        assert_eq!(db.load_settings("marker").unwrap().as_deref(), Some("{\"v\":1}"), "the backup's state");
+        drop(db);
+        let kept = result["previous_kept_as"].as_str().unwrap().to_string();
+        let previous = Database::open(&backups_dir(&db_path).join(&kept), &key).unwrap();
+        assert_eq!(previous.load_settings("marker").unwrap().as_deref(), Some("{\"v\":2}"), "nothing is lost");
+        drop(previous);
+
+        // A broken backup is refused and the database stays.
+        std::fs::write(backups_dir(&db_path).join("easymail-20260102-000000.db"), b"not a database").unwrap();
+        std::fs::write(dir.join(RESTORE_MARKER), r#"{"backup": "easymail-20260102-000000.db"}"#).unwrap();
+        apply_pending_restore(&db_path, &key);
+        let result: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(RESTORE_RESULT)).unwrap()).unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(
+            Database::open(&db_path, &key).unwrap().load_settings("marker").unwrap().as_deref(),
+            Some("{\"v\":1}")
+        );
+
+        // Retention: the newest automatic backups stay, pre-restore copies too.
+        for n in 3..9 {
+            std::fs::write(backups_dir(&db_path).join(format!("easymail-2026010{n}-000000.db")), b"x").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let removed = prune_backups(&db_path, 3);
+        assert_eq!(removed.len(), 5);
+        let left: Vec<String> = list_backups(&db_path).into_iter().map(|b| b.0).collect();
+        assert!(left.contains(&"easymail-20260108-000000.db".to_string()) && left.contains(&kept));
+        assert_eq!(left.iter().filter(|n| n.starts_with("easymail-")).count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -119,7 +119,7 @@ def test_main_window_loads_saves_and_applies_settings(wx_app, monkeypatch):
         assert not w._sync_timer.IsRunning()
 
         class Dlg:
-            def __init__(self, parent, settings=None, accounts=None):
+            def __init__(self, parent, settings=None, accounts=None, core=None):
                 self.result = Settings(dict(settings.values, **{"sync.interval_minutes": 30,
                                                                  "display.compact_braille": False}))
 

@@ -1,0 +1,107 @@
+"""Nastavení, Úložiště: backups and restore through the core (§27.4)."""
+
+import json
+from unittest.mock import MagicMock
+
+import pytest
+import wx
+
+from easymail.settings import Settings
+from easymail.ui import storage_panel
+from easymail.ui.settings_dialog import SettingsDialog
+from easymail.ui.storage_panel import StoragePanel, backup_label, human_size
+
+
+@pytest.fixture(scope="module")
+def wx_app():
+    app = wx.App.Get()
+    created = app is None
+    if created:
+        app = wx.App()
+    yield app
+    if created:
+        app.Destroy()
+
+
+def inline(work, done):
+    try:
+        result, error = work(), None
+    except Exception as e:  # noqa: BLE001
+        result, error = None, e
+    done(result, error)
+
+
+def fake_core(backups):
+    core = MagicMock()
+    state = {"backups": list(backups), "pending": None}
+    core.storage_info.side_effect = lambda: json.dumps({
+        "data_dir": "C:/data/EasyMail", "database_bytes": 3 * 1024 * 1024,
+        "backups": state["backups"], "restore_pending": state["pending"]})
+
+    def backup(keep):
+        state["backups"].insert(0, {"name": "easymail-20261122-120000.db", "bytes": 1000,
+                                    "modified": "2026-11-22T12:00:00+00:00"})
+        return json.dumps({"backup": "easymail-20261122-120000.db", "removed": ["easymail-old.db"]})
+
+    core.backup_database.side_effect = backup
+    core.schedule_restore.side_effect = lambda name: state.__setitem__("pending", name)
+    core.delete_backup.side_effect = lambda name: state.__setitem__(
+        "backups", [b for b in state["backups"] if b["name"] != name])
+    return core, state
+
+
+OLD = {"name": "easymail-20261101-080000.db", "bytes": 2 * 1024 * 1024, "modified": "2026-11-01T08:00:00+00:00"}
+
+
+def test_labels_are_readable():
+    assert human_size(3 * 1024 * 1024) == "3,0 MB"
+    label = backup_label(OLD)
+    assert "2026" in label and "2,0 MB" in label
+    assert "stav před obnovou" in backup_label(dict(OLD, name="pre-restore-1.db"))
+
+
+def test_backup_restore_and_delete(wx_app, monkeypatch):
+    core, state = fake_core([OLD])
+    frame = wx.Frame(None)
+    panel = StoragePanel(frame, core, Settings(), run=inline)
+    try:
+        assert panel.txt_location.GetValue() == "C:/data/EasyMail"
+        assert panel.lbl_size.GetLabel() == "Velikost databáze: 3,0 MB"
+        assert panel.list.GetCount() == 1
+
+        panel.backup_now()
+        core.backup_database.assert_called_with(5)  # the retention setting
+        assert panel.list.GetCount() == 2 and "Odebráno starších záloh: 1" in panel.lbl_status.GetLabel()
+
+        answers = iter([wx.NO, wx.YES])
+        monkeypatch.setattr(storage_panel.wx, "MessageBox", lambda *a, **k: next(answers))
+        panel.list.SetSelection(1)
+        panel.restore_selected()
+        assert state["pending"] is None and "zrušena" in panel.lbl_status.GetLabel()
+        panel.list.SetSelection(1)
+        panel.restore_selected()
+        assert state["pending"] == OLD["name"]
+        assert "příštím spuštění" in panel.lbl_status.GetLabel()
+
+        core.schedule_restore.side_effect = RuntimeError("STORAGE_CORRUPT")
+        monkeypatch.setattr(storage_panel.wx, "MessageBox", lambda *a, **k: wx.YES)
+        panel.restore_selected()
+        assert "poškozená" in panel.lbl_status.GetLabel()
+
+        panel.list.SetSelection(0)
+        panel.delete_selected()
+        assert [b["name"] for b in state["backups"]] == [OLD["name"]]
+        assert panel.lbl_status.GetLabel() == "Záloha smazána."
+    finally:
+        frame.Destroy()
+
+
+def test_settings_dialog_has_the_storage_page(wx_app):
+    core, _ = fake_core([])
+    dlg = SettingsDialog(None, settings=Settings(), accounts=[], core=core)
+    try:
+        assert hasattr(dlg, "storage_panel") and dlg.storage_panel.list.GetString(0) == "Zatím žádná záloha."
+        assert not dlg.storage_panel.btn_restore.IsEnabled()
+        assert {"storage.backup_interval_days", "storage.backup_keep"} <= set(dlg.controls)
+    finally:
+        dlg.Destroy()

@@ -213,6 +213,13 @@ Jednopísmenné zkratky jsou ve výchozím stavu vypnuté (bezpečný režim
 v Nastavení, Přístupnost), aby nedošlo k nechtěné akci při psaní.
 
 Zkratky platné v aktuálním místě ukáže příkaz [help.shortcuts].
+
+Úložiště a zálohy (Nastavení, Úložiště): umístění dat a velikost databáze,
+šifrované zálohy s tlačítky Zálohovat nyní, Obnovit vybranou zálohu a Smazat
+vybranou zálohu. Automatická záloha se vytvoří při spuštění, je-li poslední
+starší než nastavený počet dní; ponechá se nastavený počet nejnovějších záloh.
+Obnova proběhne při příštím spuštění aplikace a současná databáze se přitom
+uloží jako záloha. Zálohy obsahují jen místní data; pošta na serveru se nemění.
 """),
     ("Řešení problémů", """\
 Zpráva chybí v Doručené poště: podívejte se do Nevyžádané pošty; o tom, kam

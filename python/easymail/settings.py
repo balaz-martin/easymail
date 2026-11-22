@@ -118,6 +118,12 @@ SETTINGS: List[Setting] = [
             "Když text zmiňuje přílohu a žádná není připojena, zeptá se před odesláním. Jen doporučení.", True),
     Setting("composer.signatures", "composer", "Podpisy účtů",
             "Podpis se vloží pod text nové zprávy podle zvoleného účtu odesílatele.", {}, kind="signatures"),
+    Setting("storage.backup_interval_days", "storage", "Automatická záloha (dny)",
+            "Při spuštění aplikace se vytvoří šifrovaná záloha, je-li poslední starší než tento počet dní. "
+            "0 znamená jen ručně (tlačítko Zálohovat nyní).", 7, kind="int", minimum=0, maximum=60),
+    Setting("storage.backup_keep", "storage", "Uchovávat záloh",
+            "Kolik nejnovějších automatických záloh se ponechá; starší se po nové záloze smažou. "
+            "Kopie uložené před obnovou se nemažou.", 5, kind="int", minimum=1, maximum=30),
 ]
 
 BY_KEY: Dict[str, Setting] = {s.key: s for s in SETTINGS}
