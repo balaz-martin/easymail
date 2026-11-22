@@ -36,7 +36,7 @@ MENU_LAYOUT: List[tuple] = [
         "folder.rename", "folder.delete", "folder.properties",
     ]),
     ("&Zobrazit", [
-        "view.toggle_preview", "view.toggle_statusbar", "view.compact_braille", None,
+        "view.toggle_preview", "view.toggle_statusbar", "view.compact_braille", "view.list_columns", None,
         ("Seřadit &podle", [
             "view.sort_date", "view.sort_sender", "view.sort_subject", "view.sort_size", "view.sort_read",
             None, "view.sort_descending",
@@ -116,18 +116,37 @@ class EasyMailMenuBar(wx.MenuBar):
             text = f"{text}\t{action.current_shortcut}"
 
         item_id = wx.NewIdRef()
-        kind = wx.ITEM_CHECK if (is_check or action.checkable) else wx.ITEM_NORMAL
+        if action.radio_group:
+            kind = wx.ITEM_RADIO
+        else:
+            kind = wx.ITEM_CHECK if (is_check or action.checkable) else wx.ITEM_NORMAL
         item = wx.MenuItem(menu, item_id, text, action.description_cs, kind)
         menu.Append(item)
         self.menu_item_map[item_id] = action_id
         self.items_by_action.setdefault(action_id, []).append(item)
         item.Enable(bool(action.is_enabled and self.is_available(action_id)))
-        if kind == wx.ITEM_CHECK:
+        if kind in (wx.ITEM_CHECK, wx.ITEM_RADIO):
             item.Check(bool(self.is_checked(action_id)))
 
         if self.dispatcher:
-            wx.GetApp().Bind(wx.EVT_MENU, lambda evt, aid=action_id: self.dispatcher(aid), id=item_id)
+            wx.GetApp().Bind(wx.EVT_MENU, lambda evt, aid=action_id: self._dispatch(aid), id=item_id)
         return item
+
+    def _dispatch(self, action_id: str) -> None:
+        self.dispatcher(action_id)
+        # wx ticks a check item itself on click; show the real state (an
+        # action can fail, e.g. offline mode that could not be switched).
+        self.refresh_checks()
+
+    def refresh_checks(self) -> None:
+        """Every check and radio item shows the window's current state, also
+        after a change made by a keyboard shortcut (called when a menu opens)."""
+        for action_id, items in self.items_by_action.items():
+            for item in items:
+                if item.IsCheckable():
+                    checked = bool(self.is_checked(action_id))
+                    if item.IsChecked() != checked:
+                        item.Check(checked)
 
     def set_checked(self, action_id: str, checked: bool) -> None:
         for item in self.items_by_action.get(action_id, []):

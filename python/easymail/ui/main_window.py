@@ -25,6 +25,7 @@ from easymail.ui.account_wizard import (
     get_gui_session_path,
     strip_secrets,
 )
+from easymail.ui.columns_dialog import DEFAULT_COLUMNS, MESSAGE_COLUMNS, normalize_columns
 from easymail.ui.composer_window import (
     MessageComposerWindow,
     extract_email_address,
@@ -43,6 +44,8 @@ from easymail.ui.main_actions import (
     read_state_from_flags,
     set_read_state,
     set_star_state,
+    attachments_from_content_type,
+    set_attachment_state,
     take_flag_state,
 )
 from easymail.ui.menu import EasyMailMenuBar, show_about_dialog
@@ -527,6 +530,7 @@ class VirtualMessageListCtrl(wx.ListCtrl):
         self._items: List[Dict[str, Any]] = []
         # Compact Braille rows: shorter texts, same states and meaning (§10.3).
         self.compact = False
+        self.columns: List[str] = list(DEFAULT_COLUMNS)
 
     def set_items(self, items: List[Dict[str, Any]]) -> None:
         self._items = items
@@ -535,36 +539,58 @@ class VirtualMessageListCtrl(wx.ListCtrl):
     def get_items(self) -> List[Dict[str, Any]]:
         return self._items
 
+    def set_columns(self, keys: List[str]) -> None:
+        """Show these columns in this order (screen readers read them so)."""
+        self.columns = normalize_columns(keys)
+        self.DeleteAllColumns()
+        for i, key in enumerate(self.columns):
+            label, width = MESSAGE_COLUMNS[key]
+            self.InsertColumn(i, label, width=width)
+        self.Refresh()
+
     def OnGetItemText(self, item: int, column: int) -> str:
-        if 0 <= item < len(self._items):
-            m = self._items[item]
-            if column == 0:
-                # The star is also spelled out: state never by symbol alone (§11.1).
-                flagged = ", s hvězdičkou" if m.get("is_flagged") or m.get("flagged") else ""
-                if "is_read" in m and not (m.get("outbox") or m.get("draft")):
-                    status_txt = UNREAD_TEXT if is_unread(m) else READ_TEXT
-                else:
-                    status_txt = str(m.get("status", UNREAD_TEXT))
-                pending = ", čeká na připojení" if m.get("pending_flags") else ""
-                return f"{status_txt}{flagged}{pending}"
-            elif column == 1:
+        if not 0 <= item < len(self._items) or not 0 <= column < len(self.columns):
+            return ""
+        return self.cell_text(self._items[item], self.columns[column])
+
+    def cell_text(self, m: Dict[str, Any], key: str) -> str:
+        """Text of one cell; `key` is a column of MESSAGE_COLUMNS."""
+        if key == "status":
+            # The star is also spelled out: state never by symbol alone (§11.1).
+            flagged = ", s hvězdičkou" if m.get("is_flagged") or m.get("flagged") else ""
+            if m.get("has_attachments") is True:
+                flagged += ", s přílohou"
+            if "is_read" in m and not (m.get("outbox") or m.get("draft")):
+                status_txt = UNREAD_TEXT if is_unread(m) else READ_TEXT
+            else:
+                status_txt = str(m.get("status", UNREAD_TEXT))
+            pending = ", čeká na připojení" if m.get("pending_flags") else ""
+            return f"{status_txt}{flagged}{pending}"
+        elif key == "sender":
+            # Sent mail shows its recipients here, unless they have a column of their own.
+            if m.get("from_sender") is not None and "recipients" in self.columns:
+                sender = clean_header_text(m.get("from_sender", ""))
+            else:
                 sender = clean_header_text(m.get("sender", ""))
-                if self.compact:
-                    name = sender.split("<")[0].strip().strip('"')
-                    return name or sender
-                return sender
-            elif column == 2:
-                subject = clean_header_text(m.get("subject", ""))
-                pos = m.get("thread_position")
-                if pos:
-                    index, size = pos
-                    return f"{subject} (konverzace {index} z {size})" if size > 1 else subject
-                return subject
-            elif column == 3:
-                date = clean_header_text(m.get("date", ""))
-                return compact_date(date) if self.compact else date
-            elif column == 4:
-                return str(m.get("size", ""))
+            if self.compact:
+                name = sender.split("<")[0].strip().strip('"')
+                return name or sender
+            return sender
+        elif key == "recipients":
+            to = clean_header_text(m.get("recipients", ""))
+            return (to.split("<")[0].strip().strip('"') or to) if self.compact else to
+        elif key == "subject":
+            subject = clean_header_text(m.get("subject", ""))
+            pos = m.get("thread_position")
+            if pos:
+                index, size = pos
+                return f"{subject} (konverzace {index} z {size})" if size > 1 else subject
+            return subject
+        elif key == "date":
+            date = clean_header_text(m.get("date", ""))
+            return compact_date(date) if self.compact else date
+        elif key == "size":
+            return str(m.get("size", ""))
         return ""
 
 
@@ -615,6 +641,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.registry.safe_single_letter = bool(self.settings.get("accessibility.safe_single_letter"))
         self._sync_timer: Optional[wx.Timer] = None
         self._mark_read_timer: Optional[wx.Timer] = None
+        self._programmatic_selection = False
         self._mark_read_target: Optional[Dict[str, Any]] = None
         self.event_log = EventLog()
 
@@ -655,6 +682,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             self.registry, dispatcher=self.on_action, is_available=self.has_action, is_checked=self.is_action_checked
         )
         self.SetMenuBar(self.menu_bar)
+        # Ticks always show the real state when a menu opens (§11.1).
+        self.Bind(wx.EVT_MENU_OPEN, self._on_menu_open)
 
         # Status bar
         self.status_bar = self.CreateStatusBar(2)
@@ -892,11 +921,9 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.list_messages = VirtualMessageListCtrl(self.panel_messages)
         self.list_messages.SetName("Seznam zpráv")
         self.list_messages.SetHelpText("Seznam zpráv ve složce. Pohyb šipkami nahoru a dolů. Enter otevře zprávu.")
-        self.list_messages.InsertColumn(0, "Stav", width=100)
-        self.list_messages.InsertColumn(1, "Odesílatel", width=180)
-        self.list_messages.InsertColumn(2, "Předmět", width=300)
-        self.list_messages.InsertColumn(3, "Datum", width=140)
-        self.list_messages.InsertColumn(4, "Velikost", width=80)
+        self.list_messages.set_columns(self.settings.get("display.list_columns"))
+        # Context menu key, Shift+F10 or right click: message actions and columns.
+        self.list_messages.Bind(wx.EVT_CONTEXT_MENU, self.on_message_list_context_menu)
         self.list_messages.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_message_selected)
         self.list_messages.Bind(wx.EVT_LIST_ITEM_FOCUSED, self.on_message_selected)
         self.list_messages.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.on_message_activated)
@@ -1809,6 +1836,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                     m["body"] = text_body
                     m["attachments"] = attachments
                     m["body_loaded"] = True
+                    if set_attachment_state(m, attachments):
+                        self.list_messages.RefreshItem(idx)
 
             idx = self.list_messages.GetFirstSelected()
             if 0 <= idx < len(self.messages):
@@ -1949,12 +1978,15 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 continue
             item["subject"] = clean_header_text(item.get("subject", ""))
             if role == "sent":
+                item.setdefault("from_sender", clean_header_text(item.get("sender", "")))
                 to = clean_header_text(item.get("recipients", "")) or "(bez příjemce)"
                 item["sender"] = to if str(to).startswith("Komu:") else f"Komu: {to}"
             else:
                 item["sender"] = clean_header_text(item.get("sender", ""))
             item["date"] = clean_header_text(item.get("date", ""))
             read_state_from_flags(item)
+            if item.get("has_attachments") is None and item.get("content_type"):
+                item["has_attachments"] = attachments_from_content_type(item["content_type"])
             message_timestamp(item)  # computed once, cached on the row
             cleaned_incoming.append(item)
         return cleaned_incoming
@@ -2080,8 +2112,14 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.list_messages.Refresh()
 
         if count > 0:
-            self.list_messages.Select(target_idx)
-            self.list_messages.Focus(target_idx)
+            # Selected by the application (folder opened, sync batch), not by
+            # the user: this never counts as having read the message.
+            self._programmatic_selection = True
+            try:
+                self.list_messages.Select(target_idx)
+                self.list_messages.Focus(target_idx)
+            finally:
+                self._programmatic_selection = False
 
     def _remove_message_from_list_and_refocus(self, msg_id: Optional[str]) -> None:
         if not msg_id:
@@ -2221,7 +2259,18 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                     self._request_message_body(msg)
 
             self.SetStatusText(f"Zpráva: {clean_subj} od {clean_sender}", 0)
-            self._schedule_mark_read(msg)
+            if self._user_selected_message():
+                self._schedule_mark_read(msg)
+            elif self._mark_read_timer is not None:
+                self._mark_read_timer.Stop()
+
+    def _user_selected_message(self) -> bool:
+        """The user chose the row (keyboard or mouse in the list), as opposed
+        to the application selecting it while loading or updating the list."""
+        if getattr(self, "_programmatic_selection", False):
+            return False
+        focus = wx.Window.FindFocus()
+        return focus is not None and focus in (self.list_messages, self.txt_preview)
 
     def _schedule_mark_read(self, msg: Dict[str, Any]) -> None:
         """Setting "mark read on display": immediately or after the set delay,
@@ -2735,6 +2784,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 m["body_loaded"] = True
             if attachments is not None:
                 m["attachments"] = attachments
+                if set_attachment_state(m, attachments):
+                    self.list_messages.RefreshItem(idx)
             self.list_messages.RefreshItem(idx)
 
         if self._current_selected_msg_id == msg_id:
@@ -2931,15 +2982,23 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
 
     def toggle_preview(self) -> None:
         if self.preview_visible:
+            # Focus inside the hidden pane would be lost: back to the list.
+            focus = wx.Window.FindFocus()
+            in_preview = focus is not None and (focus is self.preview_panel or self.preview_panel.IsDescendant(focus))
             self.splitter_vertical.Unsplit(self.preview_panel)
             self.preview_visible = False
+            if in_preview:
+                self.list_messages.SetFocus()
             self.SetStatusText("Náhled zprávy skryt", 0)
         else:
-            self.splitter_vertical.SplitHorizontally(
-                self.list_messages, self.preview_panel, 350
-            )
+            # The same two panes as at start: the list's panel, not the list itself
+            # (the splitter only accepts its own children).
+            self.splitter_vertical.SplitHorizontally(self.panel_messages, self.preview_panel, 350)
+            self.preview_panel.Show()
             self.preview_visible = True
             self.SetStatusText("Náhled zprávy zobrazen", 0)
+        if getattr(self, "menu_bar", None) is not None:
+            self.menu_bar.refresh_checks()
 
     def show_settings_dialog(self) -> None:
         """Settings (§27.4): stored in the encrypted database and applied at once."""
@@ -3051,6 +3110,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         if changed is None or "display.show_preview" in changed:
             if bool(st.get("display.show_preview")) != self.preview_visible:
                 self.toggle_preview()
+        if changed is not None and "display.list_columns" in changed:
+            self.list_messages.set_columns(st.get("display.list_columns"))
         if changed is None or "display.show_status_bar" in changed:
             bar = self.GetStatusBar()
             if bar.IsShown() != bool(st.get("display.show_status_bar")):
@@ -3293,6 +3354,11 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         if old is not None and old is not self.menu_bar:
             old.Destroy()
         self._setup_shortcuts()
+
+    def _on_menu_open(self, event: wx.MenuEvent) -> None:
+        if getattr(self, "menu_bar", None) is not None:
+            self.menu_bar.refresh_checks()
+        event.Skip()
 
     def on_close(self, event: wx.CloseEvent) -> None:
         """Safe shutdown."""

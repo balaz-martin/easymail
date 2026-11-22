@@ -29,7 +29,7 @@ folder's cache.
 3. INBOX, the first Sent folder and the folder open in the UI, then, with the
    setting "Synchronizovat všechny složky" (off by default), every other
    selectable folder: fetch headers of UIDs not stored yet (chunks of 200),
-   then refresh up to 500 older headers that lack Content-Type / threading
+   then refresh up to 2,000 older headers that lack Content-Type / threading
    fields. The stored state of every folder is passed along, so each folder
    fetches only new mail.
    Then, for the messages stored before (same UIDVALIDITY), the read / star

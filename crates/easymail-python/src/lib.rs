@@ -272,7 +272,8 @@ fn known_sync_state(db: &Database, account_ids: &[String]) -> serde_json::Value 
         for role in [imap_folders::ROLE_INBOX, imap_folders::ROLE_SENT] {
             let Some(folder_id) = role_folder_id(db, account_id, role) else { continue };
             if let Ok(Some((uidvalidity, uids))) = db.messages().known_folder_state(account_id, &folder_id) {
-                let refresh = db.messages().uids_missing_header_fields(account_id, &folder_id, 500).unwrap_or_default();
+                let refresh =
+                    db.messages().uids_missing_header_fields(account_id, &folder_id, 2000).unwrap_or_default();
                 roles.insert(
                     role.to_string(),
                     serde_json::json!({ "uidvalidity": uidvalidity, "uids": uids, "refresh": refresh }),
@@ -293,7 +294,7 @@ fn known_sync_state(db: &Database, account_ids: &[String]) -> serde_json::Value 
                 continue;
             }
             if let Ok(Some((uidvalidity, uids))) = db.messages().known_folder_state(account_id, &f.id) {
-                let refresh = db.messages().uids_missing_header_fields(account_id, &f.id, 500).unwrap_or_default();
+                let refresh = db.messages().uids_missing_header_fields(account_id, &f.id, 2000).unwrap_or_default();
                 roles.insert(
                     f.remote_name.clone(),
                     serde_json::json!({ "uidvalidity": uidvalidity, "uids": uids, "refresh": refresh }),
@@ -1756,7 +1757,7 @@ impl EasyMailCorePy {
                 let fid = deterministic_folder_id(&account, &folder);
                 let mut state = serde_json::Map::new();
                 if let Ok(Some((uidvalidity, uids))) = db.messages().known_folder_state(&account, &fid) {
-                    let refresh = db.messages().uids_missing_header_fields(&account, &fid, 500).unwrap_or_default();
+                    let refresh = db.messages().uids_missing_header_fields(&account, &fid, 2000).unwrap_or_default();
                     state.insert(
                         folder.clone(),
                         serde_json::json!({ "uidvalidity": uidvalidity, "uids": uids, "refresh": refresh }),

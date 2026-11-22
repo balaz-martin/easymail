@@ -1926,7 +1926,7 @@ fn fetch_imap_messages_raw(
 }
 
 /// Older messages whose headers are refreshed per folder and sync.
-const MAX_HEADER_REFRESH: usize = 500;
+const MAX_HEADER_REFRESH: usize = 2000;
 
 /// TLS for IMAP and SMTP: certificate chain and host name are always
 /// validated against the system trust store (§17, no downgrade).

@@ -131,6 +131,27 @@ def read_state_from_flags(msg: Dict[str, Any]) -> None:
     set_star_state(msg, "\\flagged" in lower)
 
 
+def attachments_from_content_type(content_type: str) -> Optional[bool]:
+    """Same estimate as the core's list rows: `multipart/mixed` or a single
+    non-text part means attachments; unknown (no Content-Type yet) is None."""
+    main = str(content_type or "").split(";")[0].strip().lower()
+    if not main:
+        return None
+    return main == "multipart/mixed" or not (main.startswith("multipart/") or main.startswith("text/"))
+
+
+def set_attachment_state(msg: Dict[str, Any], attachments: Any) -> bool:
+    """After the body was read the attachments are known exactly; True when
+    the row changed."""
+    if not isinstance(attachments, list):
+        return False
+    has = len(attachments) > 0
+    if msg.get("has_attachments") is has:
+        return False
+    msg["has_attachments"] = has
+    return True
+
+
 def take_flag_state(target: Dict[str, Any], source: Dict[str, Any]) -> bool:
     """Copy the read / star state of a fresher row; True when it differed."""
     changed = False
@@ -139,6 +160,9 @@ def take_flag_state(target: Dict[str, Any], source: Dict[str, Any]) -> bool:
         changed = True
     if ("is_flagged" in source or "flagged" in source) and is_starred(target) != is_starred(source):
         set_star_state(target, is_starred(source))
+        changed = True
+    if source.get("has_attachments") is not None and target.get("has_attachments") is None:
+        target["has_attachments"] = source["has_attachments"]  # learnt later (older headers)
         changed = True
     return changed
 
@@ -225,6 +249,7 @@ class MainWindowActions:
             "view.sort_descending": self.toggle_sort_direction,
             "view.toggle_statusbar": self.toggle_status_bar,
             "view.compact_braille": self.toggle_compact_braille,
+            "view.list_columns": self.show_columns_dialog,
             "view.toggle_threads": self.toggle_threads,
             "msg.mark_all_read": self.mark_all_read,
             "msg.mark_spam": self.mark_selected_spam,
@@ -246,7 +271,12 @@ class MainWindowActions:
         return handlers
 
     def is_action_checked(self, action_id: str) -> bool:
+        if action_id.startswith("view.sort_") and action_id != "view.sort_descending":
+            return getattr(self, "_sort_key", "date") == action_id[len("view.sort_"):]
+        if action_id.startswith("view.filter_"):
+            return getattr(self, "_filter", "all") == action_id[len("view.filter_"):]
         return {
+            "view.toggle_preview": bool(getattr(self, "preview_visible", True)),
             "view.sort_descending": getattr(self, "_sort_descending", True),
             "view.toggle_statusbar": bool(self.GetStatusBar() and self.GetStatusBar().IsShown()),
             "view.compact_braille": getattr(self, "_compact_braille", False),
@@ -506,6 +536,91 @@ class MainWindowActions:
         self.list_messages.Refresh()
         self.menu_bar.set_checked("view.compact_braille", self._compact_braille)
         self.announce("Kompaktní zobrazení zapnuto." if self._compact_braille else "Kompaktní zobrazení vypnuto.")
+
+    # --- message list columns and context menu (§11.1) ------------------------
+
+    LIST_MENU_ACTIONS = ("msg.reply", "msg.reply_all", "msg.forward", None,
+                         "msg.mark_read", "msg.toggle_star", "msg.move", "msg.copy", None,
+                         "msg.delete", "msg.delete_permanent")
+
+    def on_message_list_context_menu(self, _event: Any) -> None:
+        """Message actions with their shortcuts, then the list's columns."""
+        from easymail.ui.columns_dialog import MESSAGE_COLUMNS
+
+        menu = wx.Menu()
+        for action_id in self.LIST_MENU_ACTIONS:
+            if action_id is None:
+                menu.AppendSeparator()
+                continue
+            action = self.registry.get(action_id) if self.registry else None
+            if action is None or not action.is_enabled:
+                continue
+            label = action.name_cs + (f"\t{action.current_shortcut}" if action.current_shortcut else "")
+            entry = menu.Append(wx.ID_ANY, label)
+            entry.Enable(self._get_selected_message() is not None)
+            self.Bind(wx.EVT_MENU, lambda _e, a=action_id: self.on_action(a), entry)
+        menu.AppendSeparator()
+        columns = wx.Menu()
+        shown = list(self.list_messages.columns)
+        for key, (label, _w) in MESSAGE_COLUMNS.items():
+            entry = columns.AppendCheckItem(wx.ID_ANY, label)
+            entry.Check(key in shown)
+            self.Bind(wx.EVT_MENU, lambda _e, k=key: self.toggle_list_column(k), entry)
+        columns.AppendSeparator()
+        arrange = columns.Append(wx.ID_ANY, "Uspořádat sloupce...")
+        self.Bind(wx.EVT_MENU, lambda _e: self.show_columns_dialog(), arrange)
+        reset = columns.Append(wx.ID_ANY, "Výchozí sloupce")
+        self.Bind(wx.EVT_MENU, lambda _e: self.set_list_columns(None), reset)
+        menu.AppendSubMenu(columns, "S&loupce")
+        self.list_messages.PopupMenu(menu)
+        menu.Destroy()
+
+    def toggle_list_column(self, key: str) -> None:
+        from easymail.ui.columns_dialog import MESSAGE_COLUMNS
+
+        shown = list(self.list_messages.columns)
+        label = MESSAGE_COLUMNS[key][0]
+        if key in shown:
+            if len(shown) == 1:
+                self.announce("Alespoň jeden sloupec musí zůstat zobrazený.")
+                return
+            shown.remove(key)
+            self.set_list_columns(shown, f"Sloupec {label} skryt.")
+        else:
+            # A shown column goes to the end; the dialog changes the order.
+            self.set_list_columns(shown + [key], f"Sloupec {label} zobrazen na konci.")
+
+    def show_columns_dialog(self) -> None:
+        from easymail.ui.columns_dialog import ColumnsDialog
+
+        dlg = ColumnsDialog(self, self.list_messages.columns)
+        try:
+            if dlg.ShowModal() != wx.ID_OK or dlg.result is None:
+                self.announce("Sloupce se nezměnily.")
+                return
+            chosen = dlg.result
+        finally:
+            dlg.Destroy()
+        self.set_list_columns(chosen)
+
+    def set_list_columns(self, keys: Optional[List[str]], text: str = "") -> None:
+        """Show and remember the columns (`None`: the default ones)."""
+        from easymail.settings import Settings
+        from easymail.ui.columns_dialog import DEFAULT_COLUMNS, columns_text, normalize_columns
+
+        keys = normalize_columns(keys if keys is not None else DEFAULT_COLUMNS)
+        self.list_messages.set_columns(keys)
+        values = dict(self.settings.values, **{"display.list_columns": keys})
+        updated = Settings(values)
+        updated.extra = dict(self.settings.extra)
+        self.settings = updated
+        saved = ""
+        try:
+            if self.core and hasattr(self.core, "save_settings"):
+                updated.save(self.core)
+        except Exception as e:
+            saved = f" Nastavení se nepodařilo uložit ({getattr(e, 'code', e)}); platí do ukončení aplikace."
+        self.announce(f"{text + ' ' if text else ''}Sloupce seznamu: {columns_text(keys)}.{saved}")
 
     # --- message actions -------------------------------------------------------
 

@@ -401,7 +401,8 @@ def _row(w, uid):
 
 def test_viewing_a_message_marks_it_read_at_once_on_the_server_too(win):
     w, core, _ = win
-    w.settings.values["display.mark_read_on_view"] = True
+    w.settings.values.update({"display.mark_read_on_view": True, "display.mark_read_delay": 0})
+    w._user_selected_message = lambda: True
     core.change_message_flag.return_value = "done"
     core.get_message_body.return_value = None
     row = _row(w, 3)
@@ -414,6 +415,7 @@ def test_viewing_a_message_marks_it_read_at_once_on_the_server_too(win):
 def test_with_a_delay_only_the_message_still_selected_is_marked(win):
     w, core, _ = win
     w.settings.values.update({"display.mark_read_on_view": True, "display.mark_read_delay": 2})
+    w._user_selected_message = lambda: True
     core.change_message_flag.reset_mock()
     w.on_message_selected(_Sel(_row(w, 3)))
     assert w._mark_read_timer.IsRunning() and not core.change_message_flag.called
@@ -460,3 +462,172 @@ def test_synced_rows_bring_the_read_state_with_them(win):
     w._merge_incoming_messages([{"uid": 3, "account_id": ACCT, "folder_role": "inbox", "subject": "S3",
                                  "sender": "Eva", "date": "", "flags": ["\\Seen", "\\Flagged"]}])
     assert m3["is_read"] is True and m3["is_flagged"] is True
+
+
+def test_rows_the_application_selects_are_never_marked_read(win):
+    w, core, _ = win
+    w.settings.values.update({"display.mark_read_on_view": True, "display.mark_read_delay": 0})
+    core.change_message_flag.reset_mock()
+    # Folder opened / sync batch: the list selects its first row by itself.
+    w._populate_message_list()
+    w.on_message_selected(_Sel(_row(w, 3)))  # focus is not in the list either
+    assert not core.change_message_flag.called
+    assert all(m["is_read"] is False for m in w.all_messages if m["uid"] in (1, 3))
+    assert next(m for m in w.all_messages if m["uid"] == 3)["status"] != "Přečteno"
+
+
+def test_menu_ticks_show_offline_preview_sort_and_filter(win):
+    w, core, _ = win
+    bar = w.GetMenuBar()
+    item = lambda aid: bar.items_by_action[aid][0]  # noqa: E731
+    offline = item("app.offline_toggle")
+    assert offline.IsCheckable() and item("view.toggle_preview").IsCheckable()
+    assert item("view.sort_date").GetKind() == wx.ITEM_RADIO
+    assert item("view.filter_all").GetKind() == wx.ITEM_RADIO
+
+    core.is_offline.return_value = True  # switched by a shortcut or at start
+    bar.refresh_checks()
+    assert offline.IsChecked()
+    w.on_action("view.sort_subject")
+    w.on_action("view.filter_unread")
+    bar.refresh_checks()
+    assert item("view.sort_subject").IsChecked() and not item("view.sort_date").IsChecked()
+    assert item("view.filter_unread").IsChecked() and not item("view.filter_all").IsChecked()
+    w.on_action("view.toggle_preview")
+    bar.refresh_checks()
+    assert item("view.toggle_preview").IsChecked() == w.preview_visible
+
+    # A failed switch never leaves a wrong tick.
+    core.is_offline.return_value = False
+    core.set_offline.side_effect = RuntimeError("x")
+    offline.Check(True)  # what wx does on click
+    bar._dispatch("app.offline_toggle")
+    assert not offline.IsChecked()
+
+
+def test_f8_hides_and_shows_the_preview_again_and_again(win):
+    w, _core, _ = win
+    for _ in range(3):
+        w.on_action("view.toggle_preview")
+        assert not w.preview_visible and not w.splitter_vertical.IsSplit()
+        assert status(w) == "Náhled zprávy skryt"
+        w.on_action("view.toggle_preview")
+        assert w.preview_visible and w.splitter_vertical.IsSplit()
+        assert w.splitter_vertical.GetWindow2() is w.preview_panel
+        assert w.GetMenuBar().items_by_action["view.toggle_preview"][0].IsChecked()
+
+
+def test_attachments_are_spelled_out_in_the_row(win):
+    w, _core, _ = win
+    assert w.list_messages.OnGetItemText(_row(w, 2), 0) == "Přečteno, s přílohou"
+    assert "příloh" not in w.list_messages.OnGetItemText(_row(w, 3), 0)
+
+
+def test_new_synced_mail_shows_its_attachment_at_once(win):
+    w, _core, _ = win
+    w._merge_incoming_messages([{"uid": 9, "account_id": ACCT, "folder_role": "inbox", "subject": "Faktura",
+                                 "sender": "Eva", "date": "", "flags": [],
+                                 "content_type": "multipart/mixed; boundary=x"}])
+    w._merge_incoming_messages([{"uid": 10, "account_id": ACCT, "folder_role": "inbox", "subject": "Text",
+                                 "sender": "Eva", "date": "", "flags": [],
+                                 "content_type": "multipart/alternative; boundary=y"}])
+    assert w.list_messages.OnGetItemText(_row(w, 9), 0) == "Nepřečteno, s přílohou"
+    assert w.list_messages.OnGetItemText(_row(w, 10), 0) == "Nepřečteno"
+
+
+def test_reading_the_body_corrects_the_estimate(win):
+    w, _core, _ = win
+    m3 = next(m for m in w.all_messages if m["uid"] == 3)
+    w._on_body_fetched_direct(m3["id"], "Text", [{"filename": "smlouva.pdf", "size": 10}])
+    assert m3["has_attachments"] is True and w.list_messages.OnGetItemText(_row(w, 3), 0).endswith("s přílohou")
+    m2 = next(m for m in w.all_messages if m["uid"] == 2)
+    w._on_body_fetched_direct(m2["id"], "Text", [])
+    assert m2["has_attachments"] is False
+
+
+def test_columns_can_be_chosen_and_ordered_and_are_remembered(win):
+    w, core, _ = win
+    lst = w.list_messages
+    assert [lst.GetColumn(i).GetText() for i in range(lst.GetColumnCount())] == \
+        ["Stav", "Od", "Předmět", "Datum", "Velikost"]
+    row = _row(w, 3)
+    w.set_list_columns(["subject", "sender", "status"])
+    assert [lst.GetColumn(i).GetText() for i in range(lst.GetColumnCount())] == ["Předmět", "Od", "Stav"]
+    assert lst.OnGetItemText(row, 0) == "S3" and lst.OnGetItemText(row, 2) == "Nepřečteno"
+    assert "Sloupce seznamu: Předmět, Od, Stav." in status(w)
+    saved = json.loads(core.save_settings.call_args[0][0])
+    assert saved["display.list_columns"] == ["subject", "sender", "status"]
+
+    w.toggle_list_column("recipients")
+    assert lst.columns[-1] == "recipients" and "Komu zobrazen na konci" in status(w)
+    w.toggle_list_column("subject")
+    assert "subject" not in lst.columns
+    for key in list(lst.columns)[:-1]:
+        w.toggle_list_column(key)
+    w.toggle_list_column(lst.columns[0])
+    assert len(lst.columns) == 1 and "Alespoň jeden sloupec" in status(w)
+    w.set_list_columns(None)
+    assert lst.columns == ["status", "sender", "subject", "date", "size"]
+
+
+def test_sent_mail_shows_the_sender_when_recipients_have_their_own_column(win):
+    w, _core, _ = win
+    item = w._prepare_messages([{"uid": 5, "account_id": ACCT, "folder_role": "sent", "subject": "Nabídka",
+                                 "sender": "Jan <jan@seznam.cz>", "recipients": "Eva <eva@firma.cz>",
+                                 "date": "", "flags": ["\\Seen"]}], None, ("sent", ACCT, ""))
+    assert item, "the sent row belongs to the Sent view"
+    lst = w.list_messages
+    lst.set_columns(["sender", "subject"])
+    assert lst.cell_text(item[0], "sender").startswith("Komu: Eva")
+    lst.set_columns(["sender", "recipients"])
+    assert lst.cell_text(item[0], "sender") == "Jan <jan@seznam.cz>"
+    assert lst.cell_text(item[0], "recipients") == "Eva <eva@firma.cz>"
+
+
+def test_stored_columns_are_validated():
+    from easymail.settings import Settings
+
+    assert Settings({"display.list_columns": ["date", "x", "date", "subject"]}).get("display.list_columns") == \
+        ["date", "subject"]
+    assert Settings({"display.list_columns": []}).get("display.list_columns") == \
+        ["status", "sender", "subject", "date", "size"]
+    assert Settings().get("display.list_columns") is not Settings().get("display.list_columns")
+
+
+def test_columns_dialog_moves_hides_and_resets(wx_app):
+    from easymail.ui.columns_dialog import ColumnsDialog
+
+    dlg = ColumnsDialog(None, ["status", "sender", "subject"])
+    try:
+        assert dlg.chosen() == ["status", "sender", "subject"]
+        dlg.list.SetSelection(2)
+        dlg.move(-1)
+        assert dlg.chosen() == ["status", "subject", "sender"] and "pozice 2 z 6" in dlg.lbl_state.GetLabel()
+        dlg.list.SetSelection(0)
+        dlg.move(-1)
+        assert "na kraji" in dlg.lbl_state.GetLabel()
+        dlg.list.Check(dlg.order.index("date"), True)
+        assert dlg.chosen() == ["status", "subject", "sender", "date"]
+        dlg.reset()
+        assert dlg.chosen() == ["status", "sender", "subject", "date", "size"]
+    finally:
+        dlg.Destroy()
+
+
+def test_list_context_menu_offers_message_actions_and_columns(win, monkeypatch):
+    w, _core, _ = win
+    w.list_messages.Select(_row(w, 3))
+    seen = {}
+
+    def popup(menu, *_a):
+        seen["items"] = [i.GetItemLabelText() for i in menu.GetMenuItems()]
+        sub = next(i.GetSubMenu() for i in menu.GetMenuItems() if i.GetSubMenu())
+        seen["columns"] = [(i.GetItemLabelText(), i.IsChecked() if i.IsCheckable() else None)
+                           for i in sub.GetMenuItems() if not i.IsSeparator()]
+        return True
+
+    monkeypatch.setattr(w.list_messages, "PopupMenu", popup)
+    w.on_message_list_context_menu(None)
+    assert "Odpovědět" in seen["items"] and "Sloupce" in seen["items"]
+    assert ("Komu", False) in seen["columns"] and ("Předmět", True) in seen["columns"]
+    assert ("Uspořádat sloupce...", None) in seen["columns"]

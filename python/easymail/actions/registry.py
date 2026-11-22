@@ -39,6 +39,9 @@ class Action:
     destructive: bool = False
     # Rendered as a checkable menu item (state comes from the window).
     checkable: bool = False
+    # Rendered as one of a group of radio items (the current sort key, the
+    # current filter): screen readers say which one is chosen.
+    radio_group: Optional[str] = None
 
 
 def create_default_actions() -> List[Action]:
@@ -83,6 +86,7 @@ def create_default_actions() -> List[Action]:
             description_cs="Přepnout režim offline",
             scope=ActionScope.GLOBAL,
             default_shortcut=None,
+            checkable=True,
             announcement_template="Režim offline přepnut",
         ),
         Action(
@@ -286,6 +290,7 @@ def create_default_actions() -> List[Action]:
             description_cs="Přepnout viditelnost panelu náhledu zprávy",
             scope=ActionScope.GLOBAL,
             default_shortcut="F8",
+            checkable=True,
             announcement_template="Panel náhledu přepnut",
         ),
         Action(
@@ -294,6 +299,7 @@ def create_default_actions() -> List[Action]:
             description_cs="Seřadit seznam zpráv podle data",
             scope=ActionScope.MESSAGE_LIST,
             default_shortcut="F12",
+            radio_group="sort",
             announcement_template="Seřazeno podle data",
         ),
         Action(
@@ -301,6 +307,7 @@ def create_default_actions() -> List[Action]:
             name_cs="Seřadit podle odesílatele",
             description_cs="Seřadit seznam zpráv podle odesílatele",
             scope=ActionScope.MESSAGE_LIST,
+            radio_group="sort",
             announcement_template="Seřazeno podle odesílatele",
         ),
         Action(
@@ -308,6 +315,7 @@ def create_default_actions() -> List[Action]:
             name_cs="Seřadit podle předmětu",
             description_cs="Seřadit seznam zpráv podle předmětu",
             scope=ActionScope.MESSAGE_LIST,
+            radio_group="sort",
             announcement_template="Seřazeno podle předmětu",
         ),
         Action(
@@ -315,6 +323,7 @@ def create_default_actions() -> List[Action]:
             name_cs="Seřadit podle velikosti",
             description_cs="Seřadit seznam zpráv podle velikosti",
             scope=ActionScope.MESSAGE_LIST,
+            radio_group="sort",
             announcement_template="Seřazeno podle velikosti",
         ),
         Action(
@@ -322,6 +331,7 @@ def create_default_actions() -> List[Action]:
             name_cs="Seřadit podle stavu přečtení",
             description_cs="Nepřečtené zprávy první",
             scope=ActionScope.MESSAGE_LIST,
+            radio_group="sort",
             announcement_template="Seřazeno podle stavu přečtení",
         ),
         Action(
@@ -337,6 +347,7 @@ def create_default_actions() -> List[Action]:
             name_cs="Všechny zprávy",
             description_cs="Zobrazit všechny zprávy složky",
             scope=ActionScope.MESSAGE_LIST,
+            radio_group="filter",
             announcement_template="Zobrazeny všechny zprávy",
         ),
         Action(
@@ -344,6 +355,7 @@ def create_default_actions() -> List[Action]:
             name_cs="Jen nepřečtené",
             description_cs="Zobrazit jen nepřečtené zprávy",
             scope=ActionScope.MESSAGE_LIST,
+            radio_group="filter",
             announcement_template="Zobrazeny nepřečtené zprávy",
         ),
         Action(
@@ -351,6 +363,7 @@ def create_default_actions() -> List[Action]:
             name_cs="Jen s hvězdičkou",
             description_cs="Zobrazit jen zprávy s hvězdičkou",
             scope=ActionScope.MESSAGE_LIST,
+            radio_group="filter",
             announcement_template="Zobrazeny zprávy s hvězdičkou",
         ),
         Action(
@@ -358,6 +371,7 @@ def create_default_actions() -> List[Action]:
             name_cs="Jen s přílohami",
             description_cs="Zobrazit jen zprávy s přílohami",
             scope=ActionScope.MESSAGE_LIST,
+            radio_group="filter",
             announcement_template="Zobrazeny zprávy s přílohami",
         ),
         Action(
@@ -375,6 +389,14 @@ def create_default_actions() -> List[Action]:
             scope=ActionScope.GLOBAL,
             checkable=True,
             announcement_template="Kompaktní zobrazení přepnuto",
+        ),
+        Action(
+            action_id="view.list_columns",
+            name_cs="Sloupce seznamu zpráv...",
+            description_cs="Vybrat sloupce seznamu zpráv a jejich pořadí, ve kterém je čte čtečka obrazovky",
+            scope=ActionScope.GLOBAL,
+            default_shortcut=None,
+            announcement_template="Sloupce seznamu zpráv",
         ),
         Action(
             action_id="view.toggle_threads",
