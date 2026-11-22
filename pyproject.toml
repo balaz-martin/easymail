@@ -6,6 +6,8 @@ build-backend = "maturin"
 name = "easymail"
 version = "1.0"
 description = "Accessible desktop email client"
+license = { text = "GPL-3.0-or-later" }
+readme = "README.md"
 authors = [{ name = "Martin Baláž" }]
 requires-python = ">=3.12"
 dependencies = [
@@ -24,6 +26,11 @@ dev = [
 package = [
     "pyinstaller>=6.10",
 ]
+
+[project.urls]
+Homepage = "https://github.com/balaz-martin/easymail"
+Source = "https://github.com/balaz-martin/easymail"
+Issues = "https://github.com/balaz-martin/easymail/issues"
 
 [project.scripts]
 easymail = "easymail.app:main"

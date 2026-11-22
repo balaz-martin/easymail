@@ -24,4 +24,7 @@ large_enum_variant = "allow"
 [workspace.package]
 version = "1.0.0"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-or-later"
+authors = ["Martin Baláž"]
+repository = "https://github.com/balaz-martin/easymail"
+homepage = "https://github.com/balaz-martin/easymail"

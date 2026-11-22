@@ -29,6 +29,11 @@ AppVersion={#AppVersion}
 AppVerName=EasyMail {#VersionLabel}
 AppPublisher=Martin Baláž
 AppCopyright=© 2026 Martin Baláž
+AppPublisherURL=https://github.com/balaz-martin/easymail
+AppSupportURL=https://github.com/balaz-martin/easymail/issues
+AppUpdatesURL=https://github.com/balaz-martin/easymail/releases
+; GNU GPL 3 or later: shown before installation and installed with the program.
+LicenseFile=..\..\LICENSE
 VersionInfoVersion={#NumericVersion}
 VersionInfoProductName=EasyMail
 ; Per-user installation by default (no administrator rights needed); the
@@ -65,6 +70,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\EasyMail"; Filename: "{app}\EasyMail.exe"; Comment: "Přístupný e-mailový klient"

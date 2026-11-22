@@ -4,13 +4,52 @@ Accessible desktop e-mail client for Windows 11 and Linux, built for full
 keyboard operation, screen readers (NVDA, JAWS, Narrator, Orca) and Braille
 displays. The user interface is Czech (`cs-CZ`).
 
+*Přístupný poštovní klient pro Windows a Linux: celý ovladatelný z klávesnice,
+s podporou odečítačů obrazovky a braillských řádků. Rozhraní je česky.*
+
+Source code: <https://github.com/balaz-martin/easymail> · Licence: [GPL-3.0-or-later](LICENSE)
+
 > **Status: version 1.0, not released yet.** Not ready for everyday use. The Windows
-> installer is built unsigned (no code-signing certificate yet), and no
-> screen-reader acceptance tests have been completed. See [docs/product-requirements.md](docs/product-requirements.md) for what
-> is implemented and what is missing.
+> installer is signed only with a test certificate (no public code-signing
+> certificate yet), and no screen-reader acceptance tests have been completed.
+> See [docs/product-requirements.md](docs/product-requirements.md) for what is
+> implemented and what is missing.
 
 The normative specification is
 [EasyMail_Aider_AI_Implementation_Specification.md](EasyMail_Aider_AI_Implementation_Specification.md).
+
+## Features
+
+* **IMAP and SMTP over TLS only** (implicit TLS or STARTTLS, certificates always
+  validated); passwords or app passwords from the OS credential store, OAuth 2
+  (PKCE, system browser) for Gmail and Microsoft 365 (needs a registered client
+  ID, not configured yet).
+* **Encrypted local storage:** SQLCipher database with full-text search (FTS5);
+  its random key lives in the OS credential store.
+* **Large mailboxes:** folders with 100,000 messages open page by page; only new
+  headers are downloaded, read / star changes and deletions made on other devices
+  are picked up at every sync.
+* **Messages:** read, star, move, copy, delete (to Trash) and permanent delete;
+  folders can be created, renamed and deleted; rules move, mark or star new mail.
+* **Durable outbox:** every message is stored before sending; undo-send window;
+  a message whose delivery is unknown is never resent automatically.
+* **Offline mode:** stored mail stays readable, changes wait for the connection
+  and are applied with conflict detection.
+* **Plain text by default:** no remote content is ever loaded automatically;
+  links show their real destination and suspicious ones are explained.
+* **Accessibility first:** every control has a name, role and state; message
+  states are spelled out (“Nepřečteno, s hvězdičkou, s přílohou”); the columns
+  of the message list and their spoken order can be chosen (context menu,
+  Sloupce); compact rows for Braille displays; single-letter shortcuts are off by
+  default and every shortcut can be changed.
+
+## Installation (Windows)
+
+Download `EasyMail-1.0-setup.exe` from the
+[releases](https://github.com/balaz-martin/easymail/releases) once published, or
+build it yourself (below). The installer is a standard Inno Setup wizard in
+Czech, installs per user without administrator rights and shows the licence
+before installing.
 
 ## Supported platforms
 
@@ -34,6 +73,8 @@ Prerequisites: Rust 1.85+ (edition 2024; developed with 1.99), Python **3.12**
 (the tested version; PyO3 0.29), a C toolchain (SQLCipher and OpenSSL are compiled from source).
 
 ```powershell
+git clone https://github.com/balaz-martin/easymail.git
+cd easymail
 python3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install --require-hashes -r requirements-dev.lock
 $env:PYO3_PYTHON = "$PWD\.venv\Scripts\python.exe"
@@ -51,6 +92,13 @@ scripts\check.ps1                    # add -Integration for the tests against Gr
 The Python tests never touch real data: `tests/python/conftest.py` sets
 `EASYMAIL_DATA_DIR` to a temporary directory and `EASYMAIL_SECRET_STORE=memory`.
 
+Windows installer (Inno Setup 6 and PyInstaller; see
+[docs/decisions/0007-windows-installer.md](docs/decisions/0007-windows-installer.md)):
+
+```powershell
+scripts\build-installer.ps1          # target\installer\EasyMail-1.0-setup.exe
+```
+
 ## Where data is stored
 
 * Windows: `%LOCALAPPDATA%\EasyMail` (database `easymail.db`, encrypted backups in `backups\`).
@@ -62,6 +110,12 @@ The Python tests never touch real data: `tests/python/conftest.py` sets
 * The database key and account credentials are only in the OS credential store
   (Windows Credential Manager, Linux Secret Service). **Losing that key makes the
   local cache unreadable;** mail on the server is not affected.
+
+## Contributing and reporting problems
+
+Bugs and suggestions: [GitHub issues](https://github.com/balaz-martin/easymail/issues).
+Security problems are reported privately, never in a public issue: see
+[SECURITY.md](SECURITY.md). How to contribute: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documents
 
@@ -76,4 +130,20 @@ The Python tests never touch real data: `tests/python/conftest.py` sets
 * [Decisions (ADR)](docs/decisions/)
 * [Security policy](SECURITY.md), [Contributing](CONTRIBUTING.md)
 
-© Martin Baláž, 2026.
+## Licence
+
+Copyright © 2026 Martin Baláž.
+
+EasyMail is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+EasyMail is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the [GNU General Public License](LICENSE) for more details.
+
+Third-party components keep their own licences (wxPython / wxWidgets: wxWindows
+Library Licence; Python: PSF License; SQLCipher: BSD; OpenSSL 3: Apache 2.0;
+Rust crates: mostly MIT / Apache 2.0). OpenSSL's Apache 2.0 licence is why the
+GPL version is 3: it is not compatible with GPL version 2.

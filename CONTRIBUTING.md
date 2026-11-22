@@ -99,3 +99,9 @@ inline through a stub (see `run_inline` in the tests) instead.
 
 Czech, imperative, with a type prefix (`feat:`, `fix:`, `test:`, `docs:`, `chore:`),
 as in the existing history.
+
+## Licence of contributions
+
+EasyMail is licensed under GPL-3.0-or-later (see `LICENSE` and ADR 0009). By
+submitting a contribution you agree that it is published under the same licence.
+New dependencies must have a licence compatible with GPL version 3.

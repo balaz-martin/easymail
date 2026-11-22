@@ -68,7 +68,10 @@ def show_about_dialog(parent: Optional[wx.Window] = None) -> None:
         "© Martin Baláž, 2026\n\n"
         "Přístupný, bezpečný a spolehlivý poštovní klient pro Windows a Linux, "
         "ovladatelný z klávesnice a s podporou odečítačů obrazovky a braillských řádků.\n\n"
-        "Licence: proprietární software, všechna práva vyhrazena.\n\n"
+        "Licence: GNU General Public License verze 3 nebo novější (GPL-3.0-or-later). "
+        "Program smíte šířit a upravovat za podmínek této licence. Je poskytován bez jakékoli záruky. "
+        "Plné znění licence je v souboru LICENSE.txt ve složce programu.\n\n"
+        "Zdrojový kód: https://github.com/balaz-martin/easymail\n\n"
         f"Komponenty třetích stran: {THIRD_PARTY}."
     )
     # A plain message box: its text is fully readable by screen readers.
