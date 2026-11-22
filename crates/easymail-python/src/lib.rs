@@ -657,6 +657,36 @@ fn apply_flag_state(db: &Database, evt: &easymail_core::EventEnvelope) -> Option
     Some(serde_json::json!({ "account_id": account_id, "folder_id": folder_id, "changed": changed, "removed": gone }))
 }
 
+/// New unread inbox mail of incremental syncs (never the first download of a
+/// mailbox), collected until a sync ends; then reported once as `mail.new`
+/// `{count, accounts}` for the UI's new-mail sound.
+#[derive(Default)]
+struct NewMailTally {
+    count: usize,
+    accounts: std::collections::BTreeSet<String>,
+}
+
+impl NewMailTally {
+    fn add(&mut self, fresh: &[MessageRecord]) {
+        for r in fresh {
+            let seen = serde_json::from_str::<Vec<String>>(&r.flags)
+                .unwrap_or_default()
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("\\Seen"));
+            if !seen {
+                self.count += 1;
+                self.accounts.insert(r.account_id.clone());
+            }
+        }
+    }
+
+    /// The report for a finished sync (and a fresh start), or `None`.
+    fn take(&mut self) -> Option<serde_json::Value> {
+        let tally = std::mem::take(self);
+        (tally.count > 0).then(|| serde_json::json!({ "count": tally.count, "accounts": tally.accounts }))
+    }
+}
+
 /// Enabled rules from the database; rows that do not parse are skipped.
 fn load_rules(db: &Database) -> Vec<rules::Rule> {
     db.list_rules().unwrap_or_default().into_iter().filter_map(|r| rule_from_record(&r)).collect()
@@ -1430,6 +1460,9 @@ impl EasyMailCorePy {
         let handle = std::thread::Builder::new()
             .name("easymail-persist".to_string())
             .spawn(move || {
+                // New unread inbox mail stored since the last finished sync:
+                // reported once the sync ends, so the sound plays after all of it.
+                let mut new_mail = NewMailTally::default();
                 while let Ok(first) = rx.recv() {
                     let mut batch = vec![first];
                     while let Ok(more) = rx.try_recv() {
@@ -1444,6 +1477,7 @@ impl EasyMailCorePy {
                         && let Some(ref mut db) = *guard
                     {
                         let fresh = persist_events(db, &batch);
+                        new_mail.add(&fresh);
                         // After the headers of the same batch: new messages are stored first.
                         for evt in batch.iter().filter(|e| e.event_type == "folder.flags") {
                             if let Some(payload) = apply_flag_state(db, evt) {
@@ -1469,6 +1503,14 @@ impl EasyMailCorePy {
                                 removed_events.push(payload);
                             }
                         }
+                    }
+                    let sync_ended =
+                        batch.iter().any(|e| matches!(e.event_type.as_str(), "sync.completed" | "sync.failed"));
+                    if let Some(payload) = sync_ended.then(|| new_mail.take()).flatten() {
+                        inner_arc
+                            .read()
+                            .unwrap()
+                            .push_event(easymail_core::EventEnvelope::new("mail.new", None).with_payload(payload));
                     }
                     if !broken_rules.is_empty() {
                         inner_arc.read().unwrap().push_event(
@@ -3397,6 +3439,76 @@ mod sync_persistence_tests {
             "account_id": acct, "folder": "INBOX", "role": "inbox", "uidvalidity": 7,
             "unseen": [1, 2, 3], "flagged": [], "removed": []}));
         assert!(apply_flag_state(&db, &evt2).is_none());
+    }
+
+    #[test]
+    fn every_account_has_its_own_inbox() {
+        let (jan, eva) = ("acc:jan@seznam.cz", "acc:eva@gmail.com");
+        let db = db_with_account(jan);
+        let now = chrono::Utc::now().to_rfc3339();
+        db.accounts()
+            .create(&AccountRecord {
+                id: eva.into(),
+                provider: "gmail".into(),
+                display_name: "Eva".into(),
+                email_address: "eva@gmail.com".into(),
+                status: "active".into(),
+                auth_method: "oauth2".into(),
+                imap_config: "{}".into(),
+                smtp_config: "{}".into(),
+                sync_preferences: "{}".into(),
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+        for (acct, uids) in [(jan, [1u32, 2]), (eva, [7, 8])] {
+            let messages: Vec<serde_json::Value> = uids.iter().map(|u| header(*u, 3, "inbox", "INBOX")).collect();
+            persist_sync_batch(
+                &db,
+                acct,
+                &serde_json::json!({"folders": [{"remote_name": "INBOX"}], "messages": messages}),
+            );
+        }
+        let uids = |fid: &str| -> Vec<u32> {
+            let mut v: Vec<u32> = db.messages().list_by_folder(fid, 0).unwrap().iter().map(|r| r.uid).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(uids(&format!("{jan}:INBOX")), vec![1, 2], "only Jan's inbox");
+        assert_eq!(uids(&format!("{eva}:INBOX")), vec![7, 8], "only Eva's inbox");
+        assert_eq!(uids("INBOX"), vec![1, 2, 7, 8], "the unified inbox still lists every account");
+    }
+
+    #[test]
+    fn only_new_unread_mail_is_reported_for_the_sound() {
+        let acct = "acc:jan@seznam.cz";
+        let db = db_with_account(acct);
+        // First download of the inbox: nothing is "new mail".
+        let first = persist_sync_batch(
+            &db,
+            acct,
+            &serde_json::json!({"folders": [{"remote_name": "INBOX"}], "messages": [header(1, 7, "inbox", "INBOX")]}),
+        );
+        let mut tally = NewMailTally::default();
+        tally.add(&first);
+        assert!(tally.take().is_none());
+        let mut unread = header(2, 7, "inbox", "INBOX");
+        unread["flags"] = serde_json::json!([]);
+        let fresh =
+            persist_sync_batch(&db, acct, &serde_json::json!({"messages": [unread, header(3, 7, "inbox", "INBOX")]}));
+        assert_eq!(fresh.len(), 2, "both are new in an incremental sync");
+        // Several batches of one sync, then the sync ends: one report for all.
+        let mut more = header(4, 7, "inbox", "INBOX");
+        more["flags"] = serde_json::json!([]);
+        let later = persist_sync_batch(&db, acct, &serde_json::json!({"messages": [more]}));
+        tally.add(&fresh);
+        tally.add(&later);
+        assert_eq!(
+            tally.take().unwrap(),
+            serde_json::json!({"count": 2, "accounts": [acct]}),
+            "a message already read elsewhere makes no sound"
+        );
+        assert!(tally.take().is_none(), "reported once");
     }
 
     #[test]

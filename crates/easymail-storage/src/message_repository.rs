@@ -429,8 +429,9 @@ impl<'a> MessageRepository<'a> {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
-    /// Messages of a folder, newest UID first (`limit` 0: all). An inbox id
-    /// (`INBOX`, `{account}:INBOX`, ...) means the unified inbox of every account.
+    /// Messages of a folder, newest UID first (`limit` 0: all). `INBOX` (or an
+    /// older name of it) means the unified inbox of every account;
+    /// `{account}:INBOX` is that account's inbox only.
     ///
     /// Every query is `folder_id = ?` on the `(folder_id, uid DESC)` index and
     /// stops after `limit` rows, so the first page of a folder with 100,000
@@ -440,16 +441,21 @@ impl<'a> MessageRepository<'a> {
         if !Self::is_inbox_folder(folder_id) {
             return self.list_one_folder(folder_id, limit);
         }
+        // `{account}:INBOX`: the inbox folders of that account only.
+        let trimmed = folder_id.trim();
+        let account = (trimmed.len() > 6 && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(":INBOX"))
+            .then(|| &trimmed[..trimmed.len() - 6]);
         let inboxes: Vec<String> = {
             let mut stmt = self
                 .conn
                 .prepare(
                     "SELECT id FROM folders
-                     WHERE UPPER(id) = 'INBOX' OR UPPER(id) LIKE '%:INBOX' OR id = 'Doručená pošta';",
+                     WHERE (UPPER(id) = 'INBOX' OR UPPER(id) LIKE '%:INBOX' OR id = 'Doručená pošta')
+                       AND (?1 IS NULL OR account_id = ?1);",
                 )
                 .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map(params![account], |r| r.get::<_, String>(0))
                 .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;
             rows.filter_map(Result::ok).collect()
         };

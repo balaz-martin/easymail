@@ -15,6 +15,7 @@ import email.utils
 import json
 import re
 import threading
+import time
 from typing import Any, Dict, List, Optional
 import wx
 
@@ -25,6 +26,7 @@ from easymail.ui.account_wizard import (
     get_gui_session_path,
     strip_secrets,
 )
+from easymail.ui import sounds
 from easymail.ui.columns_dialog import DEFAULT_COLUMNS, MESSAGE_COLUMNS, normalize_columns
 from easymail.ui.composer_window import (
     MessageComposerWindow,
@@ -1148,9 +1150,14 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
     def _view_label(self) -> str:
         if self._view_role == "folder":
             return folder_label(getattr(self, "_view_folder", None) or {})
-        return {"sent": "Odeslaná pošta", "drafts": "Koncepty", "outbox": "K odeslání"}.get(
+        label = {"sent": "Odeslaná pošta", "drafts": "Koncepty", "outbox": "K odeslání"}.get(
             self._view_role, "Doručená pošta"
         )
+        if self._view_role in ("inbox", "sent") and len(self.accounts) > 1 and self._view_account_id:
+            acct = next((a for a in self.accounts if str(a.get("id")) == str(self._view_account_id)), None)
+            if acct:
+                label += f" ({account_label(acct)})"  # which account, when there are several
+        return label
 
     def server_folder_for_node(self, account_id: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Folder record (from the last sync) behind a tree node."""
@@ -1218,8 +1225,12 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
     def show_folder_view(self, role: str, account_id: Optional[str] = None) -> None:
         """Switch the message list to a folder view and load it in the background."""
         self._view_role = role
-        self._view_account_id = account_id if role == "sent" else None
-        self._current_folder_id = f"{account_id}:SENT" if role == "sent" else "INBOX"
+        # Every account has its own inbox; without an account (start-up) all inboxes.
+        self._view_account_id = account_id if role in ("sent", "inbox") else None
+        if role == "sent":
+            self._current_folder_id = f"{account_id}:SENT"
+        else:
+            self._current_folder_id = f"{account_id}:INBOX" if account_id else "INBOX"
         self._list_generation += 1
         self._search_generation += 1
         self.all_messages = []
@@ -1752,6 +1763,10 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 self.txt_preview_headers.SetLabel(self._sent_folder_explanation(self._view_account_id))
             return
 
+        if event_type == "mail.new":
+            self.on_new_mail(payload if isinstance(payload, dict) else {})
+            return
+
         if event_type == "sync.completed":
             if getattr(self, "last_sync_error", None):
                 return  # keep the error visible
@@ -1953,6 +1968,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             return False
         if role == "sent":
             return str(item.get("account_id") or "") == account
+        if role == "inbox" and account:
+            return str(item.get("account_id") or "") == account  # this account's inbox only
         if role == "folder":
             return str(item.get("account_id") or "") == account and str(item.get("folder") or "") == folder
         return True
@@ -3354,6 +3371,24 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         if old is not None and old is not self.menu_bar:
             old.Destroy()
         self._setup_shortcuts()
+
+    #: Two syncs ending together (all accounts, the open folder): one sound.
+    NEW_MAIL_SOUND_GAP_S = 3.0
+
+    def on_new_mail(self, payload: Dict[str, Any]) -> None:
+        """A sync finished and stored new unread inbox mail (the core reports
+        it once per sync, after all of it): the sound from the settings."""
+        count = int(payload.get("count") or 0)
+        if count <= 0:
+            return
+        self.event_log.record("mail.new", {"count": count})
+        if not self.settings.get("general.new_mail_sound"):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_new_mail_sound", -1e9) < self.NEW_MAIL_SOUND_GAP_S:
+            return
+        self._last_new_mail_sound = now
+        sounds.play(str(self.settings.get("general.new_mail_sound_kind") or "mail"))
 
     def _on_menu_open(self, event: wx.MenuEvent) -> None:
         if getattr(self, "menu_bar", None) is not None:

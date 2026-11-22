@@ -47,6 +47,13 @@ SETTINGS: List[Setting] = [
             "cs-CZ", kind="choice", choices=(("cs-CZ", "Čeština (cs-CZ)"),), restart=True),
     Setting("general.confirm_permanent_delete", "general", "Potvrzovat trvalé smazání",
             "Před trvalým smazáním zprávy se vždy zobrazí potvrzení. Nelze vypnout.", True, locked=True),
+    Setting("general.new_mail_sound", "general", "Přehrát zvuk po stažení nové pošty",
+            "Když synchronizace stáhne do Doručené pošty nové nepřečtené zprávy, ozve se zvuk (jednou za "
+            "synchronizaci). První stažení schránky ani zprávy přečtené jinde zvuk nevydají.", True),
+    Setting("general.new_mail_sound_kind", "general", "Zvuk nové pošty",
+            "Systémový zvuk „Nová pošta“ se nastavuje ve Windows (Nastavení, Systém, Zvuk, Další nastavení "
+            "zvuku, Zvuky, Upozornění na novou poštu).", "mail", kind="choice",
+            choices=(("mail", "Systémový zvuk Nová pošta"), ("notify", "Systémové upozornění"), ("beep", "Krátké pípnutí"))),
     Setting("display.show_preview", "display", "Zobrazit panel náhledu zprávy",
             "Panel náhledu vpravo od seznamu zpráv (F8). Bez náhledu otevře Enter zprávu v samostatném okně.", True),
     Setting("display.show_status_bar", "display", "Zobrazit stavový řádek",

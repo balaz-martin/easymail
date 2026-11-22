@@ -80,6 +80,21 @@ if (-not $SkipPythonBuild) {
         & $Py -m pip install --quiet --disable-pip-version-check --require-hashes -r requirements-dev.lock
     }
     $env:VIRTUAL_ENV = $Venv; $env:PYO3_PYTHON = $Py; $env:Path = "$Venv\Scripts;$env:Path"
+    # OAuth client registrations (ADR 0003) from the Git-ignored `.env`:
+    # compiled into the release build. Only EASYMAIL_OAUTH_* names are taken,
+    # and values are never printed.
+    $EnvFile = Join-Path $Repo ".env"
+    if (Test-Path $EnvFile) {
+        foreach ($line in Get-Content $EnvFile -Encoding UTF8) {
+            if ($line -match '^\s*(EASYMAIL_OAUTH_[A-Z_]+)\s*=\s*(.*?)\s*$' -and $Matches[2]) {
+                Set-Item -Path "env:$($Matches[1])" -Value $Matches[2]
+            }
+        }
+    }
+    $providers = @()
+    if ($env:EASYMAIL_OAUTH_GOOGLE_CLIENT_ID) { $providers += "Google" }
+    if ($env:EASYMAIL_OAUTH_MICROSOFT_CLIENT_ID) { $providers += "Microsoft" }
+    Write-Host ("OAuth registrations in this build: " + $(if ($providers) { $providers -join ", " } else { "none" }))
     $Wheels = Join-Path $Repo "target\wheels"
     Remove-Item -Recurse -Force $Wheels -ErrorAction SilentlyContinue
     Invoke-Native "Rust extension (release wheel)" { maturin build --release --quiet --interpreter $Py --out $Wheels }

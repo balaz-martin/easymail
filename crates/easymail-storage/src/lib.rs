@@ -1106,7 +1106,9 @@ mod tests {
         }
         add("a", "Archiv", 99);
         let uids = |list: Vec<MessageRecord>| list.iter().map(|m| m.uid).collect::<Vec<_>>();
-        assert_eq!(uids(db.messages().list_by_folder("a:INBOX", 0).unwrap()), vec![6, 5, 4, 2, 1]);
+        assert_eq!(uids(db.messages().list_by_folder("a:INBOX", 0).unwrap()), vec![6, 4, 1], "account a only");
+        assert_eq!(uids(db.messages().list_by_folder("b:INBOX", 0).unwrap()), vec![5, 2], "account b only");
+        assert_eq!(uids(db.messages().list_by_folder("INBOX", 0).unwrap()), vec![6, 5, 4, 2, 1]);
         assert_eq!(uids(db.messages().list_by_folder("INBOX", 3).unwrap()), vec![6, 5, 4]);
         assert_eq!(uids(db.messages().list_by_folder("a:Archiv", 0).unwrap()), vec![99], "other folders stay separate");
     }

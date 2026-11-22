@@ -631,3 +631,44 @@ def test_list_context_menu_offers_message_actions_and_columns(win, monkeypatch):
     assert "Odpovědět" in seen["items"] and "Sloupce" in seen["items"]
     assert ("Komu", False) in seen["columns"] and ("Předmět", True) in seen["columns"]
     assert ("Uspořádat sloupce...", None) in seen["columns"]
+
+
+def test_new_mail_plays_the_chosen_sound_once_per_sync(win, monkeypatch):
+    w, _core, _ = win
+    played = []
+    monkeypatch.setattr(main_window.sounds, "play", lambda kind="mail": played.append(kind) or True)
+    w._last_new_mail_sound = -1e9
+    w.settings.values.update({"general.new_mail_sound": True, "general.new_mail_sound_kind": "notify"})
+    w.handle_backend_event(type("E", (), {"event_type": "mail.new", "payload": {"count": 2}, "account_id": None})())
+    w.on_new_mail({"count": 1})  # next batch of the same sync
+    assert played == ["notify"]
+    w._last_new_mail_sound = -1e9
+    w.settings.values["general.new_mail_sound"] = False
+    w.on_new_mail({"count": 3})
+    assert played == ["notify"], "switched off: silent"
+    w.settings.values["general.new_mail_sound"] = True
+    w.on_new_mail({"count": 0})
+    assert played == ["notify"], "nothing new: silent"
+
+
+def test_sound_helper_never_raises(monkeypatch):
+    from easymail.ui import sounds
+
+    assert sounds.play("beep") is True
+    monkeypatch.setattr(sounds.wx, "Bell", lambda: (_ for _ in ()).throw(RuntimeError("no audio")))
+    assert sounds.play("beep") is False
+
+
+def test_each_account_has_its_own_inbox_view(win):
+    w, core, _ = win
+    other = "acc:eva@gmail.com"
+    w._add_account_to_tree({"id": other, "email_address": "eva@gmail.com", "display_name": "Eva"})
+    w.show_folder_view("inbox", other)
+    assert w._current_folder_id == f"{other}:INBOX"
+    # Live headers of another account's inbox are not mixed in.
+    w._merge_incoming_messages([
+        {"uid": 50, "account_id": ACCT, "folder_role": "inbox", "subject": "Jan", "sender": "x", "date": "", "flags": []},
+        {"uid": 60, "account_id": other, "folder_role": "inbox", "subject": "Eva", "sender": "y", "date": "", "flags": []},
+    ])
+    assert [m["subject"] for m in w.all_messages] == ["Eva"]
+    assert "Doručená pošta (eva@gmail.com)" in w._view_label()
