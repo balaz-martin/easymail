@@ -1,0 +1,23 @@
+# GreenMail for the integration tests (crates/easymail-core/tests/greenmail.rs)
+# on machines with Docker (Linux, CI). Same users, ports and TLS setup as
+# scripts/integration-server.ps1 / .sh. The certificates must exist first: run
+# one of those scripts once (it creates target/it-tools/tls).
+#
+#   docker compose -f tests/integration/docker-compose.yml up -d
+#   EASYMAIL_TEST_CA_PEM=target/it-tools/tls/ca.pem \
+#   EASYMAIL_IT_SERVER_P12=target/it-tools/tls/server.p12 \
+#   cargo test -p easymail-core --features integration-tests --test greenmail
+services:
+  greenmail:
+    image: greenmail/standalone:2.1.15
+    environment:
+      GREENMAIL_OPTS: >-
+        -Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0
+        -Dgreenmail.users=jan:heslo-jan@example.test,eva:heslo-eva@example.test
+        -Dgreenmail.users.login=email
+        -Dgreenmail.tls.keystore.file=/tls/server.p12 -Dgreenmail.tls.keystore.password=changeit
+    volumes:
+      - ../../target/it-tools/tls:/tls:ro
+    ports:
+      - "127.0.0.1:3465:3465"
+      - "127.0.0.1:3993:3993"
