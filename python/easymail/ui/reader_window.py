@@ -113,6 +113,7 @@ class MessageReaderWindow(wx.Frame):
         self._init_ui()
         self._setup_shortcuts()
         self.CentreOnParent()
+        self.load_html()
 
         # Load message body if not yet present (a message from a file has it already).
         existing_body = self.message.get("body")
@@ -219,6 +220,18 @@ class MessageReaderWindow(wx.Frame):
         self.txt_body.SetHelpText("Tělo zprávy v prostém textu. Pohyb šipkami.")
         main_sizer.Add(self.txt_body, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
+        # Experimental HTML view (ADR 0010): only when switched on in the settings.
+        self.html_view = None
+        self.html_document: Optional[str] = None
+        self.showing_html = False
+        if self.html_enabled():
+            from easymail.ui.html_view import create_html_view
+
+            self.html_view = create_html_view(panel, self.open_link)
+            if self.html_view is not None:
+                main_sizer.Add(self.html_view.ctrl, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+                main_sizer.Hide(self.html_view.ctrl)
+
         # 5. Quick reply actions bar
         actions_sizer = wx.BoxSizer(wx.HORIZONTAL)
         self.btn_reply = wx.Button(panel, label="Odpovědět [Ctrl+R]")
@@ -260,6 +273,7 @@ class MessageReaderWindow(wx.Frame):
             "view.raw_source": self.show_source,
             "file.save_as": self.save_as,
             "file.print": self.print_message,
+            "view.toggle_html": self.toggle_html,
             "edit.find_in_msg": lambda: self._finder.find(self, self.txt_body, self.announce),
             "edit.find_next": lambda: self._finder.find_next(self.txt_body, self.announce),
         }
@@ -277,6 +291,17 @@ class MessageReaderWindow(wx.Frame):
 
         registry = get_default_registry()
         entries = accelerator_entries(registry, list(handlers), bind)
+        # The same shortcuts while focus is in the HTML page (the page keeps the keys otherwise).
+        from easymail.ui.html_view import normalize_shortcut
+
+        self._page_keys: Dict[str, Any] = {"ESCAPE": self.Close}
+        for action_id, handler in handlers.items():
+            action = registry.get(action_id)
+            key = normalize_shortcut(action.current_shortcut) if action and action.is_enabled else ""
+            if key:
+                self._page_keys[key] = handler
+        if self.html_view is not None:
+            self.html_view.set_keys(list(self._page_keys), self.on_page_key)
         close_id = wx.NewIdRef()
         self.Bind(wx.EVT_MENU, lambda _e: self.Close(), id=close_id)
         entries.append(wx.AcceleratorEntry(wx.ACCEL_NORMAL, wx.WXK_ESCAPE, close_id))
@@ -284,6 +309,78 @@ class MessageReaderWindow(wx.Frame):
 
     def announce(self, text: str) -> None:
         self.lbl_status.SetLabel(text)
+
+    # --- experimental HTML view (ADR 0010) ------------------------------------
+
+    def html_enabled(self) -> bool:
+        settings = getattr(self.GetParent(), "settings", None)
+        try:
+            return bool(settings is not None and settings.get("security.html_view")) and not self.is_local_file
+        except Exception:
+            return False
+
+    def on_page_key(self, combo: str) -> None:
+        """A window shortcut pressed while focus is in the HTML page."""
+        handler = self._page_keys.get(combo)
+        if handler is not None and self:
+            handler()
+
+    def open_link(self, url: str) -> None:
+        """A link activated in the HTML view: the same check as the link list."""
+        from easymail.ui.message_tools import analyse_link, open_link_safely
+
+        if open_link_safely(self, url, analyse_link(self.core, url)):
+            self.announce(f"Odkaz otevřen v prohlížeči: {url}")
+
+    def load_html(self) -> None:
+        """Ask the core for the sanitized page in the background; show it when
+        the message has an HTML part, otherwise stay with plain text."""
+        if self.html_view is None or not self.core or not hasattr(self.core, "get_message_html"):
+            return
+        msg_id = str(self.message.get("id") or "")
+
+        def worker() -> None:
+            try:
+                doc, error = self.core.get_message_html(msg_id), None
+            except Exception as e:
+                doc, error = None, e
+            wx.CallAfter(self._on_html, doc, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_html(self, document: Optional[str], error: Optional[Exception]) -> None:
+        if not self or self.html_view is None:
+            return
+        if error is not None:
+            self.announce("HTML podobu zprávy se nepodařilo načíst; zobrazen prostý text.")
+            return
+        if not document:
+            self.announce("Zpráva nemá HTML podobu; zobrazen prostý text.")
+            return
+        self.html_document = document
+        self.html_view.show(document)
+        self.show_html(True)
+
+    def show_html(self, on: bool) -> None:
+        if self.html_view is None:
+            return
+        sizer = self.txt_body.GetContainingSizer()
+        sizer.Show(self.html_view.ctrl, on)
+        sizer.Show(self.txt_body, not on)
+        sizer.Layout()
+        self.showing_html = on
+        (self.html_view.ctrl if on else self.txt_body).SetFocus()
+        self.announce("Zobrazeno jako HTML (pokusná funkce). Ctrl+Shift+H přepne na prostý text." if on
+                      else "Zobrazen prostý text. Ctrl+Shift+H přepne na HTML.")
+
+    def toggle_html(self) -> None:
+        if self.html_view is None:
+            self.announce("HTML zobrazení je vypnuté (Nastavení, Soukromí a zabezpečení) nebo není k dispozici.")
+            return
+        if self.html_document is None:
+            self.announce("HTML podoba zprávy není k dispozici.")
+            return
+        self.show_html(not self.showing_html)
 
     @property
     def is_local_file(self) -> bool:

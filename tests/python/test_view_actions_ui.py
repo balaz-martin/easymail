@@ -602,7 +602,7 @@ def test_columns_dialog_moves_hides_and_resets(wx_app):
         assert dlg.chosen() == ["status", "sender", "subject"]
         dlg.list.SetSelection(2)
         dlg.move(-1)
-        assert dlg.chosen() == ["status", "subject", "sender"] and "pozice 2 z 6" in dlg.lbl_state.GetLabel()
+        assert dlg.chosen() == ["status", "subject", "sender"] and "pozice 2 z 7" in dlg.lbl_state.GetLabel()
         dlg.list.SetSelection(0)
         dlg.move(-1)
         assert "na kraji" in dlg.lbl_state.GetLabel()
@@ -872,3 +872,16 @@ def test_manual_is_in_the_help_menu(win):
     item = w.GetMenuBar().items_by_action["help.manual"][0]
     assert item.GetItemLabelText().startswith("Uživatelská příručka")
     assert "Shift+F1" in item.GetItemLabel()
+
+
+def test_attachment_column_can_be_read_first(win):
+    w, core, _ = win
+    lst = w.list_messages
+    w.set_list_columns(["attachments", "sender", "subject", "status"])
+    assert lst.GetColumn(0).GetText() == "Příloha"
+    row_with, row_without = _row(w, 2), _row(w, 3)  # message 2 has an attachment
+    assert lst.OnGetItemText(row_with, 0) == "s přílohou"
+    assert lst.OnGetItemText(row_without, 0) == "", "no 'bez přílohy' on every row"
+    assert lst.OnGetItemText(row_with, 3) == "Přečteno", "said once, not again in the state column"
+    w.set_list_columns(None)
+    assert lst.OnGetItemText(row_with, 0) == "Přečteno, s přílohou", "without the column the state says it"

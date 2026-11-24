@@ -252,6 +252,7 @@ class MainWindowActions:
             "view.compact_braille": self.toggle_compact_braille,
             "view.list_columns": self.show_columns_dialog,
             "view.toggle_search": self.toggle_search_box,
+            "view.html_mode": self.toggle_html_mode,
             "view.toggle_threads": self.toggle_threads,
             "msg.mark_all_read": self.mark_all_read,
             "msg.mark_spam": self.mark_selected_spam,
@@ -280,6 +281,7 @@ class MainWindowActions:
         return {
             "view.toggle_preview": bool(getattr(self, "preview_visible", True)),
             "view.toggle_search": bool(getattr(self, "search_visible", True)),
+            "view.html_mode": bool(self.settings.get("security.html_view")) if hasattr(self, "settings") else False,
             "view.sort_descending": getattr(self, "_sort_descending", True),
             "view.toggle_statusbar": bool(self.GetStatusBar() and self.GetStatusBar().IsShown()),
             "view.compact_braille": getattr(self, "_compact_braille", False),
@@ -635,6 +637,29 @@ class MainWindowActions:
         self.list_messages.set_columns(keys)
         saved = self.save_setting("display.list_columns", keys)
         self.announce(f"{text + ' ' if text else ''}Sloupce seznamu: {columns_text(keys)}.{saved}")
+
+    def toggle_html_mode(self) -> None:
+        """Zobrazit, Zobrazovat zprávy v HTML (ADR 0010): the same setting as in
+        Nastavení; switching it on needs the same explicit yes."""
+        on = not bool(self.settings.get("security.html_view"))
+        if on:
+            answer = wx.MessageBox(
+                "Zapnout pokusné HTML zobrazení zpráv? Zprávy s HTML se v okně čtení ukážou jako stránka, po které "
+                "se lze pohybovat režimem prohlížení odečítače. HTML se před zobrazením čistí, skripty a obsah "
+                "z internetu se nenačítají a každý odkaz projde kontrolou. Funkce neprošla nezávislým "
+                "bezpečnostním auditem.",
+                "Potvrzení změny zabezpečení", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self)
+            if answer != wx.YES:
+                if getattr(self, "menu_bar", None) is not None:
+                    self.menu_bar.refresh_checks()
+                self.announce("HTML zobrazení zůstává vypnuté.")
+                return
+        saved = self.save_setting("security.html_view", on)
+        if getattr(self, "menu_bar", None) is not None:
+            self.menu_bar.refresh_checks()
+        self.announce(("HTML zobrazení zapnuto; platí pro nově otevřené zprávy (Enter). Ctrl+Shift+H v okně "
+                       "zprávy přepíná na prostý text." if on else "HTML zobrazení vypnuto; zprávy jsou v prostém textu.")
+                      + saved)
 
     def save_setting(self, key: str, value: Any) -> str:
         """Remember one setting changed outside the settings dialog. Returns

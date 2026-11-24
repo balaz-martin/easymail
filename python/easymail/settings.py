@@ -106,6 +106,11 @@ SETTINGS: List[Setting] = [
             "Vzdálené obrázky a jiný vzdálený obsah se nikdy nenačítají automaticky. Nelze vypnout.", True, locked=True),
     Setting("security.confirm_suspicious_links", "security", "Potvrzovat otevření podezřelých odkazů",
             "Před otevřením podezřelého odkazu se zobrazí varování s důvody a skutečným cílem.", True, sensitive=True),
+    Setting("security.html_view", "security", "Zobrazovat zprávy v HTML (pokusná funkce)",
+            "V okně čtení se zpráva s HTML ukáže jako stránka, po které se lze pohybovat režimem prohlížení "
+            "odečítače (šipky, Tab, odkazy). HTML se před zobrazením čistí, skripty a obsah z internetu "
+            "se nikdy nenačítají a každý odkaz projde kontrolou. Funkce neprošla nezávislým bezpečnostním "
+            "auditem. Mezi prostým textem a HTML přepíná Ctrl+Shift+H.", False, sensitive=True),
     Setting("security.log_message_content", "security", "Zaznamenávat obsah zpráv do protokolu",
             "Předměty a těla zpráv se do protokolu nikdy nezapisují. Nelze zapnout.", False, locked=True),
     Setting("composer.default_account", "composer", "Výchozí účet odesílatele",

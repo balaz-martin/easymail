@@ -65,6 +65,12 @@ name), so they never appear twice.
 Bodies are fetched on open (`BODY.PEEK[]`, so not marked read); prefetch is
 opt-in.
 
+Attachment indicator: with every header batch `UID FETCH (UID BODYSTRUCTURE)`;
+a part with the disposition `attachment`, a `filename`, or a `name` on a
+non-text part counts (signatures such as `smime.p7s` do not). Stored as
+`envelope.has_attachments`; without an answer the list estimates from the
+top-level Content-Type. Older rows are refreshed in batches of 2,000.
+
 Sender authentication (§9.3): from the raw message the core takes the topmost
 `Authentication-Results` header whose authentication service id belongs to the
 account's provider (domain of the IMAP server and of the address; Gmail also

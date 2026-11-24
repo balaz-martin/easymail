@@ -434,6 +434,23 @@ def create_default_actions() -> List[Action]:
             announcement_template="Přílohy zprávy",
         ),
         Action(
+            action_id="view.html_mode",
+            name_cs="Zobrazovat zprávy v HTML (pokusná funkce)",
+            description_cs="Zapnout nebo vypnout pokusné bezpečné HTML zobrazení zpráv v okně čtení",
+            scope=ActionScope.GLOBAL,
+            default_shortcut=None,
+            checkable=True,
+            announcement_template="HTML zobrazení přepnuto",
+        ),
+        Action(
+            action_id="view.toggle_html",
+            name_cs="Zobrazit jako HTML nebo prostý text",
+            description_cs="V okně čtení přepnout mezi prostým textem a pokusným bezpečným HTML zobrazením",
+            scope=ActionScope.READER,
+            default_shortcut="Ctrl+Shift+H",
+            announcement_template="Zobrazení zprávy přepnuto",
+        ),
+        Action(
             action_id="view.raw_source",
             name_cs="Zdrojový kód zprávy a hlavičky",
             description_cs="Zobrazit surový zdroj zprávy jako inertní text",

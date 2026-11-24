@@ -11,7 +11,7 @@ verified manually with screen readers** (see [accessibility-test-plan.md](access
 | Area | Spec | State |
 |---|---|---|
 | Encrypted database (SQLCipher + FTS5), key in OS store, backups, integrity check | §5, §14 | Done |
-| Settings, Storage: data location, verified encrypted backups (manual and automatic, retention), restore at the next start (current database kept) | §5.5, §27.4 | Done (moving the data location not offered) |
+| Settings, Storage: data location, verified encrypted backups (manual and automatic, retention), restore at the next start (current database kept); portable backup files encrypted with a backup password (another disk or computer) | §5.5, §27.4 | Done (moving the data location not offered) |
 | Accounts: password / app password, OAuth2 PKCE for Gmail and Microsoft 365, manual servers, re-authentication | §5.2, §6 | Done |
 | IMAP sync: INBOX, Sent, open folder; UIDVALIDITY; incremental by UID; folder tree with hierarchy; removal and rename of server folders | §4.2 | Done |
 | IMAP IDLE on every account's inbox: new mail, deletions and read / star changes at once; renewal, backoff, stops offline | §6.2 | Done (no CONDSTORE/QRESYNC yet) |
@@ -35,5 +35,5 @@ verified manually with screen readers** (see [accessibility-test-plan.md](access
 * Manual accessibility runs (NVDA, JAWS, Narrator, Orca, Braille).
 * Linux build and tests.
 * Trusted code-signing certificate (installer exists, signing step tested with a test certificate); update channel.
-* HTML rendering (deliberately off; plain text only).
+* HTML: experimental opt-in view in the reading window only (ADR 0010, exception to §9.2); no independent security audit yet.
 * Performance measurement on the defined reference PC (§10.5); development-PC results in performance.md.

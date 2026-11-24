@@ -419,7 +419,8 @@ impl<'a> MessageRepository<'a> {
             .conn
             .prepare(
                 "SELECT uid FROM messages WHERE account_id = ?1 AND folder_id = ?2
-                   AND (NOT json_valid(envelope) OR json_extract(envelope, '$.content_type') IS NULL)
+                   AND (NOT json_valid(envelope) OR json_extract(envelope, '$.content_type') IS NULL
+                        OR json_type(envelope, '$.has_attachments') IS NULL)
                  ORDER BY uid DESC LIMIT ?3;",
             )
             .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "message.query_failed"))?;

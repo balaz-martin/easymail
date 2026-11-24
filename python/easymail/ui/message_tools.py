@@ -134,19 +134,7 @@ class LinkListDialog(wx.Dialog):
         (self.list_links if links else btn_close).SetFocus()
 
     def _analyse(self, url: str) -> Dict[str, Any]:
-        result: Dict[str, Any] = {"is_suspicious": False, "reasons": []}
-        if self.core is not None:
-            try:
-                raw = self.core.query("security.check_link", json.dumps({"display_text": url, "destination_url": url}))
-                parsed = json.loads(raw) if isinstance(raw, str) else raw
-                if isinstance(parsed, dict):
-                    result.update(parsed)
-            except Exception:
-                pass
-        if not url.lower().startswith(("http://", "https://", "mailto:")):
-            result["is_suspicious"] = True
-            result.setdefault("reasons", []).append("Neobvyklé schéma odkazu.")
-        return result
+        return analyse_link(self.core, url)
 
     def _row(self, index: int, url: str) -> str:
         warn = " — VAROVÁNÍ: podezřelý odkaz" if self.analysis[url].get("is_suspicious") else ""
@@ -170,22 +158,45 @@ class LinkListDialog(wx.Dialog):
 
     def on_open(self, _event: Optional[wx.CommandEvent]) -> None:
         url = self.selected()
-        if not url:
-            return
-        info = self.analysis[url]
-        if not url.lower().startswith(("http://", "https://", "mailto:")):
-            wx.MessageBox("Odkazy s tímto schématem aplikace neotevírá.", "Odkaz nelze otevřít", wx.OK | wx.ICON_WARNING, self)
-            return
-        if info.get("is_suspicious"):
-            from easymail.ui.link_security_dialog import SuspiciousLinkDialog
-            dlg = SuspiciousLinkDialog(self, url, url, warning_reasons=list(info.get("reasons") or []))
-            try:
-                if dlg.ShowModal() != wx.ID_OK:
-                    return
-            finally:
-                dlg.Destroy()
-        self.opened = url
-        webbrowser.open(url)
+        if url and open_link_safely(self, url, self.analysis[url]):
+            self.opened = url
+
+
+def analyse_link(core: Optional[Any], url: str) -> Dict[str, Any]:
+    """The core's phishing check of a link (§9.3), plus unusual schemes."""
+    result: Dict[str, Any] = {"is_suspicious": False, "reasons": []}
+    if core is not None:
+        try:
+            raw = core.query("security.check_link", json.dumps({"display_text": url, "destination_url": url}))
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(parsed, dict):
+                result.update(parsed)
+        except Exception:
+            pass
+    if not url.lower().startswith(("http://", "https://", "mailto:")):
+        result["is_suspicious"] = True
+        result.setdefault("reasons", []).append("Neobvyklé schéma odkazu.")
+    return result
+
+
+def open_link_safely(parent: Optional[wx.Window], url: str, analysis: Dict[str, Any]) -> bool:
+    """Open a link of a message in the system browser, the one way every view
+    uses (link list, HTML view): only http(s) and mailto; a suspicious link
+    first shows the warning with its reasons. True when it was opened."""
+    if not url.lower().startswith(("http://", "https://", "mailto:")):
+        wx.MessageBox(f"Odkazy s tímto schématem aplikace neotevírá:\n{url}", "Odkaz nelze otevřít",
+                      wx.OK | wx.ICON_WARNING, parent)
+        return False
+    if analysis.get("is_suspicious"):
+        from easymail.ui.link_security_dialog import SuspiciousLinkDialog
+        dlg = SuspiciousLinkDialog(parent, url, url, warning_reasons=list(analysis.get("reasons") or []))
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return False
+        finally:
+            dlg.Destroy()
+    webbrowser.open(url)
+    return True
 
 
 # --- source, print, help --------------------------------------------------------

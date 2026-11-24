@@ -13,6 +13,8 @@ import wx
 #: Column key → (label, width). The order is the default order of the list.
 MESSAGE_COLUMNS: Dict[str, tuple] = {
     "status": ("Stav", 160),
+    # "s přílohou" or empty; put first, it is the first thing read for every row.
+    "attachments": ("Příloha", 90),
     "sender": ("Od", 180),
     "recipients": ("Komu", 180),
     "subject": ("Předmět", 300),

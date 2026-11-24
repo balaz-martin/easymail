@@ -560,8 +560,8 @@ class VirtualMessageListCtrl(wx.ListCtrl):
         if key == "status":
             # The star is also spelled out: state never by symbol alone (§11.1).
             flagged = ", s hvězdičkou" if m.get("is_flagged") or m.get("flagged") else ""
-            if m.get("has_attachments") is True:
-                flagged += ", s přílohou"
+            if m.get("has_attachments") is True and "attachments" not in self.columns:
+                flagged += ", s přílohou"  # said once: in its own column when that is shown
             if "is_read" in m and not (m.get("outbox") or m.get("draft")):
                 status_txt = UNREAD_TEXT if is_unread(m) else READ_TEXT
             else:
@@ -578,6 +578,9 @@ class VirtualMessageListCtrl(wx.ListCtrl):
                 name = sender.split("<")[0].strip().strip('"')
                 return name or sender
             return sender
+        elif key == "attachments":
+            # Empty without an attachment, so a screen reader does not say "bez přílohy" on every row.
+            return "s přílohou" if m.get("has_attachments") is True else ""
         elif key == "recipients":
             to = clean_header_text(m.get("recipients", ""))
             return (to.split("<")[0].strip().strip('"') or to) if self.compact else to

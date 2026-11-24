@@ -36,7 +36,7 @@ MENU_LAYOUT: List[tuple] = [
         "folder.rename", "folder.delete", "folder.properties",
     ]),
     ("&Zobrazit", [
-        "view.toggle_preview", "view.toggle_search", "view.toggle_statusbar", "view.compact_braille", "view.list_columns", None,
+        "view.toggle_preview", "view.toggle_search", "view.toggle_statusbar", "view.html_mode", "view.compact_braille", "view.list_columns", None,
         ("Seřadit &podle", [
             "view.sort_date", "view.sort_sender", "view.sort_subject", "view.sort_size", "view.sort_read",
             None, "view.sort_descending",

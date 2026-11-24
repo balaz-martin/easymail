@@ -105,3 +105,68 @@ def test_settings_dialog_has_the_storage_page(wx_app):
         assert {"storage.backup_interval_days", "storage.backup_keep"} <= set(dlg.controls)
     finally:
         dlg.Destroy()
+
+
+def test_backup_password_dialog_checks_length_and_match(wx_app):
+    from easymail.ui.storage_panel import BackupPasswordDialog
+
+    dlg = BackupPasswordDialog(None, confirm=True)
+    try:
+        dlg.txt_password.SetValue("kratke")
+        assert "aspoň 8" in dlg.check()
+        dlg.txt_password.SetValue("dlouhe heslo")
+        dlg.txt_again.SetValue("jine heslo!")
+        assert dlg.check() == "Hesla se neshodují."
+        dlg.txt_again.SetValue("dlouhe heslo")
+        assert dlg.check() is None
+    finally:
+        dlg.Destroy()
+
+
+class _FileDlg:
+    path = ""
+
+    def __init__(self, *a, **k):
+        pass
+
+    def ShowModal(self):
+        return wx.ID_OK
+
+    def GetPath(self):
+        return self.path
+
+    def Destroy(self):
+        pass
+
+
+def test_portable_backup_save_and_restore_from_a_file(wx_app, monkeypatch, tmp_path):
+    core, state = fake_core([OLD])
+    core.export_backup_file.return_value = json.dumps({"path": "x"})
+    core.import_backup_file.return_value = "imported-1.db"
+    frame = wx.Frame(None)
+    panel = StoragePanel(frame, core, Settings(), run=inline)
+    try:
+        target = str(tmp_path / "zaloha.emback")
+        monkeypatch.setattr(storage_panel.wx, "FileDialog", type("D", (_FileDlg,), {"path": target}))
+        monkeypatch.setattr(panel, "_ask_password", lambda confirm: "tajne heslo")
+        panel.export_to_file()
+        core.export_backup_file.assert_called_with(target, "tajne heslo")
+        assert "uložena a ověřena" in panel.lbl_status.GetLabel() and "Bez hesla" in panel.lbl_status.GetLabel()
+
+        monkeypatch.setattr(storage_panel.wx, "MessageBox", lambda *a, **k: wx.YES)
+        panel.import_from_file()
+        core.import_backup_file.assert_called_with(target, "tajne heslo")
+        assert "příštím spuštění" in panel.lbl_status.GetLabel()
+
+        wrong = RuntimeError("x")
+        wrong.message_key = "backup.wrong_password"
+        core.import_backup_file.side_effect = wrong
+        panel.import_from_file()
+        assert "Heslo nesouhlasí" in panel.lbl_status.GetLabel()
+
+        monkeypatch.setattr(panel, "_ask_password", lambda confirm: None)  # cancelled
+        core.export_backup_file.reset_mock()
+        panel.export_to_file()
+        assert not core.export_backup_file.called and "zrušeno" in panel.lbl_status.GetLabel()
+    finally:
+        frame.Destroy()

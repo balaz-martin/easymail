@@ -13,6 +13,69 @@ import wx
 from easymail.settings import Settings
 
 
+BACKUP_WILDCARD = "Záloha EasyMail (*.emback)|*.emback|Všechny soubory (*.*)|*.*"
+
+
+class BackupPasswordDialog(wx.Dialog):
+    """Password of a portable backup: twice when saving, once when restoring."""
+
+    MIN_LENGTH = 8
+
+    def __init__(self, parent: Optional[wx.Window], confirm: bool):
+        title = "Heslo zálohy" if confirm else "Heslo zálohy pro obnovu"
+        super().__init__(parent, title=title)
+        self.SetName(title)
+        self.confirm = confirm
+        self.password: Optional[str] = None
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        intro = wx.StaticText(self, label=(
+            "Záloha se zašifruje tímto heslem. Bez něj ji nelze obnovit a nikdo, ani EasyMail, ji bez něj "
+            "neotevře. Použijte heslo, které jinde nepoužíváte (ne heslo k poště), a uložte si ho bezpečně. "
+            f"Nejméně {self.MIN_LENGTH} znaků." if confirm else
+            "Zadejte heslo, kterým byla záloha při uložení zašifrována."))
+        intro.Wrap(440)
+        sizer.Add(intro, 0, wx.ALL, 10)
+        sizer.Add(wx.StaticText(self, label="&Heslo zálohy:"), 0, wx.LEFT | wx.RIGHT, 10)
+        self.txt_password = wx.TextCtrl(self, style=wx.TE_PASSWORD)
+        self.txt_password.SetName("Heslo zálohy")
+        sizer.Add(self.txt_password, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        self.txt_again: Optional[wx.TextCtrl] = None
+        if confirm:
+            sizer.Add(wx.StaticText(self, label="Heslo &znovu:"), 0, wx.LEFT | wx.RIGHT, 10)
+            self.txt_again = wx.TextCtrl(self, style=wx.TE_PASSWORD)
+            self.txt_again.SetName("Heslo zálohy znovu")
+            sizer.Add(self.txt_again, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        self.lbl_error = wx.StaticText(self, label="")
+        self.lbl_error.SetName("Chyba hesla")
+        sizer.Add(self.lbl_error, 0, wx.LEFT | wx.RIGHT, 10)
+        buttons = self.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL)
+        self.FindWindowById(wx.ID_OK).SetLabel("Pokračovat")
+        self.FindWindowById(wx.ID_CANCEL).SetLabel("Zrušit")
+        sizer.Add(buttons, 0, wx.EXPAND | wx.ALL, 10)
+        self.Bind(wx.EVT_BUTTON, self._on_ok, id=wx.ID_OK)
+        self.SetSizerAndFit(sizer)
+        self.txt_password.SetFocus()
+
+    def check(self) -> Optional[str]:
+        """The error text, or None when the password can be used."""
+        pwd = self.txt_password.GetValue()
+        if len(pwd) < self.MIN_LENGTH:
+            return f"Heslo musí mít aspoň {self.MIN_LENGTH} znaků."
+        if self.txt_again is not None and self.txt_again.GetValue() != pwd:
+            return "Hesla se neshodují."
+        return None
+
+    def _on_ok(self, event: wx.CommandEvent) -> None:
+        error = self.check()
+        if error:
+            self.lbl_error.SetLabel(error)
+            wx.Bell()
+            self.txt_password.SetFocus()
+            return
+        self.password = self.txt_password.GetValue()
+        event.Skip()
+
+
 def human_size(n: int) -> str:
     for unit, size in (("GB", 1 << 30), ("MB", 1 << 20), ("kB", 1 << 10)):
         if n >= size:
@@ -71,11 +134,23 @@ class StoragePanel(wx.Panel):
         self.btn_backup.Bind(wx.EVT_BUTTON, lambda _e: self.backup_now())
         self.btn_restore.Bind(wx.EVT_BUTTON, lambda _e: self.restore_selected())
         self.btn_delete.Bind(wx.EVT_BUTTON, lambda _e: self.delete_selected())
-        sizer.Add(buttons, 0, wx.ALL, 10)
+        sizer.Add(buttons, 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
+
+        # Portable backups: another disk, a USB drive, another computer.
+        files = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_export = wx.Button(self, label="&Uložit zálohu do souboru...")
+        self.btn_import = wx.Button(self, label="Obnovit ze &souboru...")
+        for b in (self.btn_export, self.btn_import):
+            files.Add(b, 0, wx.RIGHT, 6)
+        self.btn_export.Bind(wx.EVT_BUTTON, lambda _e: self.export_to_file())
+        self.btn_import.Bind(wx.EVT_BUTTON, lambda _e: self.import_from_file())
+        sizer.Add(files, 0, wx.ALL, 10)
 
         note = wx.StaticText(self, label=(
-            "Zálohy jsou šifrované stejným klíčem jako databáze a každá se po vytvoření ověří. Obsahují místní "
-            "data: uložené zprávy, koncepty, kontakty, pravidla a nastavení; pošta na serveru se zálohou nemění. "
+            "Zálohy v seznamu jsou šifrované klíčem tohoto počítače a leží ve složce s daty. Pro jiný disk nebo "
+            "jiný počítač použijte Uložit zálohu do souboru: soubor se zašifruje vaším heslem zálohy a obnovíte "
+            "ho i po přeinstalaci. Každá záloha se po vytvoření ověří. Obsahují místní data: uložené zprávy, "
+            "koncepty, kontakty, pravidla a nastavení; hesla k účtům v nich nejsou a pošta na serveru se nemění. "
             "Obnova proběhne při příštím spuštění aplikace a současná databáze se přitom uloží jako záloha."))
         note.Wrap(620)
         sizer.Add(note, 0, wx.LEFT | wx.RIGHT, 10)
@@ -201,3 +276,85 @@ class StoragePanel(wx.Panel):
             return
         self.refresh()
         self.say("Záloha smazána.")
+
+    # --- portable backups (a file the user chooses, with a backup password) ---
+
+    def _ask_password(self, confirm: bool) -> Optional[str]:
+        dlg = BackupPasswordDialog(self, confirm)
+        try:
+            return dlg.password if dlg.ShowModal() == wx.ID_OK else None
+        finally:
+            dlg.Destroy()
+
+    def export_to_file(self) -> None:
+        import datetime
+
+        dlg = wx.FileDialog(self, "Uložit zálohu do souboru", wildcard=BACKUP_WILDCARD,
+                            defaultFile=f"EasyMail-zaloha-{datetime.date.today():%Y-%m-%d}.emback",
+                            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT)
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                self.say("Uložení zálohy zrušeno.")
+                return
+            path = dlg.GetPath()
+        finally:
+            dlg.Destroy()
+        password = self._ask_password(confirm=True)
+        if password is None:
+            self.say("Uložení zálohy zrušeno.")
+            return
+        self.btn_export.Disable()
+        self.say("Ukládám a ověřuji zálohu…")
+
+        def done(_r: Any, error: Optional[Exception]) -> None:
+            if not self:
+                return
+            self.btn_export.Enable()
+            if error is not None:
+                self.say(f"Zálohu se nepodařilo uložit ({getattr(error, 'code', error)}); nic se nezměnilo.")
+                return
+            self.say(f"Záloha uložena a ověřena: {path}. Bez hesla zálohy ji nelze obnovit, uložte si ho.")
+
+        self._run(lambda: self.core.export_backup_file(path, password), done)
+
+    def import_from_file(self) -> None:
+        dlg = wx.FileDialog(self, "Obnovit ze souboru", wildcard=BACKUP_WILDCARD,
+                            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST)
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                self.say("Obnova zrušena.")
+                return
+            path = dlg.GetPath()
+        finally:
+            dlg.Destroy()
+        password = self._ask_password(confirm=False)
+        if password is None:
+            self.say("Obnova zrušena.")
+            return
+        answer = wx.MessageBox(
+            "Obnovit zálohu ze souboru?\n\nObnova proběhne při příštím spuštění aplikace. Místní data se vrátí "
+            "do stavu zálohy; současná databáze se uloží jako záloha, takže o nic nepřijdete. Hesla k účtům "
+            "záloha neobsahuje: na novém počítači se k účtům přihlásíte znovu. Pošta na serveru se nemění.",
+            "Obnovit ze souboru", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self)
+        if answer != wx.YES:
+            self.say("Obnova zrušena.")
+            return
+        self.say("Ověřuji zálohu…")
+
+        def done(_r: Any, error: Optional[Exception]) -> None:
+            if not self:
+                return
+            if error is not None:
+                key = getattr(error, "message_key", "")
+                text = {
+                    "backup.wrong_password": "Heslo nesouhlasí, nebo soubor není záloha EasyMail.",
+                    "backup.newer_version": "Záloha pochází z novější verze EasyMail; nejdřív aplikaci aktualizujte.",
+                    "backup.not_found": "Soubor nebyl nalezen.",
+                }.get(key, f"Zálohu nelze obnovit ({getattr(error, 'code', error)}).")
+                self.say(text)
+                return
+            self.refresh()
+            self.say("Záloha ověřena. Obnova proběhne při příštím spuštění aplikace; restartujte EasyMail.")
+
+        self._run(lambda: self.core.import_backup_file(path, password), done)
+

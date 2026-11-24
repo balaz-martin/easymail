@@ -1034,3 +1034,38 @@ fn without_idle_noop_polling_reports_new_mail() {
     core.stop_idle(&acct);
     core.shutdown(2000).unwrap();
 }
+
+#[test]
+fn sync_tells_real_attachments_from_the_bodystructure() {
+    let mut core = new_core(None);
+    let acct = add_account(&core, smtps_port(), "Sent");
+    let mut raw = Raw::login(JAN);
+    let folder = unique("IT-Att");
+    raw.create(&folder);
+    let nested = "From: eva@example.test\r\nSubject: Foto\r\nMessage-ID: <foto@x>\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/alternative; boundary=\"A\"\r\n\r\n--A\r\nContent-Type: text/plain\r\n\r\nFoto\r\n\
+--A\r\nContent-Type: multipart/mixed; boundary=\"M\"\r\n\r\n--M\r\nContent-Type: text/html\r\n\r\n<p>Foto</p>\r\n\
+--M\r\nContent-Type: image/jpeg; name=\"IMG.jpeg\"\r\nContent-Disposition: inline; filename=\"IMG.jpeg\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n/9j/\r\n--M--\r\n--A--\r\n";
+    let with_photo = raw.append(&folder, nested.as_bytes(), "");
+    let plain = raw.append(&folder, &message("Bez prilohy", &format!("{}@x", unique("p"))), "");
+    core.execute(CommandDto::with_params("sync.folder", serde_json::json!({"account_id": acct, "folder": folder})))
+        .unwrap();
+    let mut found = std::collections::HashMap::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    'outer: while Instant::now() < deadline {
+        for evt in core.poll_events(100, 100) {
+            if evt.event_type == "folder.synced" {
+                for m in evt.payload["messages"].as_array().cloned().unwrap_or_default() {
+                    found.insert(m["uid"].as_u64().unwrap() as u32, m["has_attachments"].clone());
+                }
+            }
+            if evt.event_type == "sync.completed" {
+                break 'outer;
+            }
+        }
+    }
+    assert_eq!(found.get(&with_photo), Some(&serde_json::json!(true)), "photo nested under multipart/alternative");
+    assert_eq!(found.get(&plain), Some(&serde_json::json!(false)));
+    core.shutdown(2000).unwrap();
+}

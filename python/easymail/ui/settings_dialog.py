@@ -167,10 +167,15 @@ class SettingsDialog(wx.Dialog):
     def confirm_sensitive(self, updated: Settings) -> bool:
         for key in updated.changed_keys(self.original):
             spec = BY_KEY[key]
-            if spec.sensitive and updated.get(key) is False:
-                answer = wx.MessageBox(
-                    f"Vypnutím volby „{spec.label}“ snížíte ochranu před podvodnými odkazy. Opravdu vypnout?",
-                    "Potvrzení změny zabezpečení", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self)
+            # A sensitive setting moved away from its safe default needs a "yes".
+            if spec.sensitive and updated.get(key) != spec.default:
+                if spec.default is False:
+                    text = (f"Zapnout „{spec.label}“? Pokusná funkce zvětšuje rozsah zpracovávaného obsahu "
+                            "zprávy a neprošla nezávislým bezpečnostním auditem.")
+                else:
+                    text = f"Vypnutím volby „{spec.label}“ snížíte ochranu před podvodnými odkazy. Opravdu vypnout?"
+                answer = wx.MessageBox(text, "Potvrzení změny zabezpečení",
+                                       wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self)
                 if answer != wx.YES:
                     return False
         return True

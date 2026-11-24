@@ -697,86 +697,117 @@ pub fn decode_base64_safely(input: &str) -> Vec<u8> {
     buf
 }
 
-/// Strict HTML sanitizer per specification §9.2 and §9.3.
+/// Allowlist HTML sanitizer (§9.2, ADR 0010), built on a real HTML parser
+/// (ammonia / html5ever). Only text structure survives: no scripts, styles,
+/// forms, frames, embedded objects or event attributes; links only to
+/// `http`, `https` and `mailto`; images keep their description (`alt`) but
+/// never their address, so nothing is loaded from the network. Returns the
+/// clean HTML and whether the message referred to remote images.
 pub fn sanitize_html(raw_html: &str) -> (String, bool) {
-    let mut sanitized = String::with_capacity(raw_html.len());
-    let mut has_remote_images = false;
-
-    let lower = raw_html.to_lowercase();
-    let mut idx = 0;
-    let len = raw_html.len();
-
-    let blocked_tag_blocks = ["script", "style", "iframe", "object", "embed", "applet", "form"];
-
-    while idx < len {
-        if let Some(tag_start) = raw_html[idx..].find('<') {
-            let abs_start = idx + tag_start;
-            sanitized.push_str(&raw_html[idx..abs_start]);
-
-            if let Some(tag_end) = raw_html[abs_start..].find('>') {
-                let abs_end = abs_start + tag_end;
-                let tag_content = &raw_html[abs_start + 1..abs_end].trim();
-                let tag_lower = tag_content.to_lowercase();
-                let tag_name = tag_lower.split_whitespace().next().unwrap_or("").trim_start_matches('/');
-
-                let is_block_tag = blocked_tag_blocks.contains(&tag_name);
-                if is_block_tag && !tag_lower.starts_with('/') {
-                    let close_pattern = format!("</{}", tag_name);
-                    if let Some(close_idx) = lower[abs_end..].find(&close_pattern)
-                        && let Some(close_tag_end) = raw_html[abs_end + close_idx..].find('>')
-                    {
-                        idx = abs_end + close_idx + close_tag_end + 1;
-                        continue;
-                    }
-                    idx = abs_end + 1;
-                    continue;
-                }
-
-                if is_block_tag && tag_lower.starts_with('/') {
-                    idx = abs_end + 1;
-                    continue;
-                }
-
-                if tag_name == "img" {
-                    if tag_lower.contains("http://") || tag_lower.contains("https://") {
-                        has_remote_images = true;
-                        sanitized.push_str("[Vzdálený obrázek zablokován]");
-                    }
-                    idx = abs_end + 1;
-                    continue;
-                }
-
-                if tag_lower.contains("on") {
-                    let mut safe_tag = String::new();
-                    safe_tag.push('<');
-                    for token in tag_content.split_whitespace() {
-                        let tok_low = token.to_lowercase();
-                        if !tok_low.starts_with("on") && !tok_low.contains("javascript:") {
-                            safe_tag.push_str(token);
-                            safe_tag.push(' ');
-                        }
-                    }
-                    let safe_tag = safe_tag.trim_end();
-                    sanitized.push_str(safe_tag);
-                    sanitized.push('>');
-                } else {
-                    sanitized.push('<');
-                    sanitized.push_str(tag_content);
-                    sanitized.push('>');
-                }
-
-                idx = abs_end + 1;
-            } else {
-                sanitized.push_str(&raw_html[abs_start..]);
-                break;
-            }
-        } else {
-            sanitized.push_str(&raw_html[idx..]);
-            break;
-        }
+    let lower = raw_html.to_ascii_lowercase();
+    let remote: Vec<usize> = lower
+        .match_indices("<img")
+        .filter(|(i, _)| {
+            let tag = &lower[*i..lower[*i..].find('>').map(|e| i + e).unwrap_or(lower.len())];
+            tag.contains("http:") || tag.contains("https:") || tag.contains("//")
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let has_remote_images = !remote.is_empty();
+    // Say where a remote image was (plain text in front of it); its address goes.
+    let mut marked = raw_html.to_string();
+    for &i in remote.iter().rev() {
+        marked.insert_str(i, "[Vzdálený obrázek zablokován]");
     }
+    let raw_html = marked.as_str();
+    let tags: std::collections::HashSet<&str> = [
+        "a",
+        "abbr",
+        "b",
+        "blockquote",
+        "br",
+        "caption",
+        "cite",
+        "code",
+        "col",
+        "colgroup",
+        "dd",
+        "del",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "hr",
+        "i",
+        "img",
+        "ins",
+        "kbd",
+        "li",
+        "mark",
+        "ol",
+        "p",
+        "pre",
+        "q",
+        "s",
+        "samp",
+        "small",
+        "span",
+        "strong",
+        "sub",
+        "sup",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "time",
+        "tr",
+        "u",
+        "ul",
+    ]
+    .into_iter()
+    .collect();
+    let mut tag_attributes: std::collections::HashMap<&str, std::collections::HashSet<&str>> =
+        std::collections::HashMap::new();
+    tag_attributes.insert("a", ["href"].into_iter().collect());
+    tag_attributes.insert("img", ["alt"].into_iter().collect()); // never `src`
+    tag_attributes.insert("td", ["colspan", "rowspan", "headers"].into_iter().collect());
+    tag_attributes.insert("th", ["colspan", "rowspan", "headers", "scope", "abbr"].into_iter().collect());
+    tag_attributes.insert("ol", ["start", "reversed"].into_iter().collect());
+    tag_attributes.insert("table", ["summary"].into_iter().collect());
+    let clean = ammonia::Builder::empty()
+        .tags(tags)
+        .tag_attributes(tag_attributes)
+        .generic_attributes(["title", "lang", "dir"].into_iter().collect())
+        .url_schemes(["http", "https", "mailto"].into_iter().collect())
+        .link_rel(Some("noopener noreferrer nofollow"))
+        .clean_content_tags(["script", "style", "noscript", "template", "title"].into_iter().collect())
+        .strip_comments(true)
+        .clean(raw_html)
+        .to_string();
+    (clean, has_remote_images)
+}
 
-    (sanitized, has_remote_images)
+/// A sanitized body as a complete page for the HTML view (ADR 0010). The
+/// Content-Security-Policy forbids scripts and every load from anywhere (only
+/// the page's own styles), a second wall behind the sanitizer.
+pub fn safe_html_document(sanitized_body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"cs\"><head><meta charset=\"utf-8\">\
+<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; \
+img-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'\">\
+<meta name=\"referrer\" content=\"no-referrer\">\
+<style>body{{font-family:'Segoe UI',sans-serif;font-size:100%;line-height:1.5;margin:1em;}}\
+img{{border:1px dashed #888;padding:2px;}}a{{text-decoration:underline;}}</style>\
+</head><body>{sanitized_body}</body></html>"
+    )
 }
 
 /// Convert sanitized HTML to clean readable plain text for screen readers.
@@ -1205,6 +1236,69 @@ mod tests {
         let bytes = decode_base64_safely(base64_str);
         let decoded = String::from_utf8(bytes).unwrap();
         assert_eq!(decoded, "Ahoj světe!");
+    }
+
+    #[test]
+    fn sanitizer_stops_the_known_html_attacks() {
+        let attacks = [
+            r#"<a href="javascript:alert(1)">x</a>"#,
+            r#"<a href="jav&#x61;script:alert(1)">x</a>"#,
+            r#"<a href=" javascript:alert(1)">x</a>"#,
+            r#"<img src=x onerror=alert(1)>"#,
+            r#"<svg><script>alert(1)</script></svg>"#,
+            r#"<svg onload=alert(1)>"#,
+            r#"<math><mi xlink:href="javascript:alert(1)">x</mi></math>"#,
+            r#"<meta http-equiv="refresh" content="0;url=https://evil.example">"#,
+            r#"<base href="https://evil.example/">"#,
+            r#"<link rel=stylesheet href="https://evil.example/x.css">"#,
+            r#"<div style="background:url(https://evil.example/t.gif)">x</div>"#,
+            r#"<style>@import 'https://evil.example/x.css';</style>"#,
+            r#"<form action="https://evil.example"><input name=p type=password></form>"#,
+            r#"<iframe srcdoc="<script>alert(1)</script>"></iframe>"#,
+            r#"<object data="x.swf"></object><embed src="x">"#,
+            r#"<a href="file:///C:/Windows/win.ini">x</a>"#,
+            r#"<a href="data:text/html,<script>alert(1)</script>">x</a>"#,
+            r#"<img src="cid:abc" alt="obr">"#,
+            r#"<p title="x" onmouseover="alert(1)">a</p><!-- <script>alert(1)</script> -->"#,
+            r#"<a href="https://ok.example" target="_blank" ping="https://evil.example">ok</a>"#,
+        ];
+        for attack in attacks {
+            let (clean, _) = sanitize_html(attack);
+            let l = clean.to_ascii_lowercase();
+            for bad in [
+                "script",
+                "javascript:",
+                "onerror",
+                "onload",
+                "onmouseover",
+                "<svg",
+                "<math",
+                "<meta",
+                "<base",
+                "<link",
+                "style",
+                "url(",
+                "<form",
+                "<input",
+                "<iframe",
+                "srcdoc",
+                "<object",
+                "<embed",
+                "file:",
+                "data:",
+                "src=",
+                "ping=",
+                "target=",
+                "evil.example/x",
+            ] {
+                assert!(!l.contains(bad), "{bad} survived in {clean} (from {attack})");
+            }
+        }
+        let (ok, _) = sanitize_html(r#"<p>Dobrý <b>den</b>, <a href="https://firma.cz/faktura?id=1">faktura</a></p>"#);
+        assert!(ok.contains(r#"href="https://firma.cz/faktura?id=1""#) && ok.contains("<b>den</b>"));
+        assert!(ok.contains("noopener"));
+        let doc = safe_html_document(&ok);
+        assert!(doc.contains("default-src 'none'") && doc.contains("img-src 'none'") && doc.contains("faktura"));
     }
 
     #[test]

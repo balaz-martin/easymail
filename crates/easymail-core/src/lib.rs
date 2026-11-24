@@ -457,6 +457,10 @@ pub struct FetchedHeader {
     pub in_reply_to: String,
     #[serde(default)]
     pub references: String,
+    /// Real attachments according to the server's BODYSTRUCTURE; `None` when
+    /// the server did not tell (the UI then estimates from Content-Type).
+    #[serde(default)]
+    pub has_attachments: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1248,6 +1252,94 @@ fn header_from_block(uid: u32, uidvalidity: u32, size: u32, flags: Vec<String>, 
         content_type: get("Content-Type").unwrap_or_default(),
         in_reply_to: get("In-Reply-To").unwrap_or_default(),
         references: get("References").unwrap_or_default(),
+        has_attachments: None,
+    }
+}
+
+/// Whether a BODYSTRUCTURE describes real attachments: a part with the
+/// disposition `attachment` or with a file name (`filename`, or `name` of a
+/// non-text part). Signatures (`smime.p7s`, `signature.asc`) do not count.
+pub fn bodystructure_has_attachments(bodystructure: &str) -> bool {
+    let upper = bodystructure.to_ascii_uppercase();
+    let is_signature = |name: &str| {
+        let n = name.trim().to_ascii_lowercase();
+        n.ends_with(".p7s") || n == "signature.asc" || n.ends_with(".sig")
+    };
+    // `"FILENAME" "x.pdf"`, `"FILENAME*" "utf-8''x"`, `"NAME" "x"`, or a literal `{n}`.
+    for key in ["\"FILENAME\" ", "\"FILENAME*\" ", "\"NAME\" ", "\"NAME*\" "] {
+        let mut from = 0;
+        while let Some(pos) = upper[from..].find(key) {
+            let start = from + pos + key.len();
+            from = start;
+            let rest = &bodystructure[start..];
+            if rest.starts_with('{') {
+                return true; // a name sent as a literal (non-ASCII file names)
+            }
+            if let Some(value) = rest.strip_prefix('"').and_then(|r| r.split('"').next())
+                && !value.is_empty()
+                && !is_signature(value)
+            {
+                // A NAME parameter on a text part (charset with a name) is not enough on its own.
+                let before = &upper[..from - key.len()];
+                let part_type = before.rfind("(\"").map(|p| &before[p + 2..]).unwrap_or("");
+                if key.contains("FILENAME") || !part_type.starts_with("TEXT\"") {
+                    return true;
+                }
+            }
+        }
+    }
+    upper.contains("(\"ATTACHMENT\" NIL)")
+}
+
+/// Attachment state of the given messages from `UID FETCH (BODYSTRUCTURE)`:
+/// `uid → has attachments`. A failed or unreadable answer gives no entries,
+/// so nothing is claimed about those messages.
+fn fetch_attachment_flags(
+    stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
+    uids: &[u32],
+    tag_seq: usize,
+) -> HashMap<u32, bool> {
+    let mut out = HashMap::new();
+    if uids.is_empty() {
+        return out;
+    }
+    let tag = format!("FB{tag_seq:04}");
+    let list: Vec<String> = uids.iter().map(u32::to_string).collect();
+    let cmd = format!("{tag} UID FETCH {} (UID BODYSTRUCTURE)\r\n", list.join(","));
+    if stream.get_mut().write_all(cmd.as_bytes()).is_err() || stream.get_mut().flush().is_err() {
+        return out;
+    }
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).is_err() || line.is_empty() {
+            return out;
+        }
+        if line.starts_with(&format!("{tag} ")) {
+            return out;
+        }
+        // One response may continue after literals `{n}`: read them in.
+        let mut response = line.clone();
+        while let Some(len) = trailing_literal(&response) {
+            match read_imap_literal_data(stream, len) {
+                Ok(data) => response.push_str(&String::from_utf8_lossy(&data)),
+                Err(_) => return out,
+            }
+            let mut more = String::new();
+            if stream.read_line(&mut more).is_err() || more.is_empty() {
+                return out;
+            }
+            response.push_str(&more);
+        }
+        if response.starts_with("* ") && response.contains(" FETCH ") {
+            let upper = response.to_ascii_uppercase();
+            let uid = upper.find("UID ").and_then(|p| {
+                let digits: String = upper[p + 4..].chars().take_while(char::is_ascii_digit).collect();
+                digits.parse::<u32>().ok()
+            });
+            if let (Some(uid), Some(pos)) = (uid, upper.find("BODYSTRUCTURE")) {
+                out.insert(uid, bodystructure_has_attachments(&response[pos..]));
+            }
+        }
     }
 }
 
@@ -1590,9 +1682,11 @@ where
             }
             tag_counter += 1;
             let mut batch_headers = fetch_headers_by_uids(&mut stream, chunk, uidvalidity, tag_counter)?;
+            let attachments = fetch_attachment_flags(&mut stream, chunk, tag_counter);
             for h in &mut batch_headers {
                 h.folder = mailbox.clone();
                 h.folder_role = role.to_string();
+                h.has_attachments = attachments.get(&h.uid).copied();
             }
             batch_headers.sort_unstable_by_key(|h| std::cmp::Reverse(h.uid));
 
@@ -1621,9 +1715,11 @@ where
             }
             tag_counter += 1;
             let mut batch_headers = fetch_headers_by_uids(&mut stream, chunk, uidvalidity, tag_counter)?;
+            let attachments = fetch_attachment_flags(&mut stream, chunk, tag_counter);
             for h in &mut batch_headers {
                 h.folder = mailbox.clone();
                 h.folder_role = role.to_string();
+                h.has_attachments = attachments.get(&h.uid).copied();
             }
             if !batch_headers.is_empty() {
                 on_batch(&folders, &batch_headers, 0, false)?;
@@ -4062,6 +4158,25 @@ impl EasyMailCore {
     }
 
     /// Exact bytes of a synced message from the server (Ctrl+U, Save as .eml).
+    /// The experimental HTML view of a message (ADR 0010): the sanitized HTML
+    /// part as a complete page with a no-load Content-Security-Policy, or
+    /// `None` when the message has no HTML part. From the parsed message in
+    /// memory, otherwise from the message source on the server.
+    pub fn message_html_document(&self, message_id: &str) -> CoreResult<Option<String>> {
+        let id = message_id.trim();
+        let cached = self.cached_bodies.lock().unwrap().get(id).cloned();
+        let parsed = match cached {
+            Some(p) => p,
+            None => {
+                let raw = self.fetch_message_source(id)?;
+                let parsed = parse_raw_mime(&String::from_utf8_lossy(&raw));
+                self.cached_bodies.lock().unwrap().insert(id.to_string(), parsed.clone());
+                parsed
+            }
+        };
+        Ok(parsed.html_body_sanitized.filter(|h| !h.trim().is_empty()).map(|h| mime::safe_html_document(&h)))
+    }
+
     pub fn fetch_message_source(&self, message_id: &str) -> CoreResult<Vec<u8>> {
         self.ensure_online()?;
         let (acct, mailbox, uid) = resolve_message_target(&self.accounts, &self.folder_names, message_id.trim())?;
@@ -4841,6 +4956,30 @@ mod tests {
         let evt = wait_for_event(&core, "account.updated", 3000).expect("updated");
         assert_eq!(evt.payload["imap_config"]["host"], "127.0.0.1", "OAuth servers are not editable");
         core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn bodystructure_tells_real_attachments() {
+        // multipart/mixed with a PDF
+        let pdf = r#"BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 4 1 NIL NIL NIL)("APPLICATION" "PDF" ("NAME" "a.pdf") NIL NIL "BASE64" 8 NIL ("ATTACHMENT" ("FILENAME" "a.pdf")) NIL) "MIXED" ("BOUNDARY" "B") NIL NIL)"#;
+        assert!(bodystructure_has_attachments(pdf));
+        // iPhone: multipart/alternative on top, the photo nested deeper
+        let iphone = r#"BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "us-ascii") NIL NIL "7BIT" 10 1 NIL NIL NIL)(("TEXT" "HTML" ("CHARSET" "us-ascii") NIL NIL "7BIT" 20 1 NIL NIL NIL)("IMAGE" "JPEG" ("NAME" "IMG_0001.jpeg") NIL NIL "BASE64" 99 NIL ("INLINE" ("FILENAME" "IMG_0001.jpeg")) NIL) "MIXED" ("BOUNDARY" "C") NIL NIL) "ALTERNATIVE" ("BOUNDARY" "A") NIL NIL)"#;
+        assert!(bodystructure_has_attachments(iphone));
+        // plain text and alternative only
+        assert!(!bodystructure_has_attachments(
+            r#"BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "QUOTED-PRINTABLE" 12 1 NIL NIL NIL)"#
+        ));
+        assert!(!bodystructure_has_attachments(
+            r#"BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 4 1 NIL NIL NIL)("TEXT" "HTML" ("CHARSET" "utf-8") NIL NIL "7BIT" 9 1 NIL NIL NIL) "ALTERNATIVE" ("BOUNDARY" "x") NIL NIL)"#
+        ));
+        // a signature alone is not an attachment
+        let signed = r#"BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 4 1 NIL NIL NIL)("APPLICATION" "PKCS7-SIGNATURE" ("NAME" "smime.p7s") NIL NIL "BASE64" 9 NIL ("ATTACHMENT" ("FILENAME" "smime.p7s")) NIL) "SIGNED" ("BOUNDARY" "s") NIL NIL)"#;
+        assert!(!bodystructure_has_attachments(signed));
+        // a Czech file name sent as a literal
+        assert!(bodystructure_has_attachments(
+            "BODYSTRUCTURE ((\"APPLICATION\" \"PDF\" (\"NAME\" {9}\r\nsmlouva.pdf) NIL"
+        ));
     }
 
     #[test]

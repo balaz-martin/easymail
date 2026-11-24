@@ -97,6 +97,15 @@ pub struct Database {
     conn: Connection,
 }
 
+/// The backup password as an SQL string literal for `PRAGMA key` / `KEY`.
+/// At least 8 characters, no control characters.
+fn passphrase_literal(passphrase: &str) -> CoreResult<String> {
+    if passphrase.chars().count() < 8 || passphrase.chars().any(char::is_control) {
+        return Err(CoreError::new_code(ErrorCode::AuthRejected, "backup.weak_password"));
+    }
+    Ok(format!("'{}'", passphrase.replace('\'', "''")))
+}
+
 impl Database {
     /// Open or create an encrypted database at the given path with the provided key.
     ///
@@ -117,6 +126,32 @@ impl Database {
         Ok(db)
     }
 
+    /// Open a portable backup encrypted with the user's backup password
+    /// (SQLCipher derives the key with PBKDF2-HMAC-SHA512). A wrong password or
+    /// a file that is not such a backup gives `backup.wrong_password`.
+    pub fn open_with_passphrase(path: &Path, passphrase: &str) -> CoreResult<Self> {
+        let pragma = passphrase_literal(passphrase)?;
+        // Only an existing file: a mistyped path must not become an empty "backup".
+        if !path.is_file() {
+            return Err(CoreError::new_code(ErrorCode::MessageNotFound, "backup.not_found"));
+        }
+        // CREATE is needed by a backup attached to this connection (import);
+        // the backup file itself is only read.
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.open_failed"))?;
+        conn.execute_batch(&format!("PRAGMA key = {pragma};"))
+            .map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.key_failed"))?;
+        // The first read of the file shows whether the password fits.
+        conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get::<_, i64>(0))
+            .map_err(|_| CoreError::new_code(ErrorCode::AuthRejected, "backup.wrong_password"))?;
+        let db = Self { conn };
+        db.verify_encryption_and_fts5()?;
+        Ok(db)
+    }
+
     /// Open an in-memory encrypted database, primarily for testing.
     pub fn open_in_memory(key: &[u8; DATABASE_KEY_LEN]) -> CoreResult<Self> {
         let conn = Connection::open_in_memory()
@@ -129,6 +164,49 @@ impl Database {
         db.init_schema_migrations_table()?;
 
         Ok(db)
+    }
+
+    /// Portable backup (§5.5): a verified copy encrypted with the user's
+    /// backup password instead of this computer's key, so it can be restored
+    /// after a reinstall or on another computer. Written to a temporary file
+    /// next to `target` and renamed only after it was opened with the
+    /// password and checked like a restore.
+    pub fn export_with_passphrase(&self, target: &Path, passphrase: &str) -> CoreResult<Vec<(String, i64)>> {
+        let fail = |k: &str| CoreError::new_code(ErrorCode::StorageCorrupt, k);
+        let literal = passphrase_literal(passphrase)?;
+        let partial = target.with_extension("partial");
+        let _ = std::fs::remove_file(&partial);
+        let partial_str = partial.to_str().ok_or_else(|| fail("backup.invalid_path"))?.replace('\'', "''");
+        self.checkpoint()?;
+        let export = self.conn.execute_batch(&format!(
+            "ATTACH DATABASE '{partial_str}' AS easymail_export KEY {literal};
+             SELECT sqlcipher_export('easymail_export');
+             DETACH DATABASE easymail_export;"
+        ));
+        if export.is_err() {
+            let _ = self.conn.execute_batch("DETACH DATABASE easymail_export;");
+            let _ = std::fs::remove_file(&partial);
+            return Err(fail("backup.export_failed"));
+        }
+        let expected = self.row_counts()?;
+        let verified = (|| {
+            let copy = Database::open_with_passphrase(&partial, passphrase)?;
+            copy.integrity_check()?;
+            if copy.row_counts()? != expected {
+                return Err(fail("backup.verification_failed"));
+            }
+            Ok(())
+        })();
+        if let Err(e) = verified {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+        let _ = std::fs::remove_file(target); // the save dialog confirmed replacing it
+        std::fs::rename(&partial, target).map_err(|_| {
+            let _ = std::fs::remove_file(&partial);
+            fail("backup.write_failed")
+        })?;
+        Ok(expected)
     }
 
     /// Set encryption key via PRAGMA key with raw hex bytes.
@@ -1039,6 +1117,43 @@ mod tests {
         assert_eq!(db.list_keybindings().unwrap(), vec![row]);
         db.replace_keybindings(&[]).unwrap();
         assert!(db.list_keybindings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn portable_backup_opens_only_with_its_password() {
+        let dir = std::env::temp_dir().join(format!("em-portable-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = easymail_crypto::generate_database_key();
+        let mut db = Database::open(&dir.join("easymail.db"), &key).unwrap();
+        db.apply_migrations(crate::migrations::MIGRATIONS).unwrap();
+        db.save_settings("marker", r#"{"v":1}"#).unwrap();
+        let target = dir.join("zaloha.emback");
+        assert_eq!(db.export_with_passphrase(&target, "kratke").unwrap_err().message_key, "backup.weak_password");
+        db.export_with_passphrase(&target, "Tajné heslo 'zálohy'").unwrap();
+        assert!(target.exists() && !target.with_extension("partial").exists());
+        assert!(Database::open(&target, &key).is_err(), "this computer's key does not open it");
+        let mistyped = dir.join("preklep.emback");
+        assert_eq!(
+            Database::open_with_passphrase(&mistyped, "Tajné heslo 'zálohy'").map(|_| ()).unwrap_err().message_key,
+            "backup.not_found"
+        );
+        assert!(!mistyped.exists(), "a mistyped path creates nothing");
+        assert_eq!(
+            Database::open_with_passphrase(&target, "spatne heslo").map(|_| ()).unwrap_err().message_key,
+            "backup.wrong_password"
+        );
+        let copy = Database::open_with_passphrase(&target, "Tajné heslo 'zálohy'").unwrap();
+        assert_eq!(copy.load_settings("marker").unwrap().as_deref(), Some(r#"{"v":1}"#));
+        // Converted back to a key-encrypted copy (what an import does).
+        let converted = dir.join("imported.db");
+        copy.backup_to(&converted, &key).unwrap();
+        assert_eq!(
+            Database::open(&converted, &key).unwrap().load_settings("marker").unwrap().as_deref(),
+            Some(r#"{"v":1}"#)
+        );
+        drop(copy);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

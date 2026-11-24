@@ -117,8 +117,10 @@ seskupí příkaz [view.toggle_threads].
 
 Které sloupce seznam ukazuje a v jakém pořadí je čte odečítač, nastavíte
 v místní nabídce seznamu zpráv (Shift+F10), podnabídka Sloupce, nebo
-v nabídce Zobrazit, [view.list_columns]. Na výběr jsou Stav, Od, Komu,
-Předmět, Datum a Velikost.
+v nabídce Zobrazit, [view.list_columns]. Na výběr jsou Stav, Příloha, Od,
+Komu, Předmět, Datum a Velikost. Sloupec Příloha říká „s přílohou“ a u zpráv
+bez přílohy je prázdný; dáte-li ho na první místo, odečítač ohlásí přílohu
+jako první.
 
 Pro braillský řádek zkrátí řádky na jméno odesílatele a krátké datum
 příkaz [view.compact_braille].
@@ -178,6 +180,14 @@ poskytovatele. „Odesílatel ověřen“ znamená jen to, že zpráva opravdu p
 z dané domény; neznamená, že je zpráva bezpečná, ani kdo ji napsal. Při
 selhání ověření aplikace varuje: adresa odesílatele může být podvržená.
 
+Pokusné HTML zobrazení (vypnuté ve výchozím stavu): zapnete ho v nabídce
+Zobrazit, [view.html_mode], nebo v Nastavení, Soukromí a zabezpečení. Zpráva
+s HTML se pak v okně čtení (Enter) ukáže jako stránka, po které se pohybujete
+režimem prohlížení odečítače: šipkami, Tabem a klávesami pro odkazy. HTML se
+před zobrazením čistí, skripty a obsah z internetu se nikdy nenačítají a každý
+odkaz projde stejnou kontrolou jako seznam odkazů. Mezi HTML a prostým textem
+přepíná [view.toggle_html]. Funkce neprošla nezávislým bezpečnostním auditem.
+
 Přílohy se ukládají jen na místo, které zvolíte; spustitelné soubory aplikace
 sama neotevírá.
 
@@ -220,6 +230,12 @@ vybranou zálohu. Automatická záloha se vytvoří při spuštění, je-li posl
 starší než nastavený počet dní; ponechá se nastavený počet nejnovějších záloh.
 Obnova proběhne při příštím spuštění aplikace a současná databáze se přitom
 uloží jako záloha. Zálohy obsahují jen místní data; pošta na serveru se nemění.
+
+Zálohy v seznamu jsou šifrované klíčem tohoto počítače. Pro jiný disk, flash
+disk nebo jiný počítač použijte Uložit zálohu do souboru: zadáte heslo zálohy
+(nejméně 8 znaků, ne heslo k poště) a soubor se jím zašifruje. Obnovit ze
+souboru ho pak obnoví i po přeinstalaci nebo na novém počítači; bez hesla
+zálohy to nejde. Hesla k účtům záloha neobsahuje, k účtům se přihlásíte znovu.
 """),
     ("Řešení problémů", """\
 Zpráva chybí v Doručené poště: podívejte se do Nevyžádané pošty; o tom, kam

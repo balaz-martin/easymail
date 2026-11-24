@@ -176,8 +176,16 @@ fn list_backups(db_path: &Path) -> Vec<(String, u64, String)> {
 /// Open a backup with the key and check it: the same test a restore needs.
 fn verify_backup(path: &Path, key: &[u8; easymail_storage::DATABASE_KEY_LEN]) -> Result<(), CoreError> {
     let copy = Database::open(path, key)?;
+    check_backup_contents(&copy)
+}
+
+/// Integrity, and a schema this version can open (not one of a newer version).
+fn check_backup_contents(copy: &Database) -> Result<(), CoreError> {
     copy.integrity_check()?;
-    copy.get_applied_versions()?;
+    let known = easymail_storage::migrations::MIGRATIONS.iter().map(|m| m.version).max().unwrap_or(0);
+    if copy.get_applied_versions()?.into_iter().any(|v| v > known) {
+        return Err(CoreError::new_code(ErrorCode::MigrationFailed, "backup.newer_version"));
+    }
     Ok(())
 }
 
@@ -290,12 +298,13 @@ fn message_row_json(r: &MessageRecord) -> serde_json::Value {
         "message_id": r.message_id,
         "in_reply_to": env.get("in_reply_to").and_then(|v| v.as_str()).unwrap_or(""),
         "references": env.get("references").and_then(|v| v.as_str()).unwrap_or(""),
-        // None when the header was synced before the content type was recorded.
-        "has_attachments": env
+        // The server's BODYSTRUCTURE when known, else an estimate from the
+        // Content-Type; None when the header was synced before either was recorded.
+        "has_attachments": env.get("has_attachments").and_then(|v| v.as_bool()).or_else(|| env
             .get("content_type")
             .and_then(|v| v.as_str())
             .filter(|ct| !ct.is_empty())
-            .map(content_type_suggests_attachments),
+            .map(content_type_suggests_attachments)),
     })
 }
 
@@ -508,6 +517,8 @@ fn persist_sync_batch(db: &Database, account_id: &str, payload: &serde_json::Val
             "mailbox": mailbox,
             // Attachment indicator and threading headers (§14); empty for older rows.
             "content_type": m.get("content_type").and_then(|v| v.as_str()).unwrap_or(""),
+            // From the server's BODYSTRUCTURE; null when it was not known.
+            "has_attachments": m.get("has_attachments").and_then(|v| v.as_bool()),
             "in_reply_to": m.get("in_reply_to").and_then(|v| v.as_str()).unwrap_or(""),
             "references": m.get("references").and_then(|v| v.as_str()).unwrap_or(""),
         })
@@ -2888,6 +2899,47 @@ impl EasyMailCorePy {
         .map_err(|e: CoreError| core_error_to_pyerr(&e))
     }
 
+    /// Portable backup to a file the user chose, encrypted with the backup
+    /// password (restorable after a reinstall or on another computer).
+    /// JSON `{path, counts}`.
+    fn export_backup_file(&self, py: Python<'_>, target_path: String, passphrase: String) -> PyResult<String> {
+        let db_arc = self.database.clone();
+        py.detach(move || {
+            let guard = db_arc.lock().map_err(|_| CoreError::new_code(ErrorCode::StorageLocked, "storage.busy"))?;
+            let db = guard.as_ref().ok_or_else(|| CoreError::new_code(ErrorCode::StorageLocked, "storage.not_open"))?;
+            let counts = db.export_with_passphrase(Path::new(&target_path), &passphrase)?;
+            Ok(serde_json::json!({
+                "path": target_path,
+                "counts": counts.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+            })
+            .to_string())
+        })
+        .map_err(|e: CoreError| core_error_to_pyerr(&e))
+    }
+
+    /// Restore from a portable backup file: opened with its password and
+    /// checked, converted to this computer's key into the backups folder, and
+    /// restored at the next start like any backup. Returns the backup's name.
+    fn import_backup_file(&self, py: Python<'_>, source_path: String, passphrase: String) -> PyResult<String> {
+        let db_path = PathBuf::from(&self.db_path);
+        py.detach(move || {
+            let key = get_or_create_master_key(create_default_secret_store().as_ref()).map_err(secret_error)?;
+            let source = Database::open_with_passphrase(Path::new(&source_path), &passphrase)?;
+            check_backup_contents(&source)?;
+            let dir = backups_dir(&db_path);
+            std::fs::create_dir_all(&dir)
+                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "backup.dir_failed"))?;
+            let name = format!("imported-{}.db", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+            source.backup_to(&dir.join(&name), &key)?;
+            drop(source);
+            let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+            std::fs::write(parent.join(RESTORE_MARKER), serde_json::json!({ "backup": name }).to_string())
+                .map_err(|_| CoreError::new_code(ErrorCode::StorageCorrupt, "restore.schedule_failed"))?;
+            Ok(name)
+        })
+        .map_err(|e: CoreError| core_error_to_pyerr(&e))
+    }
+
     fn cancel_restore(&self) {
         let db_path = PathBuf::from(&self.db_path);
         let _ = std::fs::remove_file(db_path.parent().unwrap_or_else(|| Path::new(".")).join(RESTORE_MARKER));
@@ -2937,6 +2989,13 @@ impl EasyMailCorePy {
             .to_string())
         })
         .map_err(|e: CoreError| core_error_to_pyerr(&e))
+    }
+
+    /// Experimental HTML view (ADR 0010): the sanitized page of a message, or
+    /// `None` when it has no HTML part. May use the network (run off the GUI thread).
+    fn get_message_html(&self, py: Python<'_>, message_id: String) -> PyResult<Option<String>> {
+        let inner = self.inner.clone();
+        py.detach(move || inner.read().unwrap().message_html_document(&message_id)).map_err(|e| core_error_to_pyerr(&e))
     }
 
     /// Message source as inert text for display (Ctrl+U, §26.3). Bytes that
