@@ -358,6 +358,12 @@ class MessageReaderWindow(wx.Frame):
             self.announce("Zpráva nemá HTML podobu; zobrazen prostý text.")
             return
         self.html_document = document
+        from easymail.ui.appearance import Look
+
+        # The reader's font size and colours also in the page (our own style).
+        css = Look(getattr(self.GetParent(), "settings", None)).css()
+        if css:
+            document = document.replace("</head>", f"<style>{css}</style></head>", 1)
         self.html_view.show(document)
         self.show_html(True)
 

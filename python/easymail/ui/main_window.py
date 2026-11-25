@@ -3307,6 +3307,12 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 self.ensure_idle()
             elif self.core and hasattr(self.core, "stop_idle"):
                 self.core.stop_idle()  # every account
+        if changed is not None and any(k.startswith("appearance.") for k in changed):
+            from easymail.ui import appearance
+
+            look_filter = appearance.current()
+            if look_filter is not None:
+                look_filter.apply_everywhere()
         if changed is None or "display.show_search" in changed:
             if bool(st.get("display.show_search")) != self.search_visible:
                 self.toggle_search_box(bool(st.get("display.show_search")), remember=False)

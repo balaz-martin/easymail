@@ -215,8 +215,15 @@ zprávu otevřete příkazem [file.open_eml], vybranou zprávu uložíte příka
 """),
     ("Nastavení a klávesové zkratky", """\
 Nastavení otevřete v nabídce Nástroje, [tools.settings]. Kategorie: Obecné,
-Zobrazení, Přístupnost, Synchronizace, Soukromí a zabezpečení, Vytváření
-zpráv, Úložiště.
+Zobrazení, Vzhled a čitelnost, Přístupnost, Synchronizace, Soukromí
+a zabezpečení, Vytváření zpráv, Úložiště.
+
+Vzhled a čitelnost (pro slabozraké): velikost písma (0 znamená jako
+v systému), tučné písmo, barevné schéma s vysokým kontrastem (žlutá na černé,
+bílá na černé, černá na bílé, tmavě modrá na světle žluté), velká tlačítka
+a výrazné zvýraznění prvku, ve kterém je kurzor. Změna platí hned ve všech
+oknech i v HTML zobrazení zpráv. Schéma „Jako v systému“ ponechá barvy
+Windows, včetně jeho motivů s vysokým kontrastem.
 
 Klávesové zkratky změníte v nabídce Nástroje, [tools.shortcuts].
 Jednopísmenné zkratky jsou ve výchozím stavu vypnuté (bezpečný režim

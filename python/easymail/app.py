@@ -128,12 +128,27 @@ class EasyMailApp(wx.App):
             title="EasyMail",
         )
         self.SetTopWindow(self.main_window)
+        # Vzhled a čitelnost: every window gets the look when it is shown.
+        from easymail.ui import appearance
+
+        window = self.main_window
+
+        def current_settings():
+            try:
+                return window.settings
+            except RuntimeError:  # the main window is gone
+                return None
+
+        appearance.install(current_settings)
         self.main_window.Show(True)
 
         return True
 
     def OnExit(self) -> int:
         """Gracefully shut down backend tasks and close database (§3.2)."""
+        from easymail.ui import appearance
+
+        appearance.uninstall()
         reporter = getattr(self, "crash_reporter", None)
         if reporter is not None:
             reporter.uninstall()

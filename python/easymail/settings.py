@@ -34,6 +34,7 @@ class Setting:
 CATEGORIES = [
     ("general", "Obecné"),
     ("display", "Zobrazení"),
+    ("appearance", "Vzhled a čitelnost"),
     ("accessibility", "Přístupnost"),
     ("sync", "Synchronizace"),
     ("security", "Soukromí a zabezpečení"),
@@ -81,6 +82,23 @@ SETTINGS: List[Setting] = [
             "Jak dlouho musí zpráva zůstat vybraná, než se označí jako přečtená. Při procházení "
             "seznamu šipkami se tak neoznačí zprávy, přes které jen přejdete. 0 znamená ihned.",
             3, kind="int", minimum=0, maximum=60),
+    Setting("appearance.font_size", "appearance", "Velikost písma (body)",
+            "Velikost písma ve všech oknech, seznamech, textu zpráv i v HTML zobrazení. 0 znamená jako "
+            "v systému (Nastavení Windows, Usnadnění, Velikost textu).", 0, kind="int", minimum=0, maximum=36),
+    Setting("appearance.bold_text", "appearance", "Tučné písmo",
+            "Všechen text tučně, pro lepší čitelnost.", False),
+    Setting("appearance.color_scheme", "appearance", "Barevné schéma",
+            "Barvy textu a pozadí ve všech oknech. „Jako v systému“ ponechá barvy Windows, včetně jeho "
+            "motivů s vysokým kontrastem. Ostatní schémata mají vysoký kontrast i bez nich.", "system",
+            kind="choice", choices=(("system", "Jako v systému (i vysoký kontrast Windows)"),
+                                    ("yellow_on_black", "Žlutá na černé"), ("white_on_black", "Bílá na černé"),
+                                    ("black_on_white", "Černá na bílé"),
+                                    ("blue_on_cream", "Tmavě modrá na světle žluté"))),
+    Setting("appearance.large_buttons", "appearance", "Velká tlačítka",
+            "Tlačítka ve všech oknech vyšší a širší, aby se snadno našla a trefila.", False),
+    Setting("appearance.focus_highlight", "appearance", "Zvýraznit prvek s fokusem",
+            "Ovládací prvek, ve kterém je kurzor (fokus), se výrazně obarví, takže je vždy vidět, kde jste.",
+            False),
     Setting("accessibility.safe_single_letter", "accessibility", "Bezpečný režim jednopísmenných zkratek",
             "Je-li zapnuto, žádná jednopísmenná zkratka nefunguje, i když je ve správci zkratek povolená.", True),
     Setting("accessibility.announce_progress", "accessibility", "Hlásit průběh synchronizace",

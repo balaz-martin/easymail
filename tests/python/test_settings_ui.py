@@ -68,7 +68,10 @@ class StoreCore:
 # --- schema ----------------------------------------------------------------------
 
 def test_every_setting_has_description_default_and_category():
-    cats = {"general", "display", "accessibility", "sync", "security", "composer", "storage"}
+    from easymail.settings import CATEGORIES
+
+    cats = {c for c, _label in CATEGORIES}
+    assert {"general", "display", "appearance", "accessibility", "sync", "security", "composer", "storage"} <= cats
     for s in SETTINGS:
         assert s.label and s.description and s.category in cats, s.key
 
