@@ -131,9 +131,40 @@ def suggest_provider(email: str) -> Optional[str]:
     return None
 
 
-#: Transport security choices for manual setup. There is no unencrypted option (§1, §8).
-SECURITY_CHOICES = [("ssl_tls", "SSL/TLS"), ("starttls", "STARTTLS")]
-DEFAULT_PORTS = {"imap": {"ssl_tls": 993, "starttls": 143}, "smtp": {"ssl_tls": 465, "starttls": 587}}
+#: Transport security choices for manual setup. "plaintext" (no encryption) is
+#: an owner-approved exception to §251 for testing old local servers; it is
+#: last, never preselected, and needs a confirmation (confirm_plaintext).
+SECURITY_CHOICES = [
+    ("ssl_tls", "SSL/TLS"),
+    ("starttls", "STARTTLS"),
+    ("plaintext", "Bez šifrování (nedoporučujeme, jen pro testování)"),
+]
+DEFAULT_PORTS = {"imap": {"ssl_tls": 993, "starttls": 143, "plaintext": 143},
+                 "pop3": {"ssl_tls": 995, "starttls": 110, "plaintext": 110},
+                 "smtp": {"ssl_tls": 465, "starttls": 587, "plaintext": 25}}
+
+#: Incoming protocol for manual setup. POP3 keeps mail on the server and has
+#: one mailbox: no server folders, flags are local only.
+PROTOCOL_CHOICES = [
+    ("imap", "IMAP (doporučeno: složky a stav zpráv na serveru)"),
+    ("pop3", "POP3 (jen Doručená pošta, zprávy zůstávají na serveru)"),
+]
+
+PLAINTEXT_WARNING = (
+    "Opravdu se připojovat k serveru {what} bez šifrování?\n\n"
+    "Nedoporučujeme to. Heslo k účtu i všechny zprávy půjdou sítí jako čitelný text: kdokoli "
+    "ve stejné síti (Wi-Fi, poskytovatel, kdokoli po cestě) je může přečíst nebo změnit, a EasyMail "
+    "nemůže ověřit, že mluví se skutečným serverem.\n\n"
+    "Použijte to jen pro testování starého serveru ve vlastní místní síti a ideálně s heslem, "
+    "které nepoužíváte nikde jinde."
+)
+
+
+def confirm_plaintext(parent: Optional[wx.Window], what: str) -> bool:
+    """The warning before an unencrypted server is used; "Ne" is the default."""
+    answer = wx.MessageBox(PLAINTEXT_WARNING.format(what=what), "Nešifrované připojení – nedoporučujeme",
+                           wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, parent)
+    return answer == wx.YES
 
 _HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -171,6 +202,23 @@ TEST_FAILURE_MESSAGES = {
     "smtp.auth_rejected": "Odchozí server odmítl e-mailovou adresu nebo heslo.",
     "smtp.greeting_failed": "Odchozí server neodpověděl jako server SMTP. Zkontrolujte port.",
     "smtp.server_not_ready": "Odchozí server neodpověděl jako server SMTP. Zkontrolujte port.",
+    "pop3.connect_failed": "Nelze se připojit k příchozímu serveru POP3. Zkontrolujte jeho adresu a port.",
+    "pop3.connect_timeout": "Příchozí server POP3 neodpověděl včas. Zkontrolujte adresu a port.",
+    "pop3.tls_handshake_failed": (
+        "Zabezpečené spojení se serverem POP3 se nepodařilo navázat nebo jeho certifikát není důvěryhodný. "
+        "Zkontrolujte port a typ zabezpečení."
+    ),
+    "pop3.stls_unsupported": "Server POP3 nepodporuje STARTTLS (STLS). Zvolte SSL/TLS (obvykle port 995).",
+    "pop3.auth_rejected": "Server POP3 odmítl uživatelské jméno nebo heslo.",
+    "pop3.greeting_failed": "Příchozí server neodpověděl jako server POP3. Zkontrolujte port.",
+    "pop3.server_not_ready": "Příchozí server neodpověděl jako server POP3. Zkontrolujte port.",
+    "pop3.uidl_unsupported": (
+        "Server POP3 nepodporuje příkaz UIDL, bez kterého nelze zprávy nechávat na serveru a nestahovat je "
+        "opakovaně. Použijte IMAP."
+    ),
+    "pop3.oauth_unsupported": "Účty Gmail a Microsoft 365 se připojují jen přes IMAP s přihlášením v prohlížeči.",
+    "account.plaintext_not_confirmed": "Nešifrované připojení nebylo potvrzeno. Zvolte SSL/TLS nebo STARTTLS.",
+    "account.plaintext_oauth_refused": "Účty Gmail a Microsoft 365 se nikdy nepřipojují bez šifrování.",
 }
 
 
@@ -181,6 +229,8 @@ def describe_test_failure(payload: Dict[str, Any]) -> str:
         return TEST_FAILURE_MESSAGES[key]
     if stage == "imap":
         return "Test příchozího serveru (IMAP) selhal. Zkontrolujte nastavení."
+    if stage == "pop3":
+        return "Test příchozího serveru (POP3) selhal. Zkontrolujte nastavení."
     if stage == "smtp":
         return "Test odchozího serveru (SMTP) selhal. Zkontrolujte nastavení."
     return "Test spojení se nezdařil."
@@ -216,6 +266,10 @@ class AddAccountDialog(wx.Dialog):
         self._test_request_id: Optional[str] = None
         self._pending_account: Optional[Dict[str, Any]] = None
         self.router: Optional[Any] = None
+        #: servers ("imap", "smtp") the user confirmed to use without
+        #: encryption in this dialog, or that already were (editing)
+        self._plaintext_ok: set = set()
+        self._security_shown: Dict[str, str] = {"imap": "ssl_tls", "smtp": "ssl_tls"}
 
         self.SetName(title)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
@@ -291,16 +345,22 @@ class AddAccountDialog(wx.Dialog):
             server_grid.Add(ctrl, 1, wx.EXPAND)
             self._server_controls.extend([lbl, ctrl])
 
+        self.choice_protocol = wx.Choice(self, choices=[label for _k, label in PROTOCOL_CHOICES])
+        self.choice_protocol.SetSelection(0)
+        add_row("Typ příchozího serveru:", self.choice_protocol, "Typ příchozího serveru",
+                "IMAP zachová složky a stav zpráv na serveru. POP3 stahuje jen Doručenou poštu; zprávy "
+                "zůstávají na serveru a mazání i příznaky se týkají jen kopie v EasyMail.")
         self.txt_imap_host = wx.TextCtrl(self)
-        add_row("Příchozí server IMAP:", self.txt_imap_host, "Adresa příchozího serveru IMAP",
-                "Například imap.vasedomena.cz, bez https:// a bez portu.")
+        add_row("Příchozí server:", self.txt_imap_host, "Adresa příchozího serveru IMAP",
+                "Například imap.vasedomena.cz nebo pop3.vasedomena.cz, bez https:// a bez portu.")
         self.spin_imap_port = wx.SpinCtrl(self, min=1, max=65535, initial=993)
-        add_row("Port IMAP:", self.spin_imap_port, "Port příchozího serveru IMAP",
-                "Obvykle 993 pro SSL/TLS nebo 143 pro STARTTLS.")
+        add_row("Port příchozího serveru:", self.spin_imap_port, "Port příchozího serveru IMAP",
+                "IMAP: obvykle 993 pro SSL/TLS nebo 143 pro STARTTLS. POP3: 995 pro SSL/TLS nebo 110.")
         self.choice_imap_tls = wx.Choice(self, choices=[label for _k, label in SECURITY_CHOICES])
         self.choice_imap_tls.SetSelection(0)
-        add_row("Zabezpečení IMAP:", self.choice_imap_tls, "Zabezpečení příchozího serveru IMAP",
-                "SSL/TLS nebo STARTTLS. Nešifrované připojení EasyMail nepodporuje.")
+        add_row("Zabezpečení příchozího serveru:", self.choice_imap_tls, "Zabezpečení příchozího serveru IMAP",
+                "SSL/TLS nebo STARTTLS. Bez šifrování jen pro testování starého serveru v místní síti; "
+                "nedoporučujeme.")
         self.txt_smtp_host = wx.TextCtrl(self)
         add_row("Odchozí server SMTP:", self.txt_smtp_host, "Adresa odchozího serveru SMTP",
                 "Například smtp.vasedomena.cz, bez https:// a bez portu.")
@@ -310,7 +370,8 @@ class AddAccountDialog(wx.Dialog):
         self.choice_smtp_tls = wx.Choice(self, choices=[label for _k, label in SECURITY_CHOICES])
         self.choice_smtp_tls.SetSelection(0)
         add_row("Zabezpečení SMTP:", self.choice_smtp_tls, "Zabezpečení odchozího serveru SMTP",
-                "SSL/TLS nebo STARTTLS. Nešifrované připojení EasyMail nepodporuje.")
+                "SSL/TLS nebo STARTTLS. Bez šifrování jen pro testování starého serveru v místní síti; "
+                "nedoporučujeme.")
         self.txt_username = wx.TextCtrl(self)
         self.txt_username.SetHint("Ponechte prázdné, pokud je jménem e-mailová adresa")
         add_row("Uživatelské jméno (volitelné):", self.txt_username,
@@ -318,13 +379,14 @@ class AddAccountDialog(wx.Dialog):
                 "Vyplňte jen tehdy, když se k serveru nepřihlašujete e-mailovou adresou. "
                 "Prázdné pole znamená přihlášení e-mailovou adresou.")
         self.choice_imap_tls.Bind(wx.EVT_CHOICE, lambda _e: self._on_security_changed("imap"))
+        self.choice_protocol.Bind(wx.EVT_CHOICE, lambda _e: self._on_protocol_changed())
         self.choice_smtp_tls.Bind(wx.EVT_CHOICE, lambda _e: self._on_security_changed("smtp"))
 
         self.lbl_servers_info = wx.StaticText(
             self,
             label="Bez vyplněného uživatelského jména se přihlašuje e-mailovou adresou. Před uložením "
-                  "EasyMail otestuje přihlášení k oběma serverům; heslo odešle až po ověření "
-                  "certifikátu serveru.",
+                  "EasyMail otestuje přihlášení k oběma serverům; u šifrovaného spojení odešle heslo "
+                  "až po ověření certifikátu serveru.",
         )
         self.lbl_servers_info.SetName("Informace k ručnímu nastavení serverů")
         self.box_servers.Add(server_grid, 0, wx.EXPAND | wx.ALL, 6)
@@ -475,13 +537,66 @@ class AddAccountDialog(wx.Dialog):
         choice.SetSelection(0)
 
     def _on_security_changed(self, kind: str) -> None:
-        """Switch the port to the new mode's default if it still had the old default."""
+        """Switch the port to the new mode's default if it still had the old
+        default. Choosing "Bez šifrování" asks first; "Ne" restores the
+        previous mode, so the unencrypted choice is never made by accident."""
         choice = self.choice_imap_tls if kind == "imap" else self.choice_smtp_tls
         spin = self.spin_imap_port if kind == "imap" else self.spin_smtp_port
-        if spin.GetValue() in DEFAULT_PORTS[kind].values():
-            spin.SetValue(DEFAULT_PORTS[kind][self._security_key(choice)])
+        ports = DEFAULT_PORTS[self.incoming_protocol() if kind == "imap" else "smtp"]
+        key = self._security_key(choice)
+        if key == "plaintext" and kind not in self._plaintext_ok:
+            what = f"příchozí pošty ({self.incoming_protocol().upper()})" if kind == "imap" \
+                else "odchozí pošty (SMTP)"
+            if not confirm_plaintext(self, what):
+                self._select_security(choice, self._security_shown[kind])
+                self.lbl_status.SetLabel("Šifrování zůstává zapnuté.")
+                return
+            self._plaintext_ok.add(kind)
+        self._security_shown[kind] = key
+        if spin.GetValue() in ports.values():
+            spin.SetValue(ports[key])
+        self._announce_plaintext()
+
+    def incoming_protocol(self) -> str:
+        idx = self.choice_protocol.GetSelection()
+        return PROTOCOL_CHOICES[idx][0] if 0 <= idx < len(PROTOCOL_CHOICES) else "imap"
+
+    def _select_protocol(self, key: str) -> None:
+        keys = [k for k, _l in PROTOCOL_CHOICES]
+        self.choice_protocol.SetSelection(keys.index(key) if key in keys else 0)
+        self._name_incoming_controls()
+
+    def _name_incoming_controls(self) -> None:
+        """Accessible names say which protocol the incoming server speaks."""
+        proto = self.incoming_protocol().upper()
+        self.txt_imap_host.SetName(f"Adresa příchozího serveru {proto}")
+        self.spin_imap_port.SetName(f"Port příchozího serveru {proto}")
+        self.choice_imap_tls.SetName(f"Zabezpečení příchozího serveru {proto}")
+
+    def _on_protocol_changed(self) -> None:
+        """IMAP ⇄ POP3: the port follows when it still had a default."""
+        old = "pop3" if self.incoming_protocol() == "imap" else "imap"
+        new = self.incoming_protocol()
+        key = self._security_key(self.choice_imap_tls)
+        if self.spin_imap_port.GetValue() in DEFAULT_PORTS[old].values():
+            self.spin_imap_port.SetValue(DEFAULT_PORTS[new][key])
+        self._name_incoming_controls()
+        if new == "pop3":
+            self.lbl_status.SetLabel("POP3: stahuje se jen Doručená pošta a zprávy zůstávají na serveru. "
+                                     "Mazání a příznaky se týkají jen kopie v EasyMail.")
+        else:
+            self.lbl_status.SetLabel("")
+            self._announce_plaintext()
+
+    def _announce_plaintext(self) -> None:
+        plain = [n for k, n in (("imap", "příchozí"), ("smtp", "odchozí")) if self._security_shown[k] == "plaintext"]
+        if plain:
+            self.lbl_status.SetLabel(
+                f"Upozornění: {' i '.join(plain).capitalize()} server bez šifrování. Heslo a zprávy půjdou "
+                "sítí jako čitelný text; nedoporučujeme.")
 
     def _set_server_fields(self, data: Dict[str, Any]) -> None:
+        self._select_protocol("pop3" if str(data.get("incoming_protocol") or "").lower() == "pop3" else "imap")
         self.txt_username.SetValue(str(data.get("username") or ""))
         self.txt_imap_host.SetValue(str(data.get("imap_host") or ""))
         self.txt_smtp_host.SetValue(str(data.get("smtp_host") or ""))
@@ -493,9 +608,14 @@ class AddAccountDialog(wx.Dialog):
         imap_tls = str(data.get("imap_tls") or "")
         smtp_tls = str(data.get("smtp_tls") or "")
         self._select_security(self.choice_imap_tls,
-                              imap_tls or ("starttls" if self.spin_imap_port.GetValue() == 143 else "ssl_tls"))
+                              imap_tls or ("starttls" if self.spin_imap_port.GetValue() in (143, 110) else "ssl_tls"))
         self._select_security(self.choice_smtp_tls,
                               smtp_tls or ("starttls" if self.spin_smtp_port.GetValue() == 587 else "ssl_tls"))
+        for kind, choice in (("imap", self.choice_imap_tls), ("smtp", self.choice_smtp_tls)):
+            self._security_shown[kind] = self._security_key(choice)
+            if self._security_shown[kind] == "plaintext":
+                self._plaintext_ok.add(kind)  # confirmed when the account was set up
+        self._announce_plaintext()
 
     def _manual_settings(self) -> Optional[Dict[str, Any]]:
         """Validated manual server settings, or None after announcing the problem."""
@@ -517,7 +637,8 @@ class AddAccountDialog(wx.Dialog):
             self.txt_username.SetFocus()
             wx.Bell()
             return None
-        return {
+        settings = {
+            "incoming_protocol": self.incoming_protocol(),
             "username": username,
             "imap_host": imap_host,
             "imap_port": self.spin_imap_port.GetValue(),
@@ -526,6 +647,13 @@ class AddAccountDialog(wx.Dialog):
             "smtp_port": self.spin_smtp_port.GetValue(),
             "smtp_tls": self._security_key(self.choice_smtp_tls),
         }
+        plain = [k for k in ("imap", "smtp") if settings[f"{k}_tls"] == "plaintext"]
+        if plain:
+            if any(k not in self._plaintext_ok for k in plain):
+                return None  # cannot happen through the controls; never unconfirmed
+            # The core accepts an unencrypted server only with this confirmation.
+            settings["allow_plaintext"] = True
+        return settings
 
     # ------------------------------------------------------ connection test
     def _router(self) -> Optional[Any]:
@@ -543,6 +671,10 @@ class AddAccountDialog(wx.Dialog):
             return
         params = {k: account[k] for k in ("id", "email_address", "username", "imap_host", "imap_port",
                                           "imap_tls", "smtp_host", "smtp_port", "smtp_tls")}
+        if account.get("allow_plaintext"):
+            params["allow_plaintext"] = True
+        if account.get("incoming_protocol") == "pop3":
+            params["incoming_protocol"] = "pop3"
         if password:
             params["password"] = password
         try:
@@ -662,6 +794,10 @@ class AddAccountDialog(wx.Dialog):
             # Optional login name (manual setup); empty = the e-mail address.
             "username": cfg.get("username", ""),
         }
+        if cfg.get("allow_plaintext"):
+            self.account_data["allow_plaintext"] = True
+        # Seznam and OAuth accounts are IMAP; manual setup may choose POP3.
+        self.account_data["incoming_protocol"] = cfg.get("incoming_protocol", "imap")
 
         if provider == "custom" and self.core:
             # Manual setup is saved only after a successful incoming+outgoing test (§8, §27.1).

@@ -292,6 +292,8 @@ pub struct KnownFolder {
     /// Stored messages whose headers predate Content-Type / threading fields:
     /// fetched again, in batches, so filters and threads work for them too.
     pub refresh: Vec<u32>,
+    /// POP3 accounts: UIDL → local number of every stored message.
+    pub uidls: HashMap<String, u32>,
 }
 
 /// Parse `params.known[account_id][role] = {"uidvalidity": n, "uids": [...]}`.
@@ -312,7 +314,12 @@ pub fn parse_known(params: &serde_json::Value, account_id: &str) -> HashMap<Stri
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|u| u.as_u64()).map(|u| u as u32).collect())
             .unwrap_or_default();
-        out.insert(role.clone(), KnownFolder { uidvalidity, uids, refresh });
+        let uidls = state
+            .get("uidls")
+            .and_then(|v| v.as_object())
+            .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_u64()? as u32))).collect())
+            .unwrap_or_default();
+        out.insert(role.clone(), KnownFolder { uidvalidity, uids, refresh, uidls });
     }
     out
 }
@@ -364,9 +371,24 @@ pub fn parse_message_ref(message_id: &str) -> MessageRef {
 #[derive(Default)]
 pub struct FolderNames {
     names: std::sync::Mutex<HashMap<String, String>>,
+    /// POP3 accounts: account id → local number → UIDL (from every sync).
+    pop3: std::sync::Mutex<HashMap<String, HashMap<u32, String>>>,
 }
 
 impl FolderNames {
+    /// Remember the UIDLs of a POP3 account's messages (replaces the old map).
+    pub fn set_pop3_uidls(&self, account_id: &str, uidls: HashMap<u32, String>) {
+        self.pop3.lock().unwrap().insert(account_id.to_string(), uidls);
+    }
+
+    pub fn add_pop3_uidl(&self, account_id: &str, uid: u32, uidl: &str) {
+        self.pop3.lock().unwrap().entry(account_id.to_string()).or_default().insert(uid, uidl.to_string());
+    }
+
+    pub fn pop3_uidl(&self, account_id: &str, uid: u32) -> Option<String> {
+        self.pop3.lock().unwrap().get(account_id).and_then(|m| m.get(&uid)).cloned()
+    }
+
     pub fn set(&self, account_id: &str, role: &str, raw_name: &str) {
         self.names.lock().unwrap().insert(format!("{account_id}|{role}"), raw_name.to_string());
     }
@@ -483,7 +505,7 @@ mod tests {
 
     #[test]
     fn missing_uids_respect_uidvalidity() {
-        let known = KnownFolder { uidvalidity: 7, uids: [1, 2, 3].into_iter().collect(), refresh: vec![] };
+        let known = KnownFolder { uidvalidity: 7, uids: [1, 2, 3].into_iter().collect(), refresh: vec![], ..Default::default() };
         assert_eq!(missing_uids(&[1, 2, 3, 4, 5], 7, Some(&known)), vec![5, 4]);
         assert_eq!(missing_uids(&[1, 2], 8, Some(&known)), vec![2, 1], "UIDVALIDITY changed");
         assert_eq!(missing_uids(&[3, 1], 7, None), vec![3, 1]);

@@ -1,7 +1,9 @@
 //! SMTP client and sender enforcing strict TLS per specification sections 1, 6.2, 7.1, 7.2, and 17.
 //!
 //! Mandatory rules:
-//! - Unencrypted connections are prohibited. Strict TLS validation is enforced.
+//! - Strict TLS validation is enforced; STARTTLS never falls back to plaintext.
+//!   An unencrypted connection happens only for an account the user explicitly
+//!   set to `MailSecurity::Plaintext` after a warning (see `net.rs`).
 //! - Cleartext passwords/tokens are read strictly on-demand from SecretStore and NEVER logged.
 //! - After a timeout following SMTP DATA, server may have accepted the message even if no confirmation
 //!   was received. State MUST be marked `DELIVERY_UNKNOWN` and automatic retry is strictly forbidden (§7.1).
@@ -117,24 +119,30 @@ pub(crate) fn connect_any(host: &str, port: u16, timeout: Duration) -> Result<Tc
     addrs.iter().find_map(|addr| TcpStream::connect_timeout(addr, timeout).ok()).ok_or(ConnectFailure::Connect)
 }
 
-/// Transport security for IMAP and SMTP. There is deliberately no plaintext
-/// variant: unencrypted connections are not allowed (§1, §8).
+/// Transport security for IMAP, POP3 and SMTP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailSecurity {
-    /// TLS from the first byte (IMAPS 993, SMTPS 465).
+    /// TLS from the first byte (IMAPS 993, POP3S 995, SMTPS 465).
     ImplicitTls,
-    /// Plain connect, mandatory STARTTLS upgrade before any credential is sent.
+    /// Plain connect, mandatory STARTTLS / STLS upgrade before any credential is sent.
     StartTls,
+    /// No encryption at all: passwords and mail travel readable over the
+    /// network. Only the exact stored value `"plaintext"` selects it, which the
+    /// core accepts only together with the user's explicit confirmation
+    /// (owner-approved exception to §251, see `net.rs`). Never a fallback.
+    Plaintext,
 }
 
 impl MailSecurity {
     /// Parse a stored TLS mode. An explicit mode is always honoured; a missing
-    /// or unknown value falls back to the conventional mode for the port.
-    /// Nothing maps to plaintext.
+    /// or unknown value falls back to the conventional encrypted mode for the
+    /// port. Only the exact value `plaintext` means unencrypted; legacy or
+    /// mistyped values such as `none` stay encrypted.
     pub fn from_config(mode: &str, port: u16, implicit_port: u16) -> Self {
         match mode.trim().to_ascii_lowercase().as_str() {
             "starttls" => Self::StartTls,
             "ssl_tls" | "ssl" | "tls" => Self::ImplicitTls,
+            "plaintext" => Self::Plaintext,
             _ if port == implicit_port => Self::ImplicitTls,
             _ => Self::StartTls,
         }
@@ -144,7 +152,12 @@ impl MailSecurity {
         match self {
             Self::ImplicitTls => "ssl_tls",
             Self::StartTls => "starttls",
+            Self::Plaintext => "plaintext",
         }
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        !matches!(self, Self::Plaintext)
     }
 }
 
@@ -206,7 +219,7 @@ fn open_authenticated(
                 ));
             }
         },
-        MailSecurity::StartTls => SmtpStream::Plain(BufReader::new(tcp)),
+        MailSecurity::StartTls | MailSecurity::Plaintext => SmtpStream::Plain(BufReader::new(tcp)),
     };
 
     let (code, greeting) = read_smtp_response(&mut stream).map_err(|e| {
@@ -459,7 +472,7 @@ mod security_tests {
     }
 
     #[test]
-    fn tls_mode_parsing_honours_explicit_choice_and_has_no_plaintext() {
+    fn tls_mode_parsing_honours_explicit_choice_and_plaintext_only_when_named() {
         assert_eq!(MailSecurity::from_config("starttls", 587, 465), MailSecurity::StartTls);
         assert_eq!(MailSecurity::from_config("ssl_tls", 465, 465), MailSecurity::ImplicitTls);
         assert_eq!(MailSecurity::from_config("ssl_tls", 993, 993), MailSecurity::ImplicitTls);
@@ -467,8 +480,14 @@ mod security_tests {
         assert_eq!(MailSecurity::from_config("ssl_tls", 587, 465), MailSecurity::ImplicitTls);
         assert_eq!(MailSecurity::from_config("", 993, 993), MailSecurity::ImplicitTls);
         assert_eq!(MailSecurity::from_config("", 143, 993), MailSecurity::StartTls);
-        // There is no plaintext mode: "none" still means an encrypted connection.
+        // Only the exact value "plaintext" is unencrypted: "none" (legacy,
+        // mistyped) still means an encrypted connection.
         assert_eq!(MailSecurity::from_config("none", 25, 465), MailSecurity::StartTls);
+        assert_eq!(MailSecurity::from_config("", 25, 465), MailSecurity::StartTls);
+        assert_eq!(MailSecurity::from_config("plaintext", 25, 465), MailSecurity::Plaintext);
+        assert_eq!(MailSecurity::from_config(" PlainText ", 143, 993), MailSecurity::Plaintext);
         assert_eq!(MailSecurity::StartTls.as_config(), "starttls");
+        assert_eq!(MailSecurity::Plaintext.as_config(), "plaintext");
+        assert!(MailSecurity::StartTls.is_encrypted() && !MailSecurity::Plaintext.is_encrypted());
     }
 }

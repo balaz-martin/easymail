@@ -131,6 +131,10 @@ REMOTE_ERROR_TEXTS = {
     "account.not_found": "Účet zprávy není nastaven.",
     "message.invalid_uid": "Zpráva nemá na serveru platný identifikátor; nejdříve spusťte synchronizaci (F5).",
     "folder.unknown_mailbox": "Složka zprávy na serveru není známá; nejdříve spusťte synchronizaci (F5).",
+    "pop3.no_server_folders": "Účet POP3 nemá na serveru složky; přesouvat zprávy ani spravovat složky na serveru "
+    "nelze. Zpráva zůstala, kde byla.",
+    "pop3.message_gone": "Zpráva už na serveru POP3 není (smazal ji jiný program). Místní kopie hlavičky zůstala.",
+    "pop3.unknown_message": "Zprávu z účtu POP3 nelze najít; spusťte synchronizaci (F5) a zkuste to znovu.",
 }
 
 

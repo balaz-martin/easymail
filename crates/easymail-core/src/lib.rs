@@ -31,7 +31,9 @@ pub mod imap_folders;
 pub mod imap_ops;
 pub mod logging;
 pub mod mime;
+pub mod net;
 pub mod oauth;
+pub mod pop3;
 pub mod outbox;
 pub mod outbox_service;
 pub mod rules;
@@ -373,6 +375,15 @@ pub struct AccountItem {
     /// (manual setup only). Empty means "use the e-mail address".
     #[serde(default)]
     pub username: String,
+    /// Incoming protocol: `imap` (default) or `pop3`. A POP3 account uses
+    /// the incoming server fields (`imap_host`, `imap_port`, `imap_tls`).
+    #[serde(default)]
+    pub incoming_protocol: String,
+}
+
+/// Normalised incoming protocol: `pop3`, anything else is `imap`.
+pub fn clean_protocol(value: &str) -> &'static str {
+    if value.trim().eq_ignore_ascii_case("pop3") { "pop3" } else { "imap" }
 }
 
 /// Normalised optional login name: trimmed, at most 320 characters, no control characters.
@@ -395,9 +406,16 @@ impl AccountItem {
         }
     }
 
-    /// Incoming server security (implicit TLS on 993 unless STARTTLS was chosen).
+    /// Incoming server security (implicit TLS on 993, or 995 for POP3, unless
+    /// STARTTLS or no encryption was chosen).
     pub fn imap_security(&self) -> MailSecurity {
-        MailSecurity::from_config(&self.imap_tls, self.imap_port, 993)
+        let implicit = if self.is_pop3() { 995 } else { 993 };
+        MailSecurity::from_config(&self.imap_tls, self.imap_port, implicit)
+    }
+
+    /// Mail is received over POP3 (one mailbox, no server folders or flags).
+    pub fn is_pop3(&self) -> bool {
+        self.incoming_protocol == "pop3"
     }
 
     /// Outgoing server security (implicit TLS on 465 unless STARTTLS was chosen).
@@ -461,6 +479,10 @@ pub struct FetchedHeader {
     /// the server did not tell (the UI then estimates from Content-Type).
     #[serde(default)]
     pub has_attachments: Option<bool>,
+    /// POP3 accounts: the server's UIDL of this message (its identity, see
+    /// `pop3.rs`); empty for IMAP.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pop3_uidl: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -868,6 +890,31 @@ fn read_plain_line(tcp: &mut TcpStream) -> Result<String, CoreError> {
     Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
+/// An unencrypted server (`MailSecurity::Plaintext`) is accepted only when the
+/// user confirmed it in the UI (`allow_plaintext: true`, sent only after the
+/// warning dialog) or when the account is loaded from the database, where it
+/// was stored after that confirmation. OAuth accounts (Gmail, Microsoft 365)
+/// are never unencrypted.
+pub(crate) fn check_plaintext_choice(
+    params: &serde_json::Value,
+    is_oauth: bool,
+    loaded_from_storage: bool,
+    securities: &[MailSecurity],
+) -> Result<(), CoreError> {
+    if securities.iter().all(MailSecurity::is_encrypted) {
+        return Ok(());
+    }
+    if is_oauth {
+        return Err(CoreError::new_code(ErrorCode::TlsValidationFailed, "account.plaintext_oauth_refused"));
+    }
+    let confirmed = params.get("allow_plaintext").and_then(|v| v.as_bool()).unwrap_or(false);
+    if confirmed || loaded_from_storage {
+        Ok(())
+    } else {
+        Err(CoreError::new_code(ErrorCode::TlsValidationFailed, "account.plaintext_not_confirmed"))
+    }
+}
+
 /// Lightweight incoming-server test: connect, secure, authenticate, LOGOUT.
 /// Downloads nothing (§8 "incoming/outgoing connection tests").
 pub fn test_imap_login(
@@ -889,7 +936,7 @@ fn connect_and_login_imap(
     security: MailSecurity,
     email: &str,
     auth: &MailAuth,
-) -> Result<BufReader<native_tls::TlsStream<TcpStream>>, CoreError> {
+) -> Result<net::MailConn, CoreError> {
     let tcp = smtp::connect_any(host, port, Duration::from_secs(10)).map_err(|failure| match failure {
         smtp::ConnectFailure::Resolve => CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connect_failed"),
         smtp::ConnectFailure::Connect => CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connect_timeout"),
@@ -906,7 +953,7 @@ fn connect_and_login_imap(
             let tls_stream = connector
                 .connect(host, tcp)
                 .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_handshake_failed"))?;
-            let mut stream = BufReader::new(tls_stream);
+            let mut stream = BufReader::new(net::MailStream::Tls(tls_stream));
             let mut greeting = String::new();
             stream
                 .read_line(&mut greeting)
@@ -937,7 +984,22 @@ fn connect_and_login_imap(
             let tls_stream = connector
                 .connect(host, tcp)
                 .map_err(|_| CoreError::new_code(ErrorCode::TlsValidationFailed, "imap.tls_handshake_failed"))?;
-            BufReader::new(tls_stream)
+            BufReader::new(net::MailStream::Tls(tls_stream))
+        }
+        MailSecurity::Plaintext => {
+            // Chosen explicitly by the user after a warning (net.rs); the login
+            // below travels readable. The server's STARTTLS offer is not used,
+            // because the user asked for no encryption at all (old servers
+            // often offer it with a broken certificate).
+            let mut stream = BufReader::new(net::MailStream::Plain(tcp));
+            let mut greeting = String::new();
+            stream
+                .read_line(&mut greeting)
+                .map_err(|_| CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.greeting_failed"))?;
+            if !greeting.starts_with("* OK") {
+                return Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.server_not_ready"));
+            }
+            stream
         }
     };
 
@@ -1101,7 +1163,7 @@ pub struct ImapSyncResult {
 }
 
 fn fetch_headers_by_uids(
-    stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
+    stream: &mut net::MailConn,
     uids: &[u32],
     uidvalidity: u32,
     tag_seq: usize,
@@ -1217,7 +1279,7 @@ fn parse_fetch_line(line: &str) -> (Option<u32>, Option<u32>, Option<Vec<String>
 
 /// Build a header record from the raw header block (RFC 5322, folded lines
 /// unfolded and RFC 2047 decoded by the parser). Malformed input gives defaults.
-fn header_from_block(uid: u32, uidvalidity: u32, size: u32, flags: Vec<String>, block: &[u8]) -> FetchedHeader {
+pub(crate) fn header_from_block(uid: u32, uidvalidity: u32, size: u32, flags: Vec<String>, block: &[u8]) -> FetchedHeader {
     // The literal ends with the closing ")" of the FETCH response.
     let trimmed: &[u8] = {
         let mut end = block.len();
@@ -1253,6 +1315,7 @@ fn header_from_block(uid: u32, uidvalidity: u32, size: u32, flags: Vec<String>, 
         in_reply_to: get("In-Reply-To").unwrap_or_default(),
         references: get("References").unwrap_or_default(),
         has_attachments: None,
+        pop3_uidl: String::new(),
     }
 }
 
@@ -1295,7 +1358,7 @@ pub fn bodystructure_has_attachments(bodystructure: &str) -> bool {
 /// `uid → has attachments`. A failed or unreadable answer gives no entries,
 /// so nothing is claimed about those messages.
 fn fetch_attachment_flags(
-    stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
+    stream: &mut net::MailConn,
     uids: &[u32],
     tag_seq: usize,
 ) -> HashMap<u32, bool> {
@@ -1346,7 +1409,7 @@ fn fetch_attachment_flags(
 /// `UID SEARCH <criteria>` in the selected folder. `None` unless the server
 /// finished with OK, so an interrupted answer is never taken as complete.
 fn search_uids(
-    stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
+    stream: &mut net::MailConn,
     tag: &str,
     criteria: &str,
 ) -> Result<Option<Vec<u32>>, CoreError> {
@@ -1438,6 +1501,57 @@ fn push_flag_state(queue: &EventQueue, request_id: &str, account_id: &str, state
     );
 }
 
+/// Synchronise an account's incoming mail: IMAP folders, or the local Inbox
+/// of a POP3 account (which also remembers the UIDLs for later body fetches).
+#[allow(clippy::too_many_arguments)]
+fn sync_incoming_progressive<F>(
+    acct: &AccountItem,
+    auth: &MailAuth,
+    known: Option<&HashMap<String, imap_folders::KnownFolder>>,
+    cancel_flag: &AtomicBool,
+    opts: &SyncOptions,
+    names: &imap_folders::FolderNames,
+    on_batch: F,
+    on_flags: &mut dyn FnMut(FolderFlagState),
+) -> Result<ImapSyncResult, CoreError>
+where
+    F: FnMut(&[DiscoveredFolder], &[FetchedHeader], usize, bool) -> Result<(), CoreError>,
+{
+    if !acct.is_pop3() {
+        return sync_imap_account_progressive(
+            &acct.imap_host,
+            acct.imap_port,
+            acct.imap_security(),
+            acct.login_name(),
+            auth,
+            known,
+            cancel_flag,
+            opts,
+            on_batch,
+            on_flags,
+        );
+    }
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(CoreError::new_code(ErrorCode::Cancelled, "sync.cancelled"));
+    }
+    let known_uidls = known.and_then(|k| k.get(imap_folders::ROLE_INBOX)).map(|k| k.uidls.clone()).unwrap_or_default();
+    let mut session =
+        pop3::connect_and_login(&acct.imap_host, acct.imap_port, acct.imap_security(), acct.login_name(), auth)?;
+    let result = pop3::sync_inbox(&mut session, &known_uidls, cancel_flag, on_batch);
+    session.quit();
+    let result = result?;
+    names.set_pop3_uidls(&acct.id, result.uidls);
+    Ok(ImapSyncResult {
+        folders: vec![pop3::inbox_folder()],
+        renamed: Vec::new(),
+        folders_complete: true,
+        headers: result.headers,
+        remaining_count: 0,
+        has_more: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_imap_account_progressive<F>(
     host: &str,
     port: u16,
@@ -1827,7 +1941,7 @@ pub fn update_imap_message_flag(
 }
 
 fn read_imap_literal_data(
-    stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
+    stream: &mut net::MailConn,
     literal_len: usize,
 ) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; literal_len];
@@ -1835,16 +1949,42 @@ fn read_imap_literal_data(
     Ok(buf)
 }
 
-fn fetch_imap_message_body_internal(
-    host: &str,
-    port: u16,
-    security: MailSecurity,
-    email: &str,
+/// Exact bytes of a message from its account's incoming server: IMAP by
+/// mailbox and UID, POP3 by the message's UIDL (`uidl_hint` from the stored
+/// message, else the map filled by the last sync).
+fn fetch_raw_for_account(
+    acct: &AccountItem,
     auth: &MailAuth,
+    names: &imap_folders::FolderNames,
     mailbox: &str,
     uid: u32,
+    uidl_hint: Option<&str>,
+) -> Result<Vec<u8>, CoreError> {
+    if acct.is_pop3() {
+        let uidl = uidl_hint
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+            .or_else(|| names.pop3_uidl(&acct.id, uid))
+            .ok_or_else(|| CoreError::new_code(ErrorCode::MessageNotFound, "pop3.unknown_message"))?;
+        let mut session =
+            pop3::connect_and_login(&acct.imap_host, acct.imap_port, acct.imap_security(), acct.login_name(), auth)?;
+        let raw = pop3::fetch_by_uidl(&mut session, &uidl);
+        session.quit();
+        return raw;
+    }
+    fetch_imap_message_raw(&acct.imap_host, acct.imap_port, acct.imap_security(), acct.login_name(), auth, mailbox, uid)
+}
+
+/// The same as text (lossy UTF-8), for the MIME parser.
+fn fetch_body_for_account(
+    acct: &AccountItem,
+    auth: &MailAuth,
+    names: &imap_folders::FolderNames,
+    mailbox: &str,
+    uid: u32,
+    uidl_hint: Option<&str>,
 ) -> Result<String, CoreError> {
-    fetch_imap_message_raw(host, port, security, email, auth, mailbox, uid)
+    fetch_raw_for_account(acct, auth, names, mailbox, uid, uidl_hint)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -1963,12 +2103,12 @@ fn fetch_imap_message_raw(
 /// already logged in. A missing message is an error for that message only; a
 /// lost connection fails the rest.
 fn fetch_imap_messages_raw(
-    stream: &mut BufReader<native_tls::TlsStream<TcpStream>>,
+    stream: &mut net::MailConn,
     mailbox: &str,
     uids: &[u32],
 ) -> Vec<(u32, Result<Vec<u8>, CoreError>)> {
     let lost = || CoreError::new_code(ErrorCode::NetworkUnavailable, "imap.connection_lost");
-    let send = |stream: &mut BufReader<native_tls::TlsStream<TcpStream>>, cmd: &str| {
+    let send = |stream: &mut net::MailConn, cmd: &str| {
         stream.get_mut().write_all(cmd.as_bytes()).and_then(|_| stream.get_mut().flush())
     };
     if send(stream, &format!("X0001 SELECT {}\r\n", imap_folders::quote_mailbox(mailbox))).is_err() {
@@ -2309,6 +2449,10 @@ impl EasyMailCore {
     /// when the server reports a change. Returns false when a watcher already
     /// runs. Offline: an error, nothing starts.
     pub fn start_idle(&self, account_id: &str) -> CoreResult<bool> {
+        // POP3 has no IDLE: its mail comes with the periodic sync.
+        if self.accounts.lock().unwrap().get(account_id).is_some_and(AccountItem::is_pop3) {
+            return Ok(false);
+        }
         self.start_watcher(account_id, false, idle::NOOP_EVERY)
     }
 
@@ -2389,15 +2533,7 @@ impl EasyMailCore {
             )
         })?;
 
-        let raw_body = fetch_imap_message_body_internal(
-            &acct.imap_host,
-            acct.imap_port,
-            acct.imap_security(),
-            acct.login_name(),
-            &password,
-            &mailbox,
-            parsed_uid,
-        )?;
+        let raw_body = fetch_body_for_account(acct, &password, &self.folder_names, &mailbox, parsed_uid, None)?;
 
         let parsed = parse_raw_mime(&raw_body);
         let text = if !parsed.text_body.trim().is_empty() { parsed.text_body.clone() } else { raw_body.clone() };
@@ -2436,15 +2572,7 @@ impl EasyMailCore {
             .mail_auth(acct)
             .ok_or_else(|| CoreError::new_code(ErrorCode::AuthRequired, "attachment.no_password"))?;
 
-        let raw_body = fetch_imap_message_body_internal(
-            &acct.imap_host,
-            acct.imap_port,
-            acct.imap_security(),
-            acct.login_name(),
-            &password,
-            &mailbox,
-            parsed_uid,
-        )?;
+        let raw_body = fetch_body_for_account(acct, &password, &self.folder_names, &mailbox, parsed_uid, None)?;
 
         let parsed = parse_raw_mime(&raw_body);
         self.cached_bodies.lock().unwrap().insert(msg_id.to_string(), parsed.clone());
@@ -3114,17 +3242,12 @@ impl EasyMailCore {
                     let trusted = auth_results::trusted_authserv_domains(&acct.imap_host, &acct.email_address);
                     if let Ok(pwd) = pwd_opt {
                         let folder_str = folder.to_string();
+                        let names_c = folder_names.clone();
+                        let uidl_hint =
+                            params.get("pop3_uidl").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
                         let res = tokio::task::spawn_blocking(move || {
-                            fetch_imap_message_body_internal(
-                                &acct.imap_host,
-                                acct.imap_port,
-                                acct.imap_security(),
-                                acct.login_name(),
-                                &pwd,
-                                &folder_str,
-                                uid,
-                            )
+                            fetch_body_for_account(&acct, &pwd, &names_c, &folder_str, uid, Some(&uidl_hint))
                         })
                         .await;
 
@@ -3202,7 +3325,8 @@ impl EasyMailCore {
                 if let Ok((acct, mailbox, parsed_uid)) = target {
                     let pwd_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
                     if let Ok(pwd) = pwd_opt
-                        && parsed_uid > 0 {
+                        && parsed_uid > 0
+                        && !acct.is_pop3() {
                             let _ = tokio::task::spawn_blocking(move || {
                                 update_imap_message_flag(
                                     &acct.imap_host,
@@ -3243,7 +3367,8 @@ impl EasyMailCore {
                 if let Ok((acct, mailbox, parsed_uid)) = target {
                     let pwd_opt = mail_auth_for(secret_store.as_ref(), &oauth_rt, &acct);
                     if let Ok(pwd) = pwd_opt
-                        && parsed_uid > 0 {
+                        && parsed_uid > 0
+                        && !acct.is_pop3() {
                             let _ = tokio::task::spawn_blocking(move || {
                                 update_imap_message_flag(
                                     &acct.imap_host,
@@ -3310,16 +3435,15 @@ impl EasyMailCore {
                         let (flags_q, flags_req, flags_acct) =
                             (event_queue.clone(), request_id_task.clone(), acct.id.clone());
 
+                        let names_c = folder_names.clone();
                         let res = tokio::task::spawn_blocking(move || {
-                            sync_imap_account_progressive(
-                                &acct_c.imap_host,
-                                acct_c.imap_port,
-                                acct_c.imap_security(),
-                                acct_c.login_name(),
+                            sync_incoming_progressive(
+                                &acct_c,
                                 &pwd,
                                 Some(&known_c),
                                 &cancel_flag_c,
                                 &opts_c,
+                                &names_c,
                                 |folders, batch_headers, remaining, has_more| {
                                     let payload = serde_json::json!({
                                         "account_id": acct_id_c,
@@ -3352,7 +3476,10 @@ impl EasyMailCore {
                                                                           .map(|(f, t)| serde_json::json!({ "from": f, "to": t }))
                                                                           .collect::<Vec<_>>() })),
                             );
-                            if let Some(evt) = sent_folder_report(&acct.id, &result.folders, &request_id_task) {
+                            // POP3 has no Sent folder on the server; nothing to report.
+                            if !acct.is_pop3()
+                                && let Some(evt) = sent_folder_report(&acct.id, &result.folders, &request_id_task)
+                            {
                                 event_queue.push(evt);
                             }
                         }
@@ -3424,6 +3551,8 @@ impl EasyMailCore {
                     _ => "password".to_string(),
                 };
                 let is_oauth = auth_method == "oauth2";
+                let incoming_protocol =
+                    clean_protocol(params.get("incoming_protocol").and_then(|v| v.as_str()).unwrap_or(""));
                 let password = if is_oauth {
                     String::new()
                 } else {
@@ -3467,13 +3596,34 @@ impl EasyMailCore {
                 let imap_security = MailSecurity::from_config(
                     params.get("imap_tls").and_then(|v| v.as_str()).unwrap_or(""),
                     imap_port,
-                    993,
+                    if incoming_protocol == "pop3" { 995 } else { 993 },
                 );
                 let smtp_security = MailSecurity::from_config(
                     params.get("smtp_tls").and_then(|v| v.as_str()).unwrap_or(""),
                     smtp_port,
                     465,
                 );
+                // Unencrypted only after the user's explicit confirmation; an
+                // account loaded from the database already carries it.
+                let register_only = params.get("register_only").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Err(err) =
+                    check_plaintext_choice(&params, is_oauth, register_only, &[imap_security, smtp_security])
+                {
+                    let evt = EventEnvelope::new("account.create_failed", Some(request_id_task.clone())).with_payload(
+                        serde_json::json!({ "code": err.code, "message_key": err.message_key, "email_address": email }),
+                    );
+                    event_queue.push(evt);
+                    return;
+                }
+                if incoming_protocol == "pop3" && is_oauth {
+                    // Gmail and Microsoft 365 are set up with OAuth over IMAP only.
+                    let evt = EventEnvelope::new("account.create_failed", Some(request_id_task.clone())).with_payload(
+                        serde_json::json!({ "code": "AUTH_REJECTED", "message_key": "pop3.oauth_unsupported",
+                                            "email_address": email }),
+                    );
+                    event_queue.push(evt);
+                    return;
+                }
 
                 let username = if is_oauth {
                     String::new()
@@ -3538,8 +3688,8 @@ impl EasyMailCore {
                     smtp_port,
                     smtp_tls: smtp_security.as_config().to_string(),
                     username: username.clone(),
+                    incoming_protocol: incoming_protocol.to_string(),
                 };
-                let login_name = item.login_name().to_string();
                 // Credential for the initial sync: OAuth access token or password.
                 let initial_auth: Option<MailAuth> = if is_oauth {
                     match mail_auth_for(secret_store.as_ref(), &oauth_rt, &item) {
@@ -3574,6 +3724,7 @@ impl EasyMailCore {
                 {
                     folder_names.set(&id, imap_folders::ROLE_SENT, sent);
                 }
+                let acct_for_sync = item.clone();
                 accounts_map.lock().unwrap().insert(id.clone(), item);
 
                 // Loading a persisted account at startup: register only. The UI then
@@ -3591,6 +3742,7 @@ impl EasyMailCore {
                     "port": imap_port,
                     "tls": imap_security.as_config(),
                     "username": username,
+                    "protocol": incoming_protocol,
                 });
                 let smtp_cfg_json = serde_json::json!({
                     "host": smtp_host,
@@ -3600,9 +3752,7 @@ impl EasyMailCore {
                 });
 
                 if let Some(pwd_clone) = initial_auth {
-                    let host_clone = imap_host.clone();
                     let email_clone = email.clone();
-                    let login_clone = login_name.clone();
                     let auth_method_c = auth_method.clone();
                     let cancel_flag_c = cancel_flag.clone();
                     let eq_c = event_queue.clone();
@@ -3614,17 +3764,16 @@ impl EasyMailCore {
                     let smtp_cfg_clone = smtp_cfg_json.clone();
 
                     let known_c = imap_folders::parse_known(&params, &id);
+                    let names_c = folder_names.clone();
                     let test_res = tokio::task::spawn_blocking(move || {
                         let mut first_pass = true;
-                        sync_imap_account_progressive(
-                            &host_clone,
-                            imap_port,
-                            imap_security,
-                            &login_clone,
+                        sync_incoming_progressive(
+                            &acct_for_sync,
                             &pwd_clone,
                             Some(&known_c),
                             &cancel_flag_c,
                             &SyncOptions::default(),
+                            &names_c,
                             |folders, batch_headers, remaining, has_more| {
                                 if first_pass {
                                     first_pass = false;
@@ -3737,6 +3886,24 @@ impl EasyMailCore {
                 let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let mut map = accounts_map.lock().unwrap();
                 if let Some(item) = map.get_mut(id) {
+                    // Switching a server to "no encryption" needs the user's
+                    // confirmation (keeping an already unencrypted one does not);
+                    // nothing is changed when it is missing.
+                    let newly_plaintext: Vec<MailSecurity> = [("imap_tls", &item.imap_tls), ("smtp_tls", &item.smtp_tls)]
+                        .into_iter()
+                        .filter_map(|(k, current)| {
+                            let t = params.get(k).and_then(|v| v.as_str())?;
+                            let wanted = MailSecurity::from_config(t, 0, 1);
+                            (wanted == MailSecurity::Plaintext && current.as_str() != "plaintext").then_some(wanted)
+                        })
+                        .collect();
+                    if let Err(err) = check_plaintext_choice(&params, item.auth_method == "oauth2", false, &newly_plaintext)
+                    {
+                        let evt = EventEnvelope::new("account.update_failed", Some(request_id_task.clone()))
+                            .with_payload(serde_json::json!({ "id": id, "code": err.code, "message_key": err.message_key }));
+                        event_queue.push(evt);
+                        return;
+                    }
                     if let Some(name) = params.get("display_name").and_then(|v| v.as_str()) {
                         item.display_name = name.to_string();
                     }
@@ -3769,6 +3936,9 @@ impl EasyMailCore {
                         }
                         if let Some(u) = params.get("username").and_then(|v| v.as_str()) {
                             item.username = clean_username(u);
+                        }
+                        if let Some(p) = params.get("incoming_protocol").and_then(|v| v.as_str()) {
+                            item.incoming_protocol = clean_protocol(p).to_string();
                         }
                     }
                     if let Some(pwd) = params.get("password").and_then(|v| v.as_str()) {
@@ -3813,7 +3983,7 @@ impl EasyMailCore {
                         "auth_method": item.auth_method,
                         "imap_config": {
                             "host": item.imap_host, "port": item.imap_port, "tls": item.imap_tls,
-                            "username": item.username,
+                            "username": item.username, "protocol": clean_protocol(&item.incoming_protocol),
                         },
                         "smtp_config": {
                             "host": item.smtp_host, "port": item.smtp_port, "tls": item.smtp_tls,
@@ -3867,7 +4037,9 @@ impl EasyMailCore {
                 let smtp_host = text("smtp_host", "");
                 let imap_port = port_of("imap_port", 993);
                 let smtp_port = port_of("smtp_port", 465);
-                let imap_security = MailSecurity::from_config(&text("imap_tls", ""), imap_port, 993);
+                let test_pop3 = clean_protocol(&text("incoming_protocol", "")) == "pop3";
+                let imap_security =
+                    MailSecurity::from_config(&text("imap_tls", ""), imap_port, if test_pop3 { 995 } else { 993 });
                 let smtp_security = MailSecurity::from_config(&text("smtp_tls", ""), smtp_port, 465);
                 let email = text("email_address", "");
                 let username = clean_username(&text("username", ""));
@@ -3882,6 +4054,14 @@ impl EasyMailCore {
                 };
                 if imap_host.is_empty() || smtp_host.is_empty() || imap_port == 0 || smtp_port == 0 {
                     event_queue.push(fail("settings", "INTERNAL_ERROR", "account.invalid_server_settings"));
+                    return;
+                }
+                // A test also sends the password: unencrypted only when confirmed.
+                let test_is_oauth = stored_account.as_ref().is_some_and(|a| a.auth_method == "oauth2");
+                if let Err(err) =
+                    check_plaintext_choice(&params, test_is_oauth, false, &[imap_security, smtp_security])
+                {
+                    event_queue.push(fail("settings", &err.code, &err.message_key));
                     return;
                 }
 
@@ -3909,8 +4089,12 @@ impl EasyMailCore {
 
                 let cf = cancel_flag.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    test_imap_login(&imap_host, imap_port, imap_security, &login, &auth)
-                        .map_err(|e| ("imap", e))?;
+                    if test_pop3 {
+                        pop3::test_login(&imap_host, imap_port, imap_security, &login, &auth).map_err(|e| ("pop3", e))?;
+                    } else {
+                        test_imap_login(&imap_host, imap_port, imap_security, &login, &auth)
+                            .map_err(|e| ("imap", e))?;
+                    }
                     if cf.load(Ordering::SeqCst) {
                         return Err(("cancelled", CoreError::new_code(ErrorCode::Cancelled, "account.test_cancelled")));
                     }
@@ -4060,6 +4244,9 @@ impl EasyMailCore {
         f: impl FnOnce(&mut dyn imap_ops::ImapCommandRunner) -> CoreResult<T>,
     ) -> CoreResult<T> {
         self.ensure_online()?;
+        if acct.is_pop3() {
+            return Err(CoreError::new_code(ErrorCode::ImapConflict, "pop3.no_server_folders"));
+        }
         let auth = mail_auth_for(self.secret_store.as_ref(), &self.oauth, acct)?;
         let stream =
             connect_and_login_imap(&acct.imap_host, acct.imap_port, acct.imap_security(), acct.login_name(), &auth)?;
@@ -4085,6 +4272,16 @@ impl EasyMailCore {
         op: &RemoteMessageOp,
     ) -> CoreResult<imap_ops::RemoteOutcome> {
         let (acct, mailbox, uid) = resolve_message_target(&self.accounts, &self.folder_names, message_id.trim())?;
+        if acct.is_pop3() {
+            // Mail stays on a POP3 server; deleting removes only the local copy.
+            return match op {
+                RemoteMessageOp::Trash { .. } | RemoteMessageOp::Permanent => {
+                    self.cached_bodies.lock().unwrap().remove(message_id.trim());
+                    Ok(imap_ops::RemoteOutcome::Done)
+                }
+                _ => Err(CoreError::new_code(ErrorCode::ImapConflict, "pop3.no_server_folders")),
+            };
+        }
         let outcome = self.with_imap(&acct, |imap| match op {
             RemoteMessageOp::Move { target } => imap_ops::move_message(imap, &mailbox, uid, target),
             RemoteMessageOp::Copy { target } => imap_ops::copy_message(imap, &mailbox, uid, target),
@@ -4122,6 +4319,14 @@ impl EasyMailCore {
         for ((account_id, mailbox), list) in groups {
             let fetched = self.account(&account_id).and_then(|acct| {
                 let auth = mail_auth_for(self.secret_store.as_ref(), &self.oauth, &acct)?;
+                if acct.is_pop3() {
+                    return Ok(list
+                        .iter()
+                        .map(|(_, uid)| {
+                            (*uid, fetch_raw_for_account(&acct, &auth, &self.folder_names, &mailbox, *uid, None))
+                        })
+                        .collect::<Vec<_>>());
+                }
                 let mut stream = connect_and_login_imap(
                     &acct.imap_host,
                     acct.imap_port,
@@ -4181,15 +4386,7 @@ impl EasyMailCore {
         self.ensure_online()?;
         let (acct, mailbox, uid) = resolve_message_target(&self.accounts, &self.folder_names, message_id.trim())?;
         let auth = mail_auth_for(self.secret_store.as_ref(), &self.oauth, &acct)?;
-        fetch_imap_message_raw(
-            &acct.imap_host,
-            acct.imap_port,
-            acct.imap_security(),
-            acct.login_name(),
-            &auth,
-            &mailbox,
-            uid,
-        )
+        fetch_raw_for_account(&acct, &auth, &self.folder_names, &mailbox, uid, None)
     }
 
     /// Whether "Work offline" is on.
@@ -4318,6 +4515,9 @@ impl EasyMailCore {
     /// Set or clear one flag on the server; `Ok` only when the server confirmed it.
     pub fn set_remote_flag(&self, message_id: &str, flag: &str, add: bool) -> CoreResult<()> {
         let (acct, mailbox, uid) = resolve_message_target(&self.accounts, &self.folder_names, message_id.trim())?;
+        if acct.is_pop3() {
+            return Ok(()); // POP3 has no flags on the server: local only
+        }
         self.with_imap(&acct, |imap| imap_ops::store_flag(imap, &mailbox, uid, flag, add))
     }
 
@@ -4330,6 +4530,9 @@ impl EasyMailCore {
         add: bool,
     ) -> CoreResult<imap_ops::FlagOutcome> {
         let (acct, mailbox, uid) = resolve_message_target(&self.accounts, &self.folder_names, message_id.trim())?;
+        if acct.is_pop3() {
+            return Ok(imap_ops::FlagOutcome::Stored); // POP3: local only
+        }
         self.with_imap(&acct, |imap| imap_ops::store_flag_checked(imap, &mailbox, uid, flag, add))
     }
 
@@ -4356,6 +4559,14 @@ impl EasyMailCore {
                             return Err(CoreError::new_code(ErrorCode::NetworkUnavailable, "app.offline"));
                         }
                         let (acct, mailbox, uid) = resolve_message_target(&accounts, &folder_names, &message_id)?;
+                        if acct.is_pop3() {
+                            return match &action {
+                                rules::RuleAction::Move { .. } => {
+                                    Err(CoreError::new_code(ErrorCode::ImapConflict, "pop3.no_server_folders"))
+                                }
+                                _ => Ok(()), // flags of a POP3 account are local only
+                            };
+                        }
                         let auth = mail_auth_for(secrets.as_ref(), &oauth_rt, &acct)?;
                         let stream = connect_and_login_imap(
                             &acct.imap_host,
@@ -4443,6 +4654,7 @@ impl EasyMailCore {
 
             if let Some(pwd) = pwd_opt
                 && uid > 0
+                && !acct.is_pop3()
             {
                 let _ = update_imap_message_flag(
                     &acct.imap_host,
@@ -4862,6 +5074,172 @@ mod tests {
     }
 
     #[test]
+    fn imap_plaintext_logs_in_without_starttls() {
+        let (port, received) =
+            fake_plain_server("* OK old IMAP\r\n", vec!["A01 OK LOGIN done\r\n", "* BYE\r\nZ99 OK\r\n"]);
+        test_imap_login("127.0.0.1", port, MailSecurity::Plaintext, "jan@firma.cz", &secret()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let sent = received.lock().unwrap().clone();
+        assert!(sent.starts_with("A01 LOGIN \"jan@firma.cz\""), "the user chose no encryption: {sent}");
+        assert!(!sent.contains("STARTTLS"));
+    }
+
+    #[test]
+    fn smtp_plaintext_authenticates_without_starttls() {
+        let (port, received) = fake_plain_server(
+            "220 old ESMTP\r\n",
+            vec!["250-old\r\n250 AUTH LOGIN PLAIN\r\n", "334 VXNlcm5hbWU6\r\n", "334 UGFzc3dvcmQ6\r\n", "235 ok\r\n", "221 bye\r\n"],
+        );
+        test_smtp_login("127.0.0.1", port, MailSecurity::Plaintext, "jan@firma.cz", &secret()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let sent = received.lock().unwrap().clone();
+        assert!(sent.starts_with("EHLO") && sent.contains("AUTH LOGIN") && !sent.contains("STARTTLS"), "{sent}");
+    }
+
+    #[test]
+    fn pop3_account_syncs_opens_messages_and_keeps_flags_local() {
+        use crate::pop3::tests::{M1, M2, fake_pop3};
+        let (port, log) = fake_pop3(vec![("uid-a", M1), ("uid-b", M2)], "heslo-123");
+        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(Arc::new(easymail_crypto::InMemorySecretStore::new()));
+        core.start().unwrap();
+        let acct = "acc:eva@firma.cz";
+
+        // Connection test through POP3 (stage "pop3"), then the account.
+        core.execute(CommandDto::with_params(
+            "account.test",
+            serde_json::json!({
+                "email_address": "eva@firma.cz", "password": "spatne", "incoming_protocol": "pop3",
+                "imap_host": "127.0.0.1", "imap_port": port, "imap_tls": "plaintext", "allow_plaintext": true,
+                "smtp_host": "127.0.0.1", "smtp_port": 1, "smtp_tls": "ssl_tls",
+            }),
+        ))
+        .unwrap();
+        let evt = wait_for_event(&core, "account.test_failed", 5000).expect("test result");
+        assert_eq!((evt.payload["stage"].as_str(), evt.payload["message_key"].as_str()), (Some("pop3"), Some("pop3.auth_rejected")));
+
+        core.execute(CommandDto::with_params(
+            "account.create",
+            serde_json::json!({
+                "id": acct, "email_address": "eva@firma.cz", "password": "heslo-123", "provider": "custom",
+                "incoming_protocol": "pop3", "allow_plaintext": true,
+                "imap_host": "127.0.0.1", "imap_port": port, "imap_tls": "plaintext",
+                "smtp_host": "127.0.0.1", "smtp_port": 25, "smtp_tls": "plaintext",
+            }),
+        ))
+        .unwrap();
+        let evt = wait_for_event(&core, "account.created", 5000).expect("created");
+        assert_eq!(evt.payload["imap_config"]["protocol"], "pop3");
+        assert_eq!(evt.payload["folders"][0]["remote_name"], "INBOX");
+        let msgs = evt.payload["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!((msgs[1]["uid"].as_u64(), msgs[1]["pop3_uidl"].as_str()), (Some(1), Some("uid-a")));
+        assert!(core.accounts.lock().unwrap()[acct].is_pop3());
+
+        // Opening a message fetches it by its UIDL.
+        let id = imap_folders::message_id(acct, imap_folders::ROLE_INBOX, "INBOX", 1);
+        core.execute(CommandDto::with_params(
+            "message.get_body",
+            serde_json::json!({ "message_id": id, "account_id": acct, "uid": 1, "folder": "INBOX" }),
+        ))
+        .unwrap();
+        let evt = wait_for_event(&core, "message.body_loaded", 5000).expect("body");
+        assert!(evt.payload["text_body"].as_str().unwrap().contains("Prvni zprava"));
+
+        // Flags and deleting are local only; moving needs server folders.
+        let before = log.lock().unwrap().len();
+        core.execute(CommandDto::with_params("message.set_read", serde_json::json!({ "message_id": id, "is_read": true })))
+            .unwrap();
+        wait_for_event(&core, "message.flags_changed", 3000).expect("local flag");
+        assert!(core.set_remote_flag(&id, "\\Flagged", true).is_ok());
+        assert!(matches!(core.apply_remote_message_op(&id, &RemoteMessageOp::Permanent), Ok(imap_ops::RemoteOutcome::Done)));
+        let err = core
+            .apply_remote_message_op(&id, &RemoteMessageOp::Move { target: "Archiv".into() })
+            .err()
+            .unwrap();
+        assert_eq!(err.message_key, "pop3.no_server_folders");
+        assert!(!core.start_idle(acct).unwrap(), "no IDLE for POP3");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(log.lock().unwrap().len(), before, "no server connection for local changes");
+        let all = log.lock().unwrap().clone();
+        assert!(!all.iter().any(|c| c.to_ascii_uppercase().starts_with("DELE")), "mail stays on the server");
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
+    fn plaintext_needs_confirmation_and_never_applies_to_oauth() {
+        let plain = [MailSecurity::Plaintext, MailSecurity::ImplicitTls];
+        let none = serde_json::json!({});
+        let yes = serde_json::json!({ "allow_plaintext": true });
+        assert!(check_plaintext_choice(&none, false, false, &[MailSecurity::StartTls]).is_ok());
+        assert_eq!(
+            check_plaintext_choice(&none, false, false, &plain).unwrap_err().message_key,
+            "account.plaintext_not_confirmed"
+        );
+        assert!(check_plaintext_choice(&yes, false, false, &plain).is_ok());
+        assert!(check_plaintext_choice(&none, false, true, &plain).is_ok(), "stored after the confirmation");
+        assert_eq!(
+            check_plaintext_choice(&yes, true, false, &plain).unwrap_err().message_key,
+            "account.plaintext_oauth_refused"
+        );
+    }
+
+    #[test]
+    fn unconfirmed_plaintext_is_refused_before_anything_is_sent() {
+        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(Arc::new(easymail_crypto::InMemorySecretStore::new()));
+        core.start().unwrap();
+        let (port, received) = fake_plain_server("* OK old IMAP\r\n", vec!["A01 OK\r\n"]);
+        let params = serde_json::json!({
+            "email_address": "jan@firma.cz", "password": "Tajne-Heslo-123",
+            "imap_host": "127.0.0.1", "imap_port": port, "imap_tls": "plaintext",
+            "smtp_host": "127.0.0.1", "smtp_port": 25, "smtp_tls": "plaintext",
+        });
+        core.execute(CommandDto::with_params("account.test", params.clone())).unwrap();
+        let evt = wait_for_event(&core, "account.test_failed", 3000).expect("refused");
+        assert_eq!(evt.payload["message_key"], "account.plaintext_not_confirmed");
+        core.execute(CommandDto::with_params("account.create", params)).unwrap();
+        let evt = wait_for_event(&core, "account.create_failed", 3000).expect("refused");
+        assert_eq!(evt.payload["message_key"], "account.plaintext_not_confirmed");
+        assert!(core.accounts.lock().unwrap().is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(received.lock().unwrap().is_empty(), "no connection without the confirmation");
+
+        // Created with the confirmation (no password yet: nothing to sync), then
+        // an update back to TLS needs nothing and back to plaintext needs it again.
+        core.execute(CommandDto::with_params(
+            "account.create",
+            serde_json::json!({
+                "id": "acc:x@firma.cz", "email_address": "x@firma.cz", "allow_plaintext": true,
+                "imap_host": "127.0.0.1", "imap_port": 143, "imap_tls": "plaintext",
+                "smtp_host": "127.0.0.1", "smtp_port": 25, "smtp_tls": "plaintext",
+            }),
+        ))
+        .unwrap();
+        let evt = wait_for_event(&core, "account.created", 3000).expect("created");
+        assert_eq!(evt.payload["imap_config"]["tls"], "plaintext");
+        core.execute(CommandDto::with_params(
+            "account.update",
+            serde_json::json!({ "id": "acc:x@firma.cz", "imap_tls": "starttls", "smtp_tls": "plaintext" }),
+        ))
+        .unwrap();
+        let evt = wait_for_event(&core, "account.updated", 3000).expect("updated");
+        assert_eq!(evt.payload["imap_config"]["tls"], "starttls");
+        assert_eq!(evt.payload["smtp_config"]["tls"], "plaintext", "kept unencrypted needs no new confirmation");
+        core.execute(CommandDto::with_params(
+            "account.update",
+            serde_json::json!({ "id": "acc:x@firma.cz", "imap_tls": "plaintext", "display_name": "Nové" }),
+        ))
+        .unwrap();
+        let evt = wait_for_event(&core, "account.update_failed", 3000).expect("refused");
+        assert_eq!(evt.payload["message_key"], "account.plaintext_not_confirmed");
+        let acct = core.accounts.lock().unwrap().get("acc:x@firma.cz").cloned().unwrap();
+        assert_eq!(acct.imap_security(), MailSecurity::StartTls, "nothing changed");
+        assert_ne!(acct.display_name, "Nové");
+        core.shutdown(1000).unwrap();
+    }
+
+    #[test]
     fn account_test_reports_failing_stage_and_stores_no_password() {
         let store = Arc::new(easymail_crypto::InMemorySecretStore::new());
         let mut core =
@@ -4946,7 +5324,7 @@ mod tests {
         let evt = wait_for_event(&core, "account.updated", 3000).expect("updated");
         assert_eq!(
             evt.payload["imap_config"],
-            serde_json::json!({"host": "imap.firma.cz", "port": 143, "tls": "starttls", "username": ""})
+            serde_json::json!({"host": "imap.firma.cz", "port": 143, "tls": "starttls", "username": "", "protocol": "imap"})
         );
         assert_eq!(evt.payload["smtp_config"]["port"], 587);
 
@@ -4998,6 +5376,7 @@ mod tests {
             smtp_port: 465,
             smtp_tls: "ssl_tls".into(),
             username: String::new(),
+            incoming_protocol: String::new(),
         };
         assert_eq!(acct.login_name(), "eva@firma.cz", "empty user name means the address");
         acct.username = "  FIRMA\\eva  ".into();

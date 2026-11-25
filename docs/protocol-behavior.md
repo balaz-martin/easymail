@@ -1,11 +1,16 @@
-# IMAP and SMTP behaviour
+# IMAP, POP3 and SMTP behaviour
 
-Normative sources: specification §4.2, §4.3, §6, §7. Decisions: ADR 0004, 0005.
+Normative sources: specification §4.2, §4.3, §6, §7. Decisions: ADR 0004, 0005, 0011.
 
 ## Connections
 
-* TLS is mandatory: implicit TLS (993/465) or STARTTLS; certificate and host
-  name are always validated. There is no plaintext mode and no silent downgrade.
+* TLS: implicit TLS (993/995/465) or STARTTLS / STLS; certificate and host
+  name are always validated, and there is no silent downgrade. The only
+  unencrypted mode is the explicit `plaintext` choice of ADR 0011 (testing
+  old servers), which needs the user's confirmation and is never a fallback.
+* POP3 (ADR 0011): keep on server (no `DELE`), headers by `TOP n 0`, bodies
+  by `RETR`, identity by `UIDL`; one local Inbox, flags and deleting local
+  only, no server folders, no IDLE.
 * Authentication: password / app password from the OS store, or XOAUTH2 for
   Gmail and Microsoft 365. An OAuth failure never falls back to a password.
 * Every address the host name resolves to is tried in order (IPv6 and IPv4),

@@ -11,11 +11,15 @@ _python_root = pathlib.Path(__file__).resolve().parent.parent
 if str(_python_root) not in sys.path:
     sys.path.insert(0, str(_python_root))
 
+# The native core is `easymail.easymail_python` (pyproject: module-name), the
+# same module the rest of the UI and the tests import. A second copy loaded
+# under another name would have its own process state (e.g. the test secret
+# store), so the top-level name is only a fallback for old builds.
 try:
-    from easymail_python import EasyMailCorePy
+    from easymail.easymail_python import EasyMailCorePy
 except ImportError:
     try:
-        from easymail.easymail_python import EasyMailCorePy
+        from easymail_python import EasyMailCorePy
     except ImportError:
         EasyMailCorePy = None
 
@@ -176,9 +180,9 @@ def remove_local_data_command() -> int:
     Exit code 0 when everything was removed, 1 otherwise."""
     try:
         try:
-            from easymail_python import remove_local_data
-        except ImportError:
             from easymail.easymail_python import remove_local_data
+        except ImportError:
+            from easymail_python import remove_local_data
         report = json.loads(remove_local_data())
     except Exception:
         return 1

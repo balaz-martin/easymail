@@ -38,6 +38,16 @@ Gmail a Microsoft 365 / Outlook.com: přihlášení proběhne ve výchozím
 prohlížeči (OAuth). EasyMail vaše heslo nikdy nevidí. Když přihlášení vyprší,
 aplikace oznámí, že je potřeba se přihlásit znovu (Správa účtů, Přihlásit znovu).
 
+Jiný poskytovatel (vlastní nastavení): vyberete typ příchozího serveru IMAP
+(doporučeno) nebo POP3, adresy a porty serverů a zabezpečení. U POP3 se stahuje
+jen Doručená pošta a zprávy zůstávají na serveru; mazání a příznaky se týkají
+jen kopie v EasyMail a složky na serveru nejsou.
+
+Zabezpečení „Bez šifrování“ je jen pro testování starého serveru ve vlastní
+místní síti a nedoporučujeme ho: heslo i zprávy jdou sítí jako čitelný text.
+EasyMail se před jeho použitím zeptá a bez vašeho potvrzení se nešifrovaně
+nepřipojí nikdy, ani když šifrované spojení selže.
+
 Jméno odesílatele, které zadáte u účtu, vidí jen příjemci vašich zpráv; ve
 stromu složek je účet uveden svou e-mailovou adresou.
 

@@ -385,6 +385,39 @@ fn role_folder_id(db: &Database, account_id: &str, role: &str) -> Option<String>
         .map(|f| f.id)
 }
 
+/// POP3 accounts: `{UIDL: local number}` of the stored messages of a folder
+/// (the UIDL is kept in the message's envelope, see easymail_core::pop3).
+fn pop3_uidls(db: &Database, account_id: &str, folder_id: &str) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    let Ok(mut stmt) = db.connection().prepare(
+        "SELECT json_extract(envelope, '$.pop3_uidl'), uid FROM messages
+         WHERE account_id = ?1 AND folder_id = ?2 AND json_extract(envelope, '$.pop3_uidl') IS NOT NULL",
+    ) else {
+        return out;
+    };
+    let rows = stmt.query_map([account_id, folder_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    });
+    if let Ok(rows) = rows {
+        for (uidl, uid) in rows.flatten() {
+            out.insert(uidl, serde_json::json!(uid));
+        }
+    }
+    out
+}
+
+/// UIDL of a stored POP3 message, by its local id.
+fn stored_pop3_uidl(db: &Database, message_id: &str) -> Option<String> {
+    db.connection()
+        .query_row(
+            "SELECT json_extract(envelope, '$.pop3_uidl') FROM messages WHERE id = ?1",
+            [message_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+}
+
 /// Incremental-sync state for the core: `{account_id: {role: {uidvalidity, uids}}}` (§4.2).
 fn known_sync_state(db: &Database, account_ids: &[String]) -> serde_json::Value {
     let mut out = serde_json::Map::new();
@@ -395,10 +428,12 @@ fn known_sync_state(db: &Database, account_ids: &[String]) -> serde_json::Value 
             if let Ok(Some((uidvalidity, uids))) = db.messages().known_folder_state(account_id, &folder_id) {
                 let refresh =
                     db.messages().uids_missing_header_fields(account_id, &folder_id, 2000).unwrap_or_default();
-                roles.insert(
-                    role.to_string(),
-                    serde_json::json!({ "uidvalidity": uidvalidity, "uids": uids, "refresh": refresh }),
-                );
+                let mut state = serde_json::json!({ "uidvalidity": uidvalidity, "uids": uids, "refresh": refresh });
+                let uidls = pop3_uidls(db, account_id, &folder_id);
+                if !uidls.is_empty() {
+                    state["uidls"] = serde_json::Value::Object(uidls);
+                }
+                roles.insert(role.to_string(), state);
             }
         }
         // Other folders, keyed by their server name: the open folder and, with
@@ -532,6 +567,8 @@ fn persist_sync_batch(db: &Database, account_id: &str, payload: &serde_json::Val
             "has_attachments": m.get("has_attachments").and_then(|v| v.as_bool()),
             "in_reply_to": m.get("in_reply_to").and_then(|v| v.as_str()).unwrap_or(""),
             "references": m.get("references").and_then(|v| v.as_str()).unwrap_or(""),
+            // POP3: the server's identity of the message (absent for IMAP).
+            "pop3_uidl": m.get("pop3_uidl").and_then(|v| v.as_str()).filter(|u| !u.is_empty()),
         })
         .to_string();
 
@@ -1432,8 +1469,9 @@ fn build_diagnostic_report(db: Option<&Database>, app_version: &str, offline: bo
     let _ = writeln!(r, "Účty: {}", accounts.len());
     let server = |cfg: &str| {
         let v: serde_json::Value = serde_json::from_str(cfg).unwrap_or_default();
+        let protocol = v.get("protocol").and_then(|p| p.as_str()).map(|p| format!("{p}, ")).unwrap_or_default();
         format!(
-            "{}:{} ({})",
+            "{}:{} ({protocol}{})",
             v.get("host").and_then(|h| h.as_str()).unwrap_or("?"),
             v.get("port").map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
             v.get("tls").and_then(|t| t.as_str()).unwrap_or("?"),
@@ -1703,6 +1741,7 @@ impl EasyMailCorePy {
                 "smtp_port": smtp_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(465),
                 "smtp_tls": smtp_cfg.get("tls").and_then(|v| v.as_str()).unwrap_or(""),
                 "username": imap_cfg.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+                "incoming_protocol": imap_cfg.get("protocol").and_then(|v| v.as_str()).unwrap_or("imap"),
                 // Register only; the UI starts an incremental sync afterwards.
                 "register_only": true,
                 "known_folders": { "sent": sent_folders.get(&acc.id).cloned().unwrap_or_default() },
@@ -1968,6 +2007,18 @@ impl EasyMailCorePy {
             }
         }
 
+        // POP3 message: fetched by its UIDL, which the database keeps.
+        if command_type == "message.get_body"
+            && params.get("pop3_uidl").is_none()
+            && let Some(id) = params.get("message_id").and_then(|v| v.as_str()).map(str::to_string)
+            && let Ok(guard) = self.database.lock()
+            && let Some(ref db) = *guard
+            && let Some(uidl) = stored_pop3_uidl(db, &id)
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("pop3_uidl".to_string(), serde_json::json!(uidl));
+        }
+
         let cmd = CommandDto { command_type, params };
         self.inner.read().unwrap().execute(cmd).map_err(|e| core_error_to_pyerr(&e))
     }
@@ -2024,6 +2075,7 @@ impl EasyMailCorePy {
                     "smtp_port": smtp_cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(465),
                     "smtp_tls": smtp_cfg.get("tls").and_then(|v| v.as_str()).unwrap_or("ssl_tls"),
                     "username": imap_cfg.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+                    "incoming_protocol": imap_cfg.get("protocol").and_then(|v| v.as_str()).unwrap_or("imap"),
                 }));
             }
             return Ok(serde_json::to_string(&accs).unwrap_or_else(|_| "[]".to_string()));
@@ -3558,6 +3610,26 @@ mod sync_persistence_tests {
             "subject": format!("Zpráva {uid}"), "date": "Mon, 17 Nov 2026 10:00:00 +0100", "size": 100,
             "flags": ["\\Seen"], "folder": folder, "folder_role": role,
         })
+    }
+
+    #[test]
+    fn pop3_uidls_are_stored_and_handed_back_for_the_next_sync() {
+        let acct = "acc:eva@firma.cz";
+        let db = db_with_account(acct);
+        let mut a = header(1, easymail_core::pop3::POP3_UIDVALIDITY, "inbox", "INBOX");
+        a["pop3_uidl"] = serde_json::json!("uid-a");
+        let mut b = header(2, easymail_core::pop3::POP3_UIDVALIDITY, "inbox", "INBOX");
+        b["pop3_uidl"] = serde_json::json!("uid-b");
+        let imap = header(3, easymail_core::pop3::POP3_UIDVALIDITY, "inbox", "INBOX"); // no UIDL
+        persist_sync_batch(&db, acct, &serde_json::json!({
+            "folders": [{"remote_name": "INBOX", "special_use": "\\Inbox"}], "messages": [a, b, imap],
+        }));
+        let known = known_sync_state(&db, &[acct.to_string()]);
+        assert_eq!(known[acct]["inbox"]["uidls"], serde_json::json!({ "uid-a": 1, "uid-b": 2 }));
+        let parsed = imap_folders::parse_known(&serde_json::json!({ "known": known }), acct);
+        assert_eq!(parsed["inbox"].uidls.get("uid-b"), Some(&2));
+        assert_eq!(stored_pop3_uidl(&db, &format!("{acct}:INBOX:1")).as_deref(), Some("uid-a"));
+        assert_eq!(stored_pop3_uidl(&db, &format!("{acct}:INBOX:3")), None);
     }
 
     #[test]

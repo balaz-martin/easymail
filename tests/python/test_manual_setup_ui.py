@@ -73,7 +73,116 @@ def test_server_fields_only_for_custom_provider_and_accessible(wizard):
         assert ctrl.IsShown() and ctrl.GetName() == name
     assert dlg.txt_pwd.IsShown()
     labels = [dlg.choice_imap_tls.GetString(i) for i in range(dlg.choice_imap_tls.GetCount())]
-    assert labels == ["SSL/TLS", "STARTTLS"], "no unencrypted option"
+    assert labels[:2] == ["SSL/TLS", "STARTTLS"] and len(labels) == 3
+    assert "nedoporučujeme" in labels[2], "the unencrypted option is last and marked"
+    assert dlg.choice_imap_tls.GetSelection() == 0 and dlg.choice_smtp_tls.GetSelection() == 0
+
+
+def test_plaintext_needs_confirmation_and_no_keeps_encryption(wizard, monkeypatch):
+    import easymail.ui.account_wizard as aw
+
+    dlg, core = wizard
+    _fill_manual(dlg)
+    asked = []
+    monkeypatch.setattr(aw.wx, "MessageBox", lambda text, *a, **k: asked.append(text) or wx.NO)
+    dlg.choice_imap_tls.SetSelection(2)
+    dlg._on_security_changed("imap")
+    assert asked and "nedoporučujeme" in asked[0].lower() and "čitelný text" in asked[0]
+    assert dlg.choice_imap_tls.GetSelection() == 0, "No restores the encrypted choice"
+    assert dlg.spin_imap_port.GetValue() == 993
+    dlg._on_submit(None)
+    params = json.loads(core.execute.call_args.args[1])
+    assert params["imap_tls"] == "ssl_tls" and "allow_plaintext" not in params
+
+
+def test_confirmed_plaintext_is_sent_with_the_confirmation(wizard, monkeypatch):
+    import easymail.ui.account_wizard as aw
+
+    dlg, core = wizard
+    _fill_manual(dlg, imap="192.168.1.10", smtp="192.168.1.10")
+    monkeypatch.setattr(aw.wx, "MessageBox", lambda *a, **k: wx.YES)
+    for kind, choice in (("imap", dlg.choice_imap_tls), ("smtp", dlg.choice_smtp_tls)):
+        choice.SetSelection(2)
+        dlg._on_security_changed(kind)
+    assert dlg.spin_imap_port.GetValue() == 143 and dlg.spin_smtp_port.GetValue() == 25
+    assert "bez šifrování" in dlg.lbl_status.GetLabel()
+    dlg._on_submit(None)
+    cmd, raw = core.execute.call_args.args
+    params = json.loads(raw)
+    assert cmd == "account.test" and params["imap_tls"] == "plaintext" and params["smtp_tls"] == "plaintext"
+    assert params["allow_plaintext"] is True
+    dlg.router.listeners["test-1"]("account.test_ok", {"status": "ok"})
+    assert dlg.account_data["allow_plaintext"] is True and dlg.account_data["imap_tls"] == "plaintext"
+
+
+def test_editing_a_plaintext_account_does_not_ask_again(wx_app, monkeypatch):
+    import easymail.ui.account_wizard as aw
+
+    asked = []
+    monkeypatch.setattr(aw.wx, "MessageBox", lambda *a, **k: asked.append(a) or wx.NO)
+    core = MagicMock()
+    core.has_account_credential.return_value = True
+    dlg = AddAccountDialog(None, core=core, account_to_edit={
+        "id": "acc:eva@firma.cz", "email_address": "eva@firma.cz", "provider": "custom",
+        "imap_host": "10.0.0.5", "imap_port": 143, "imap_tls": "plaintext",
+        "smtp_host": "10.0.0.5", "smtp_port": 25, "smtp_tls": "plaintext"})
+    try:
+        assert dlg.choice_imap_tls.GetSelection() == 2 and dlg.choice_smtp_tls.GetSelection() == 2
+        assert "bez šifrování" in dlg.lbl_status.GetLabel(), "the warning is visible when editing"
+        dlg.choice_imap_tls.SetSelection(2)
+        dlg._on_security_changed("imap")
+        assert asked == []
+    finally:
+        dlg.Destroy()
+
+
+def test_pop3_account_is_tested_and_saved_as_pop3(wizard):
+    dlg, core = wizard
+    _fill_manual(dlg, imap="pop3.firma.cz")
+    assert dlg.choice_protocol.GetSelection() == 0, "IMAP is the default"
+    assert dlg.choice_protocol.GetName() == "Typ příchozího serveru"
+    dlg.choice_protocol.SetSelection(1)
+    dlg._on_protocol_changed()
+    assert dlg.spin_imap_port.GetValue() == 995, "POP3S default port"
+    assert dlg.txt_imap_host.GetName() == "Adresa příchozího serveru POP3"
+    assert "zůstávají na serveru" in dlg.lbl_status.GetLabel()
+    dlg.choice_imap_tls.SetSelection(1)
+    dlg._on_security_changed("imap")
+    assert dlg.spin_imap_port.GetValue() == 110
+    dlg._on_submit(None)
+    cmd, raw = core.execute.call_args.args
+    params = json.loads(raw)
+    assert cmd == "account.test" and params["incoming_protocol"] == "pop3"
+    assert params["imap_host"] == "pop3.firma.cz" and params["imap_port"] == 110 and params["imap_tls"] == "starttls"
+    dlg.router.listeners["test-1"]("account.test_ok", {"status": "ok"})
+    assert dlg.account_data["incoming_protocol"] == "pop3"
+
+    dlg.choice_protocol.SetSelection(0)
+    dlg._on_protocol_changed()
+    assert dlg.spin_imap_port.GetValue() == 143 and dlg.txt_imap_host.GetName() == "Adresa příchozího serveru IMAP"
+
+
+def test_edit_prefills_pop3(wx_app):
+    core = MagicMock()
+    core.has_account_credential.return_value = True
+    dlg = AddAccountDialog(None, core=core, account_to_edit={
+        "id": "acc:eva@firma.cz", "email_address": "eva@firma.cz", "provider": "custom", "incoming_protocol": "pop3",
+        "imap_host": "pop3.firma.cz", "imap_port": 995, "imap_tls": "ssl_tls",
+        "smtp_host": "smtp.firma.cz", "smtp_port": 465, "smtp_tls": "ssl_tls"})
+    try:
+        assert dlg.incoming_protocol() == "pop3" and dlg.spin_imap_port.GetValue() == 995
+        assert dlg.choice_imap_tls.GetName() == "Zabezpečení příchozího serveru POP3"
+    finally:
+        dlg.Destroy()
+
+
+def test_pop3_failures_are_explained():
+    assert "UIDL" in describe_test_failure({"message_key": "pop3.uidl_unsupported"})
+    assert "POP3" in describe_test_failure({"stage": "pop3", "message_key": "x"})
+
+
+def test_plaintext_refusal_is_explained():
+    assert "nebylo potvrzeno" in describe_test_failure({"message_key": "account.plaintext_not_confirmed"})
 
 
 def test_security_choice_moves_default_port_only(wizard):

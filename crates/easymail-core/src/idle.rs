@@ -24,8 +24,7 @@
 //! never waits for an idling connection.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -221,7 +220,7 @@ fn run(ctx: WatcherContext, stop: Arc<AtomicBool>) {
     ctx.watchers.finished(&ctx.account_id, &stop);
 }
 
-type Stream = BufReader<native_tls::TlsStream<TcpStream>>;
+type Stream = crate::net::MailConn;
 
 fn send(stream: &mut Stream, text: &str) -> Result<(), CoreError> {
     let lost = || CoreError::new_code(ErrorCode::NetworkUnavailable, "idle.connection_lost");
@@ -273,7 +272,7 @@ fn session(
 ) -> Result<(), CoreError> {
     let mut stream =
         crate::connect_and_login_imap(&acct.imap_host, acct.imap_port, acct.imap_security(), acct.login_name(), auth)?;
-    let _ = stream.get_ref().get_ref().set_read_timeout(Some(READ_STEP));
+    let _ = stream.get_ref().tcp().set_read_timeout(Some(READ_STEP));
 
     send(&mut stream, "I0 CAPABILITY\r\n")?;
     let (_, caps) = until_tagged(&mut stream, "I0", Duration::from_secs(30))?;
