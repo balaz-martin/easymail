@@ -235,8 +235,10 @@ Zkratky platné v aktuálním místě ukáže příkaz [help.shortcuts].
 šifrované zálohy s tlačítky Zálohovat nyní, Obnovit vybranou zálohu a Smazat
 vybranou zálohu. Automatická záloha se vytvoří při spuštění, je-li poslední
 starší než nastavený počet dní; ponechá se nastavený počet nejnovějších záloh.
-Obnova proběhne při příštím spuštění aplikace a současná databáze se přitom
-uloží jako záloha. Zálohy obsahují jen místní data; pošta na serveru se nemění.
+Obnova proběhne při spuštění aplikace a současná databáze se přitom uloží jako
+záloha. Po ověření zálohy EasyMail nabídne restart, takže obnova proběhne hned;
+jinak při příštím spuštění. Dokud k ní nedošlo, zrušíte ji tlačítkem Zrušit
+naplánovanou obnovu. Zálohy obsahují jen místní data; pošta na serveru se nemění.
 
 Zálohy v seznamu jsou šifrované klíčem tohoto počítače. Pro jiný disk, flash
 disk nebo jiný počítač použijte Uložit zálohu do souboru: zadáte heslo zálohy

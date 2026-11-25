@@ -89,6 +89,8 @@ class EasyMailApp(wx.App):
     def __init__(self, *args, **kwargs):
         self.core: Optional[object] = None
         self.main_window: Optional[EasyMailMainWindow] = None
+        #: set by the main window; EasyMail starts again after a clean shutdown
+        self.restart_requested = False
         super().__init__(*args, **kwargs)
 
     def OnInit(self) -> bool:
@@ -158,6 +160,12 @@ class EasyMailApp(wx.App):
             except Exception:
                 pass
             self.core = None
+        if self.restart_requested:
+            # Only after the core closed the database; the new instance also
+            # waits until this process has exited (easymail.restart).
+            from easymail import restart
+
+            restart.relaunch()
         return super().OnExit()
 
 
@@ -181,6 +189,9 @@ def main(argv: Optional[list] = None) -> None:
     args = sys.argv[1:] if argv is None else argv
     if "--remove-local-data" in args:
         sys.exit(remove_local_data_command())
+    from easymail import restart
+
+    restart.wait_for_previous_instance()
     app = EasyMailApp(False)
     app.MainLoop()
 

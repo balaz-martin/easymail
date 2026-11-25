@@ -76,6 +76,27 @@ class BackupPasswordDialog(wx.Dialog):
         event.Skip()
 
 
+#: Czech texts for backup and restore failures, by the core's message key.
+RESTORE_ERRORS = {
+    "backup.wrong_password": "Heslo nesouhlasí, nebo soubor není záloha EasyMail.",
+    "backup.newer_version": "Záloha pochází z novější verze EasyMail; nejdřív aplikaci aktualizujte.",
+    "backup.not_found": "Soubor nebyl nalezen.",
+    "backup.invalid_name": "Záloha v seznamu není platná.",
+    "restore.schedule_failed": "Obnovu se nepodařilo naplánovat: do složky s daty nelze zapisovat.",
+    "restore.keep_failed": ("Současnou databázi se nepodařilo odložit stranou; nejspíš ji měl otevřenou jiný "
+                            "program nebo ještě běžící EasyMail."),
+    "restore.copy_failed": "Zálohu se nepodařilo zkopírovat na místo databáze (plný disk?).",
+}
+
+
+def restore_error_text(error: Any, fallback: str) -> str:
+    key = getattr(error, "message_key", "") if not isinstance(error, dict) else error.get("message_key", "")
+    if key in RESTORE_ERRORS:
+        return RESTORE_ERRORS[key]
+    code = error.get("code") if isinstance(error, dict) else getattr(error, "code", error)
+    return f"{fallback} ({code or 'chyba'})."
+
+
 def human_size(n: int) -> str:
     for unit, size in (("GB", 1 << 30), ("MB", 1 << 20), ("kB", 1 << 10)):
         if n >= size:
@@ -129,11 +150,16 @@ class StoragePanel(wx.Panel):
         self.btn_backup = wx.Button(self, label="&Zálohovat nyní")
         self.btn_restore = wx.Button(self, label="O&bnovit vybranou zálohu...")
         self.btn_delete = wx.Button(self, label="&Smazat vybranou zálohu...")
-        for b in (self.btn_backup, self.btn_restore, self.btn_delete):
+        self.btn_cancel_restore = wx.Button(self, label="Zrušit &naplánovanou obnovu")
+        for b in (self.btn_backup, self.btn_restore, self.btn_delete, self.btn_cancel_restore):
             buttons.Add(b, 0, wx.RIGHT, 6)
         self.btn_backup.Bind(wx.EVT_BUTTON, lambda _e: self.backup_now())
         self.btn_restore.Bind(wx.EVT_BUTTON, lambda _e: self.restore_selected())
         self.btn_delete.Bind(wx.EVT_BUTTON, lambda _e: self.delete_selected())
+        self.btn_cancel_restore.Bind(wx.EVT_BUTTON, lambda _e: self.cancel_restore())
+        #: the user chose to restart now; the settings dialog closes and the
+        #: main window restarts the application (the restore runs at start)
+        self.restart_requested = False
         sizer.Add(buttons, 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
 
         # Portable backups: another disk, a USB drive, another computer.
@@ -193,8 +219,16 @@ class StoragePanel(wx.Panel):
         self.btn_restore.Enable(has)
         self.btn_delete.Enable(has)
         pending = info.get("restore_pending")
+        self.btn_cancel_restore.Enable(bool(pending))
         if pending:
-            self.say("Obnova zálohy je naplánovaná a proběhne při příštím spuštění aplikace.")
+            self.say(f"Obnova zálohy {self._pending_label(str(pending))} je naplánovaná a proběhne "
+                     "při příštím spuštění aplikace.")
+
+    def _pending_label(self, name: str) -> str:
+        b = next((b for b in self.backups if b.get("name") == name), None)
+        if b is not None:
+            return f"z {backup_label(b)}"
+        return "ze souboru" if name.startswith("imported-") else name
 
     def _selected(self) -> Optional[Dict[str, Any]]:
         i = self.list.GetSelection()
@@ -253,13 +287,39 @@ class StoragePanel(wx.Panel):
             if not self:
                 return
             if error is not None:
-                self.say(f"Zálohu nelze obnovit: je poškozená nebo nečitelná ({getattr(error, 'code', error)}).")
+                self.say(restore_error_text(error, "Zálohu nelze obnovit: je poškozená nebo nečitelná"))
                 return
             self.refresh()
-            self.say("Záloha ověřena. Obnova proběhne při příštím spuštění aplikace; restartujte EasyMail.")
+            self.offer_restart()
 
         name = str(b.get("name"))
         self._run(lambda: self.core.schedule_restore(name), done)
+
+    def cancel_restore(self) -> None:
+        try:
+            self.core.cancel_restore()
+        except Exception as e:
+            self.say(f"Naplánovanou obnovu se nepodařilo zrušit ({getattr(e, 'code', e)}).")
+            return
+        self.refresh()
+        self.say("Naplánovaná obnova zrušena; databáze zůstane, jak je.")
+
+    def offer_restart(self) -> None:
+        """A scheduled restore runs at the next start: offer to restart now."""
+        answer = wx.MessageBox(
+            "Záloha je ověřená a obnova je naplánovaná. Proběhne při spuštění aplikace.\n\n"
+            "Restartovat EasyMail nyní? Otevřená okna se zavřou (u rozepsaných zpráv se zeptám na uložení konceptu) "
+            "a neuložené změny v ostatních kategoriích nastavení se zahodí.",
+            "Restartovat EasyMail", wx.YES_NO | wx.YES_DEFAULT | wx.ICON_QUESTION, self)
+        if answer != wx.YES:
+            self.say("Záloha ověřena. Obnova proběhne při příštím spuštění aplikace; "
+                     "naplánovanou obnovu můžete ještě zrušit.")
+            return
+        self.restart_requested = True
+        self.say("Restartuji EasyMail…")
+        top = wx.GetTopLevelParent(self)
+        if isinstance(top, wx.Dialog) and top.IsModal():
+            top.EndModal(wx.ID_CANCEL)
 
     def delete_selected(self) -> None:
         b = self._selected()
@@ -345,16 +405,10 @@ class StoragePanel(wx.Panel):
             if not self:
                 return
             if error is not None:
-                key = getattr(error, "message_key", "")
-                text = {
-                    "backup.wrong_password": "Heslo nesouhlasí, nebo soubor není záloha EasyMail.",
-                    "backup.newer_version": "Záloha pochází z novější verze EasyMail; nejdřív aplikaci aktualizujte.",
-                    "backup.not_found": "Soubor nebyl nalezen.",
-                }.get(key, f"Zálohu nelze obnovit ({getattr(error, 'code', error)}).")
-                self.say(text)
+                self.say(restore_error_text(error, "Zálohu nelze obnovit"))
                 return
             self.refresh()
-            self.say("Záloha ověřena. Obnova proběhne při příštím spuštění aplikace; restartujte EasyMail.")
+            self.offer_restart()
 
         self._run(lambda: self.core.import_backup_file(path, password), done)
 

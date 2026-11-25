@@ -73,15 +73,23 @@ def test_backup_restore_and_delete(wx_app, monkeypatch):
         core.backup_database.assert_called_with(5)  # the retention setting
         assert panel.list.GetCount() == 2 and "Odebráno starších záloh: 1" in panel.lbl_status.GetLabel()
 
-        answers = iter([wx.NO, wx.YES])
+        answers = iter([wx.NO, wx.YES, wx.NO])  # restore? no; restore? yes; restart now? no
         monkeypatch.setattr(storage_panel.wx, "MessageBox", lambda *a, **k: next(answers))
         panel.list.SetSelection(1)
         panel.restore_selected()
         assert state["pending"] is None and "zrušena" in panel.lbl_status.GetLabel()
+        assert not panel.btn_cancel_restore.IsEnabled()
         panel.list.SetSelection(1)
         panel.restore_selected()
         assert state["pending"] == OLD["name"]
-        assert "příštím spuštění" in panel.lbl_status.GetLabel()
+        assert "příštím spuštění" in panel.lbl_status.GetLabel() and not panel.restart_requested
+        assert panel.btn_cancel_restore.IsEnabled()
+
+        # A scheduled restore can be cancelled.
+        core.cancel_restore.side_effect = lambda: state.__setitem__("pending", None)
+        panel.cancel_restore()
+        assert state["pending"] is None and not panel.btn_cancel_restore.IsEnabled()
+        assert "zrušena" in panel.lbl_status.GetLabel()
 
         core.schedule_restore.side_effect = RuntimeError("STORAGE_CORRUPT")
         monkeypatch.setattr(storage_panel.wx, "MessageBox", lambda *a, **k: wx.YES)
@@ -94,6 +102,32 @@ def test_backup_restore_and_delete(wx_app, monkeypatch):
         assert panel.lbl_status.GetLabel() == "Záloha smazána."
     finally:
         frame.Destroy()
+
+
+def test_restart_now_closes_the_settings_dialog(wx_app, monkeypatch):
+    core, state = fake_core([OLD])
+    dlg = SettingsDialog(None, settings=Settings(), accounts=[], core=core)
+    panel = dlg.storage_panel
+    panel._run = inline
+    ended = []
+    monkeypatch.setattr(dlg, "IsModal", lambda: True)
+    monkeypatch.setattr(dlg, "EndModal", lambda code: ended.append(code))
+    monkeypatch.setattr(storage_panel.wx, "MessageBox", lambda *a, **k: wx.YES)
+    try:
+        panel.restore_selected()
+        assert state["pending"] == OLD["name"]
+        assert panel.restart_requested and ended == [wx.ID_CANCEL]
+    finally:
+        dlg.Destroy()
+
+
+def test_restore_errors_are_explained():
+    from easymail.ui.storage_panel import restore_error_text
+
+    err = RuntimeError("x")
+    err.message_key, err.code = "restore.keep_failed", "STORAGE_CORRUPT"
+    assert "jiný program" in restore_error_text(err, "Nelze")
+    assert restore_error_text({"code": "STORAGE_CORRUPT", "message_key": "x.y"}, "Nelze") == "Nelze (STORAGE_CORRUPT)."
 
 
 def test_settings_dialog_has_the_storage_page(wx_app):
@@ -156,7 +190,7 @@ def test_portable_backup_save_and_restore_from_a_file(wx_app, monkeypatch, tmp_p
         monkeypatch.setattr(storage_panel.wx, "MessageBox", lambda *a, **k: wx.YES)
         panel.import_from_file()
         core.import_backup_file.assert_called_with(target, "tajne heslo")
-        assert "příštím spuštění" in panel.lbl_status.GetLabel()
+        assert panel.restart_requested and "Restartuji" in panel.lbl_status.GetLabel()  # restart now? yes
 
         wrong = RuntimeError("x")
         wrong.message_key = "backup.wrong_password"

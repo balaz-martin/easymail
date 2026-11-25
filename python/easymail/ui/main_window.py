@@ -3180,7 +3180,12 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         """Settings (§27.4): stored in the encrypted database and applied at once."""
         dlg = SettingsDialog(self, settings=self.settings, accounts=self.accounts, core=self.core)
         try:
-            if dlg.ShowModal() != wx.ID_OK or dlg.result is None:
+            answer = dlg.ShowModal()
+            panel = getattr(dlg, "storage_panel", None)
+            if panel is not None and panel.restart_requested:
+                wx.CallAfter(self.restart_application)
+                return
+            if answer != wx.ID_OK or dlg.result is None:
                 self.SetStatusText("Změny nastavení zrušeny", 0)
                 return
             updated = dlg.result
@@ -3351,8 +3356,10 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 if result.get("ok"):
                     text = "Záloha byla obnovena. Předchozí stav databáze je uložen mezi zálohami."
                 else:
-                    text = (f"Zálohu se nepodařilo obnovit ({result.get('code') or 'chyba'}); "
-                            "aplikace pokračuje s dosavadní databází.")
+                    from easymail.ui.storage_panel import restore_error_text
+
+                    reason = restore_error_text(result, "Zálohu se nepodařilo obnovit")
+                    text = f"{reason} Aplikace pokračuje s dosavadní databází, nic se nezměnilo."
                 wx.MessageBox(text, "Obnova zálohy", wx.OK | wx.ICON_INFORMATION, self)
                 self.SetStatusText(text, 0)
         except Exception:
@@ -3662,6 +3669,27 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         if getattr(self, "menu_bar", None) is not None:
             self.menu_bar.refresh_checks()
         event.Skip()
+
+    def restart_application(self) -> bool:
+        """Close everything and start EasyMail again (a scheduled restore runs
+        at start). An editor the user keeps open cancels the restart; the
+        restore then stays scheduled for the next start."""
+        kept_open = False
+        for composer in list(self.open_composers):
+            try:
+                kept_open = not composer.Close() or kept_open  # False: the user kept editing
+            except Exception:
+                pass
+        if kept_open:
+            text = "Restart zrušen, rozepsaná zpráva zůstala otevřená. Obnova proběhne při příštím spuštění."
+            self.SetStatusText(text, 0)
+            wx.MessageBox(text, "Restartovat EasyMail", wx.OK | wx.ICON_INFORMATION, self)
+            return False
+        app = wx.GetApp()
+        if app is not None:
+            app.restart_requested = True
+        self.Close()
+        return True
 
     def on_close(self, event: wx.CloseEvent) -> None:
         """Safe shutdown."""

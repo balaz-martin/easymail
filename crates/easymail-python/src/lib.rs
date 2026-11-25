@@ -209,10 +209,21 @@ fn apply_pending_restore(db_path: &Path, key: &[u8; easymail_storage::DATABASE_K
         let keep = backups_dir(db_path).join(format!("pre-restore-{}.db", chrono::Utc::now().format("%Y%m%d-%H%M%S")));
         if db_path.exists() {
             std::fs::rename(db_path, &keep).map_err(|_| fail("restore.keep_failed"))?;
+            // A journal left next to the restored file would be applied to it:
+            // when one cannot be moved along, everything is put back.
+            let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
             for ext in ["-wal", "-shm"] {
                 let side = PathBuf::from(format!("{}{ext}", db_path.display()));
                 if side.exists() {
-                    let _ = std::fs::rename(&side, PathBuf::from(format!("{}{ext}", keep.display())));
+                    let to = PathBuf::from(format!("{}{ext}", keep.display()));
+                    if std::fs::rename(&side, &to).is_err() {
+                        for (from, to) in moved {
+                            let _ = std::fs::rename(to, from);
+                        }
+                        let _ = std::fs::rename(&keep, db_path);
+                        return Err(fail("restore.keep_failed"));
+                    }
+                    moved.push((side, to));
                 }
             }
         }
@@ -3724,6 +3735,37 @@ mod sync_persistence_tests {
             "account_id": acct, "folder": "INBOX", "role": "inbox", "uidvalidity": 7,
             "unseen": [1, 2, 3], "flagged": [], "removed": []}));
         assert!(apply_flag_state(&db, &evt2).is_none());
+    }
+
+    /// Windows does not let a database another process (here: a connection)
+    /// still has open be renamed: the restore is refused, nothing changes.
+    /// The restart therefore waits for the previous instance to exit.
+    #[cfg(windows)]
+    #[test]
+    fn restore_of_a_database_still_open_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("em-restore-open-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("easymail.db");
+        let key = easymail_crypto::generate_database_key();
+        let mut db = Database::open(&db_path, &key).unwrap();
+        db.apply_migrations(easymail_storage::migrations::MIGRATIONS).unwrap();
+        db.save_settings("marker", "{\"v\":1}").unwrap();
+        std::fs::create_dir_all(backups_dir(&db_path)).unwrap();
+        db.backup_to(&backups_dir(&db_path).join("easymail-20260101-000000.db"), &key).unwrap();
+        db.save_settings("marker", "{\"v\":2}").unwrap();
+
+        std::fs::write(dir.join(RESTORE_MARKER), r#"{"backup": "easymail-20260101-000000.db"}"#).unwrap();
+        apply_pending_restore(&db_path, &key); // `db` is still open
+        let result: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(RESTORE_RESULT)).unwrap()).unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["message_key"], "restore.keep_failed");
+        drop(db);
+        let db = Database::open(&db_path, &key).unwrap();
+        assert_eq!(db.load_settings("marker").unwrap().as_deref(), Some("{\"v\":2}"), "the current state stays");
+        assert!(list_backups(&db_path).iter().all(|b| !b.0.starts_with("pre-restore-")));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
