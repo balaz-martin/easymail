@@ -23,6 +23,16 @@ MESSAGE_COLUMNS: Dict[str, tuple] = {
 }
 DEFAULT_COLUMNS: List[str] = ["status", "sender", "subject", "date", "size"]
 
+#: Header text in the message list itself, where it differs from the label.
+#: Screen readers say a column's header before its value on every row; the
+#: state ("Přečteno", "Nepřečteno, s hvězdičkou") explains itself, so "Stav"
+#: before it on every row is only noise. The columns dialog and menu keep "Stav".
+LIST_HEADERS: Dict[str, str] = {"status": ""}
+
+
+def list_header(key: str) -> str:
+    return LIST_HEADERS.get(key, MESSAGE_COLUMNS[key][0])
+
 
 def normalize_columns(keys: Sequence[str]) -> List[str]:
     """Known keys only, each once; at least one column (else the default)."""

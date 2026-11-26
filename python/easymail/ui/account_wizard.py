@@ -337,47 +337,58 @@ class AddAccountDialog(wx.Dialog):
         server_grid.AddGrowableCol(1, 1)
         self._server_controls = []
 
-        def add_row(label: str, ctrl: wx.Window, name: str, help_text: str) -> None:
+        def add_row(label: str, make, name: str, help_text: str):
+            """Label first, then its control: screen readers (MSAA: NVDA, JAWS,
+            Narrator) name a control after the text label created just before
+            it, not after SetName. Creating the control first gave every field
+            the label of the previous row."""
             lbl = wx.StaticText(self, label=label)
+            ctrl = make()
             ctrl.SetName(name)
             ctrl.SetHelpText(help_text)
             server_grid.Add(lbl, 0, wx.ALIGN_CENTER_VERTICAL)
             server_grid.Add(ctrl, 1, wx.EXPAND)
             self._server_controls.extend([lbl, ctrl])
+            return lbl, ctrl
 
-        self.choice_protocol = wx.Choice(self, choices=[label for _k, label in PROTOCOL_CHOICES])
-        self.choice_protocol.SetSelection(0)
-        add_row("Typ příchozího serveru:", self.choice_protocol, "Typ příchozího serveru",
-                "IMAP zachová složky a stav zpráv na serveru. POP3 stahuje jen Doručenou poštu; zprávy "
-                "zůstávají na serveru a mazání i příznaky se týkají jen kopie v EasyMail.")
-        self.txt_imap_host = wx.TextCtrl(self)
-        add_row("Příchozí server:", self.txt_imap_host, "Adresa příchozího serveru IMAP",
-                "Například imap.vasedomena.cz nebo pop3.vasedomena.cz, bez https:// a bez portu.")
-        self.spin_imap_port = wx.SpinCtrl(self, min=1, max=65535, initial=993)
-        add_row("Port příchozího serveru:", self.spin_imap_port, "Port příchozího serveru IMAP",
-                "IMAP: obvykle 993 pro SSL/TLS nebo 143 pro STARTTLS. POP3: 995 pro SSL/TLS nebo 110.")
-        self.choice_imap_tls = wx.Choice(self, choices=[label for _k, label in SECURITY_CHOICES])
-        self.choice_imap_tls.SetSelection(0)
-        add_row("Zabezpečení příchozího serveru:", self.choice_imap_tls, "Zabezpečení příchozího serveru IMAP",
-                "SSL/TLS nebo STARTTLS. Bez šifrování jen pro testování starého serveru v místní síti; "
-                "nedoporučujeme.")
-        self.txt_smtp_host = wx.TextCtrl(self)
-        add_row("Odchozí server SMTP:", self.txt_smtp_host, "Adresa odchozího serveru SMTP",
-                "Například smtp.vasedomena.cz, bez https:// a bez portu.")
-        self.spin_smtp_port = wx.SpinCtrl(self, min=1, max=65535, initial=465)
-        add_row("Port SMTP:", self.spin_smtp_port, "Port odchozího serveru SMTP",
-                "Obvykle 465 pro SSL/TLS nebo 587 pro STARTTLS.")
-        self.choice_smtp_tls = wx.Choice(self, choices=[label for _k, label in SECURITY_CHOICES])
-        self.choice_smtp_tls.SetSelection(0)
-        add_row("Zabezpečení SMTP:", self.choice_smtp_tls, "Zabezpečení odchozího serveru SMTP",
-                "SSL/TLS nebo STARTTLS. Bez šifrování jen pro testování starého serveru v místní síti; "
-                "nedoporučujeme.")
-        self.txt_username = wx.TextCtrl(self)
+        def choice(options):
+            c = wx.Choice(self, choices=[text for _k, text in options])
+            c.SetSelection(0)
+            return c
+
+        _l, self.choice_protocol = add_row(
+            "Typ příchozího serveru:", lambda: choice(PROTOCOL_CHOICES), "Typ příchozího serveru",
+            "IMAP zachová složky a stav zpráv na serveru. POP3 stahuje jen Doručenou poštu; zprávy "
+            "zůstávají na serveru a mazání i příznaky se týkají jen kopie v EasyMail.")
+        self.lbl_imap_host, self.txt_imap_host = add_row(
+            "Adresa příchozího serveru (IMAP):", lambda: wx.TextCtrl(self), "Adresa příchozího serveru IMAP",
+            "Například imap.vasedomena.cz nebo pop3.vasedomena.cz, bez https:// a bez portu.")
+        self.lbl_imap_port, self.spin_imap_port = add_row(
+            "Port příchozího serveru (IMAP):", lambda: wx.SpinCtrl(self, min=1, max=65535, initial=993),
+            "Port příchozího serveru IMAP",
+            "IMAP: obvykle 993 pro SSL/TLS nebo 143 pro STARTTLS. POP3: 995 pro SSL/TLS nebo 110.")
+        self.lbl_imap_tls, self.choice_imap_tls = add_row(
+            "Zabezpečení příchozího serveru (IMAP):", lambda: choice(SECURITY_CHOICES),
+            "Zabezpečení příchozího serveru IMAP",
+            "SSL/TLS nebo STARTTLS. Bez šifrování jen pro testování starého serveru v místní síti; "
+            "nedoporučujeme.")
+        _l, self.txt_smtp_host = add_row(
+            "Adresa odchozího serveru (SMTP):", lambda: wx.TextCtrl(self), "Adresa odchozího serveru SMTP",
+            "Například smtp.vasedomena.cz, bez https:// a bez portu.")
+        _l, self.spin_smtp_port = add_row(
+            "Port odchozího serveru (SMTP):", lambda: wx.SpinCtrl(self, min=1, max=65535, initial=465),
+            "Port odchozího serveru SMTP", "Obvykle 465 pro SSL/TLS nebo 587 pro STARTTLS.")
+        _l, self.choice_smtp_tls = add_row(
+            "Zabezpečení odchozího serveru (SMTP):", lambda: choice(SECURITY_CHOICES),
+            "Zabezpečení odchozího serveru SMTP",
+            "SSL/TLS nebo STARTTLS. Bez šifrování jen pro testování starého serveru v místní síti; "
+            "nedoporučujeme.")
+        _l, self.txt_username = add_row(
+            "Uživatelské jméno (volitelné):", lambda: wx.TextCtrl(self),
+            "Uživatelské jméno pro příchozí i odchozí server",
+            "Vyplňte jen tehdy, když se k serveru nepřihlašujete e-mailovou adresou. "
+            "Prázdné pole znamená přihlášení e-mailovou adresou.")
         self.txt_username.SetHint("Ponechte prázdné, pokud je jménem e-mailová adresa")
-        add_row("Uživatelské jméno (volitelné):", self.txt_username,
-                "Uživatelské jméno pro příchozí i odchozí server",
-                "Vyplňte jen tehdy, když se k serveru nepřihlašujete e-mailovou adresou. "
-                "Prázdné pole znamená přihlášení e-mailovou adresou.")
         self.choice_imap_tls.Bind(wx.EVT_CHOICE, lambda _e: self._on_security_changed("imap"))
         self.choice_protocol.Bind(wx.EVT_CHOICE, lambda _e: self._on_protocol_changed())
         self.choice_smtp_tls.Bind(wx.EVT_CHOICE, lambda _e: self._on_security_changed("smtp"))
@@ -569,9 +580,13 @@ class AddAccountDialog(wx.Dialog):
     def _name_incoming_controls(self) -> None:
         """Accessible names say which protocol the incoming server speaks."""
         proto = self.incoming_protocol().upper()
-        self.txt_imap_host.SetName(f"Adresa příchozího serveru {proto}")
-        self.spin_imap_port.SetName(f"Port příchozího serveru {proto}")
-        self.choice_imap_tls.SetName(f"Zabezpečení příchozího serveru {proto}")
+        for lbl, ctrl, what in ((self.lbl_imap_host, self.txt_imap_host, "Adresa"),
+                                (self.lbl_imap_port, self.spin_imap_port, "Port"),
+                                (self.lbl_imap_tls, self.choice_imap_tls, "Zabezpečení")):
+            # The visible label is what the screen reader reads.
+            lbl.SetLabel(f"{what} příchozího serveru ({proto}):")
+            ctrl.SetName(f"{what} příchozího serveru {proto}")
+        self.Layout()
 
     def _on_protocol_changed(self) -> None:
         """IMAP ⇄ POP3: the port follows when it still had a default."""

@@ -27,7 +27,7 @@ from easymail.ui.account_wizard import (
     strip_secrets,
 )
 from easymail.ui import sounds
-from easymail.ui.columns_dialog import DEFAULT_COLUMNS, MESSAGE_COLUMNS, normalize_columns
+from easymail.ui.columns_dialog import DEFAULT_COLUMNS, MESSAGE_COLUMNS, list_header, normalize_columns
 from easymail.ui.composer_window import (
     MessageComposerWindow,
     extract_email_address,
@@ -550,8 +550,8 @@ class VirtualMessageListCtrl(wx.ListCtrl):
         self.columns = normalize_columns(keys)
         self.DeleteAllColumns()
         for i, key in enumerate(self.columns):
-            label, width = MESSAGE_COLUMNS[key]
-            self.InsertColumn(i, label, width=width)
+            _label, width = MESSAGE_COLUMNS[key]
+            self.InsertColumn(i, list_header(key), width=width)
         self.Refresh()
 
     def OnGetItemText(self, item: int, column: int) -> str:
@@ -938,6 +938,12 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         messages_sizer.Add(search_sizer, 0, wx.EXPAND | wx.ALL, 6)
         self._search_sizer = search_sizer
         self.search_visible = True
+
+        # The list's name for screen readers: MSAA names a list after the text
+        # label created just before it (not after SetName), which used to be
+        # "Hledat ve zprávách:". This label carries the open folder's name.
+        self.lbl_message_list = wx.StaticText(self.panel_messages, label="Doručená pošta")
+        messages_sizer.Add(self.lbl_message_list, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
 
         # Virtual ListCtrl for instant 50,000+ item performance
         self.list_messages = VirtualMessageListCtrl(self.panel_messages)
@@ -2254,6 +2260,14 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             return
         self.on_folder_selected(_TreeSelection(item))
 
+    def set_message_list_name(self, name: str) -> None:
+        """Name of the message list as screen readers say it: the folder
+        chosen in the tree (the label just before the list, see _init_layout)."""
+        name = str(name or "").strip() or "Seznam zpráv"
+        self.lbl_message_list.SetLabel(name.replace("&", "&&"))  # no mnemonic from "&" in a name
+        self.list_messages.SetName(name)
+        self.panel_messages.Layout()
+
     def on_folder_selected(self, event: wx.TreeEvent) -> None:
         item = event.GetItem()
         if not item.IsOk():
@@ -2263,6 +2277,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         role = data.get("role") if isinstance(data, dict) else None
         account_id = data.get("account_id") if isinstance(data, dict) else None
         self.SetStatusText(f"Složka: {folder_name}", 0)
+        self.set_message_list_name(folder_name)
 
         if role in ("inbox", "sent"):
             self.show_folder_view(role, account_id)

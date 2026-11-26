@@ -549,10 +549,10 @@ def test_columns_can_be_chosen_and_ordered_and_are_remembered(win):
     w, core, _ = win
     lst = w.list_messages
     assert [lst.GetColumn(i).GetText() for i in range(lst.GetColumnCount())] == \
-        ["Stav", "Od", "Předmět", "Datum", "Velikost"]
+        ["", "Od", "Předmět", "Datum", "Velikost"], "no \"Stav\" before the state on every row"
     row = _row(w, 3)
     w.set_list_columns(["subject", "sender", "status"])
-    assert [lst.GetColumn(i).GetText() for i in range(lst.GetColumnCount())] == ["Předmět", "Od", "Stav"]
+    assert [lst.GetColumn(i).GetText() for i in range(lst.GetColumnCount())] == ["Předmět", "Od", ""]
     assert lst.OnGetItemText(row, 0) == "S3" and lst.OnGetItemText(row, 2) == "Nepřečteno"
     assert "Sloupce seznamu: Předmět, Od, Stav." in status(w)
     saved = json.loads(core.save_settings.call_args[0][0])
