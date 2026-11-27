@@ -3,7 +3,7 @@
 Normative source: specification §24. A release may be called stable only when
 every item is checked. Current state for 1.0 is marked.
 
-- [ ] Clean build from the documented environment (Windows: done for development; Linux: not yet)
+- [ ] Clean build from the documented environment (Windows: done for development; Linux: scripts and guide in [linux.md](linux.md), first run on real hardware pending; record it with [linux-test-protocol.md](linux-test-protocol.md))
 - [x] Dependencies pinned (Cargo.lock, requirements-dev.lock with hashes) and audited: `scripts\check.ps1 -Audit` (cargo audit, pip-audit); 2026-11-22: no known vulnerabilities; notices: `chrono` and the Linux secret-service crates (`zbus_names`, `zvariant`) are unmaintained
 - [x] Database encryption verified at start (SQLCipher cipher check, FTS5 check)
 - [x] Backup / restore tested (automated: encrypted backup opened and verified)

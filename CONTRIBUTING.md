@@ -32,6 +32,8 @@ scripts\check.ps1                 # rustfmt, clippy -D warnings, cargo test, mat
 scripts\check.ps1 -Integration    # plus the GreenMail integration tests
 ```
 
+On Linux: `scripts/linux-test.sh` (same steps, plus the real Secret Service; see [docs/linux.md](docs/linux.md)).
+
 * Formatting: `cargo fmt --all` (`rustfmt.toml`); Rust lints: workspace
   `[workspace.lints]` in `Cargo.toml`, clippy must pass with `-D warnings`.
 * Python lint: ruff (`[tool.ruff]` in `pyproject.toml`).

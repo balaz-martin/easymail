@@ -1,1 +1,0 @@
-uid = msg_id.parse::<u32>().unwrap_or(0);

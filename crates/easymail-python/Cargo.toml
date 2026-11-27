@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "easymail-python"
 version.workspace = true
 edition.workspace = true
@@ -13,13 +13,16 @@ easymail-core = { path = "../easymail-core" }
 easymail-crypto = { path = "../easymail-crypto" }
 easymail-storage = { path = "../easymail-storage" }
 chrono = { version = "0.4" }
-pyo3 = { version = "0.29.3", features = ["extension-module"] }
+# No `extension-module` feature (deprecated in PyO3 0.29): maturin sets
+# PYO3_BUILD_EXTENSION_MODULE when it builds the module, while `cargo test`
+# links libpython, which the test binaries need on Linux.
+pyo3 = { version = "0.29.3" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 
-# PoznĂˇmka: pro sestavenĂ­ je potĹ™eba nainstalovat maturin a Python 3.12 dev headers.
-# `maturin develop` nebo `maturin build` provede kompilaci rozĹˇĂ­Ĺ™enĂ­.
+# Sestavení: Python 3.12+ s hlavičkami (python3-devel / python3-dev) a maturin;
+# `maturin develop --release` nebo `maturin build` zkompiluje rozšíření.
 
 [dev-dependencies]
 tempfile = "3"

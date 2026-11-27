@@ -395,9 +395,7 @@ fn pop3_uidls(db: &Database, account_id: &str, folder_id: &str) -> serde_json::M
     ) else {
         return out;
     };
-    let rows = stmt.query_map([account_id, folder_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    });
+    let rows = stmt.query_map([account_id, folder_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)));
     if let Ok(rows) = rows {
         for (uidl, uid) in rows.flatten() {
             out.insert(uidl, serde_json::json!(uid));
@@ -409,11 +407,9 @@ fn pop3_uidls(db: &Database, account_id: &str, folder_id: &str) -> serde_json::M
 /// UIDL of a stored POP3 message, by its local id.
 fn stored_pop3_uidl(db: &Database, message_id: &str) -> Option<String> {
     db.connection()
-        .query_row(
-            "SELECT json_extract(envelope, '$.pop3_uidl') FROM messages WHERE id = ?1",
-            [message_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
+        .query_row("SELECT json_extract(envelope, '$.pop3_uidl') FROM messages WHERE id = ?1", [message_id], |r| {
+            r.get::<_, Option<String>>(0)
+        })
         .ok()
         .flatten()
 }
@@ -3621,9 +3617,13 @@ mod sync_persistence_tests {
         let mut b = header(2, easymail_core::pop3::POP3_UIDVALIDITY, "inbox", "INBOX");
         b["pop3_uidl"] = serde_json::json!("uid-b");
         let imap = header(3, easymail_core::pop3::POP3_UIDVALIDITY, "inbox", "INBOX"); // no UIDL
-        persist_sync_batch(&db, acct, &serde_json::json!({
-            "folders": [{"remote_name": "INBOX", "special_use": "\\Inbox"}], "messages": [a, b, imap],
-        }));
+        persist_sync_batch(
+            &db,
+            acct,
+            &serde_json::json!({
+                "folders": [{"remote_name": "INBOX", "special_use": "\\Inbox"}], "messages": [a, b, imap],
+            }),
+        );
         let known = known_sync_state(&db, &[acct.to_string()]);
         assert_eq!(known[acct]["inbox"]["uidls"], serde_json::json!({ "uid-a": 1, "uid-b": 2 }));
         let parsed = imap_folders::parse_known(&serde_json::json!({ "known": known }), acct);

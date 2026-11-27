@@ -505,7 +505,12 @@ mod tests {
 
     #[test]
     fn missing_uids_respect_uidvalidity() {
-        let known = KnownFolder { uidvalidity: 7, uids: [1, 2, 3].into_iter().collect(), refresh: vec![], ..Default::default() };
+        let known = KnownFolder {
+            uidvalidity: 7,
+            uids: [1, 2, 3].into_iter().collect(),
+            refresh: vec![],
+            ..Default::default()
+        };
         assert_eq!(missing_uids(&[1, 2, 3, 4, 5], 7, Some(&known)), vec![5, 4]);
         assert_eq!(missing_uids(&[1, 2], 8, Some(&known)), vec![2, 1], "UIDVALIDITY changed");
         assert_eq!(missing_uids(&[3, 1], 7, None), vec![3, 1]);

@@ -203,7 +203,12 @@ pub fn connect_and_login(
 ) -> Result<Pop3Session, CoreError> {
     let slot = MailboxSlot::acquire(format!("{}:{port}:{}", host.to_ascii_lowercase(), user.to_ascii_lowercase()))?;
     let mut session = match open_session(host, port, security, user, auth) {
-        Err(e) if matches!(e.message_key.as_str(), "pop3.mailbox_in_use" | "pop3.connection_closed" | "pop3.greeting_failed") => {
+        Err(e)
+            if matches!(
+                e.message_key.as_str(),
+                "pop3.mailbox_in_use" | "pop3.connection_closed" | "pop3.greeting_failed"
+            ) =>
+        {
             std::thread::sleep(Duration::from_secs(3));
             open_session(host, port, security, user, auth)?
         }
@@ -386,7 +391,10 @@ pub(crate) mod tests {
 
     /// A small POP3 server over plain TCP: USER/PASS, UIDL, LIST, TOP, RETR,
     /// STLS (refused), QUIT. Records every command it received.
-    pub(crate) fn fake_pop3(messages: Vec<(&'static str, &'static str)>, password: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
+    pub(crate) fn fake_pop3(
+        messages: Vec<(&'static str, &'static str)>,
+        password: &'static str,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -407,7 +415,9 @@ pub(crate) mod tests {
                     rec.lock().unwrap().push(cmd.clone());
                     let mut words = cmd.split_whitespace();
                     let verb = words.next().unwrap_or("").to_ascii_uppercase();
-                    let arg = |w: Option<&str>| w.and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=messages.len()).contains(n));
+                    let arg = |w: Option<&str>| {
+                        w.and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=messages.len()).contains(n))
+                    };
                     let reply = match verb.as_str() {
                         "USER" => "+OK\r\n".to_string(),
                         "PASS" if words.next() == Some(password) => {
@@ -434,7 +444,11 @@ pub(crate) mod tests {
                         "TOP" | "RETR" => match arg(words.next()) {
                             Some(n) => {
                                 let msg = messages[n - 1].1;
-                                let part = if verb == "TOP" { msg.split("\r\n\r\n").next().unwrap().to_string() + "\r\n" } else { msg.to_string() };
+                                let part = if verb == "TOP" {
+                                    msg.split("\r\n\r\n").next().unwrap().to_string() + "\r\n"
+                                } else {
+                                    msg.to_string()
+                                };
                                 let stuffed: String = part
                                     .split_inclusive("\r\n")
                                     .map(|l| if l.starts_with('.') { format!(".{l}") } else { l.to_string() })

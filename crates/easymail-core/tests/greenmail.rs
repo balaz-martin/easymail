@@ -1148,10 +1148,8 @@ fn pop3s_downloads_new_mail_opens_bodies_and_keeps_mail_on_the_server() {
     assert!(evt.payload["text_body"].as_str().unwrap().contains(&subject));
 
     // The next sync with the stored UIDLs downloads nothing again.
-    let uidls: serde_json::Map<String, serde_json::Value> = headers
-        .iter()
-        .map(|h| (h["pop3_uidl"].as_str().unwrap().to_string(), h["uid"].clone()))
-        .collect();
+    let uidls: serde_json::Map<String, serde_json::Value> =
+        headers.iter().map(|h| (h["pop3_uidl"].as_str().unwrap().to_string(), h["uid"].clone())).collect();
     let uids: Vec<serde_json::Value> = headers.iter().map(|h| h["uid"].clone()).collect();
     core.execute(CommandDto::with_params(
         "sync.account",
@@ -1255,7 +1253,8 @@ fn pop3_stls_is_used_and_a_refusal_never_sends_credentials() {
         .expect("POP3 over STLS with a validated certificate");
 
     let (port_refused, seen) = pop3_stls_front(true);
-    let err = easymail_core::pop3::test_login(HOST, port_refused, MailSecurity::StartTls, JAN.0, &password).unwrap_err();
+    let err =
+        easymail_core::pop3::test_login(HOST, port_refused, MailSecurity::StartTls, JAN.0, &password).unwrap_err();
     assert_eq!(err.message_key, "pop3.stls_unsupported");
     let after = String::from_utf8_lossy(&seen.recv_timeout(Duration::from_secs(10)).unwrap()).to_string();
     assert!(!after.to_ascii_uppercase().contains("USER") && !after.contains(JAN.1), "sent after refusal: {after:?}");

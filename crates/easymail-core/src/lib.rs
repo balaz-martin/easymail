@@ -33,9 +33,9 @@ pub mod logging;
 pub mod mime;
 pub mod net;
 pub mod oauth;
-pub mod pop3;
 pub mod outbox;
 pub mod outbox_service;
+pub mod pop3;
 pub mod rules;
 pub mod smtp;
 pub mod transfer;
@@ -1279,7 +1279,13 @@ fn parse_fetch_line(line: &str) -> (Option<u32>, Option<u32>, Option<Vec<String>
 
 /// Build a header record from the raw header block (RFC 5322, folded lines
 /// unfolded and RFC 2047 decoded by the parser). Malformed input gives defaults.
-pub(crate) fn header_from_block(uid: u32, uidvalidity: u32, size: u32, flags: Vec<String>, block: &[u8]) -> FetchedHeader {
+pub(crate) fn header_from_block(
+    uid: u32,
+    uidvalidity: u32,
+    size: u32,
+    flags: Vec<String>,
+    block: &[u8],
+) -> FetchedHeader {
     // The literal ends with the closing ")" of the FETCH response.
     let trimmed: &[u8] = {
         let mut end = block.len();
@@ -1357,11 +1363,7 @@ pub fn bodystructure_has_attachments(bodystructure: &str) -> bool {
 /// Attachment state of the given messages from `UID FETCH (BODYSTRUCTURE)`:
 /// `uid → has attachments`. A failed or unreadable answer gives no entries,
 /// so nothing is claimed about those messages.
-fn fetch_attachment_flags(
-    stream: &mut net::MailConn,
-    uids: &[u32],
-    tag_seq: usize,
-) -> HashMap<u32, bool> {
+fn fetch_attachment_flags(stream: &mut net::MailConn, uids: &[u32], tag_seq: usize) -> HashMap<u32, bool> {
     let mut out = HashMap::new();
     if uids.is_empty() {
         return out;
@@ -1408,11 +1410,7 @@ fn fetch_attachment_flags(
 
 /// `UID SEARCH <criteria>` in the selected folder. `None` unless the server
 /// finished with OK, so an interrupted answer is never taken as complete.
-fn search_uids(
-    stream: &mut net::MailConn,
-    tag: &str,
-    criteria: &str,
-) -> Result<Option<Vec<u32>>, CoreError> {
+fn search_uids(stream: &mut net::MailConn, tag: &str, criteria: &str) -> Result<Option<Vec<u32>>, CoreError> {
     let search_cmd = format!("{tag} UID SEARCH {criteria}\r\n");
     stream
         .get_mut()
@@ -1940,10 +1938,7 @@ pub fn update_imap_message_flag(
     Ok(())
 }
 
-fn read_imap_literal_data(
-    stream: &mut net::MailConn,
-    literal_len: usize,
-) -> std::io::Result<Vec<u8>> {
+fn read_imap_literal_data(stream: &mut net::MailConn, literal_len: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; literal_len];
     stream.read_exact(&mut buf)?;
     Ok(buf)
@@ -5088,7 +5083,13 @@ mod tests {
     fn smtp_plaintext_authenticates_without_starttls() {
         let (port, received) = fake_plain_server(
             "220 old ESMTP\r\n",
-            vec!["250-old\r\n250 AUTH LOGIN PLAIN\r\n", "334 VXNlcm5hbWU6\r\n", "334 UGFzc3dvcmQ6\r\n", "235 ok\r\n", "221 bye\r\n"],
+            vec![
+                "250-old\r\n250 AUTH LOGIN PLAIN\r\n",
+                "334 VXNlcm5hbWU6\r\n",
+                "334 UGFzc3dvcmQ6\r\n",
+                "235 ok\r\n",
+                "221 bye\r\n",
+            ],
         );
         test_smtp_login("127.0.0.1", port, MailSecurity::Plaintext, "jan@firma.cz", &secret()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -5116,7 +5117,10 @@ mod tests {
         ))
         .unwrap();
         let evt = wait_for_event(&core, "account.test_failed", 5000).expect("test result");
-        assert_eq!((evt.payload["stage"].as_str(), evt.payload["message_key"].as_str()), (Some("pop3"), Some("pop3.auth_rejected")));
+        assert_eq!(
+            (evt.payload["stage"].as_str(), evt.payload["message_key"].as_str()),
+            (Some("pop3"), Some("pop3.auth_rejected"))
+        );
 
         core.execute(CommandDto::with_params(
             "account.create",
@@ -5148,15 +5152,18 @@ mod tests {
 
         // Flags and deleting are local only; moving needs server folders.
         let before = log.lock().unwrap().len();
-        core.execute(CommandDto::with_params("message.set_read", serde_json::json!({ "message_id": id, "is_read": true })))
-            .unwrap();
+        core.execute(CommandDto::with_params(
+            "message.set_read",
+            serde_json::json!({ "message_id": id, "is_read": true }),
+        ))
+        .unwrap();
         wait_for_event(&core, "message.flags_changed", 3000).expect("local flag");
         assert!(core.set_remote_flag(&id, "\\Flagged", true).is_ok());
-        assert!(matches!(core.apply_remote_message_op(&id, &RemoteMessageOp::Permanent), Ok(imap_ops::RemoteOutcome::Done)));
-        let err = core
-            .apply_remote_message_op(&id, &RemoteMessageOp::Move { target: "Archiv".into() })
-            .err()
-            .unwrap();
+        assert!(matches!(
+            core.apply_remote_message_op(&id, &RemoteMessageOp::Permanent),
+            Ok(imap_ops::RemoteOutcome::Done)
+        ));
+        let err = core.apply_remote_message_op(&id, &RemoteMessageOp::Move { target: "Archiv".into() }).err().unwrap();
         assert_eq!(err.message_key, "pop3.no_server_folders");
         assert!(!core.start_idle(acct).unwrap(), "no IDLE for POP3");
         std::thread::sleep(std::time::Duration::from_millis(150));
@@ -5176,7 +5183,8 @@ mod tests {
         assert!(!sent.contains("AUTH") && !sent.contains("VGFqbmU"), "{sent}");
 
         // Only HELO (RFC 821): accepted for an unencrypted connection.
-        let (port, received) = fake_plain_server("220 ancient\r\n", vec!["502 no EHLO\r\n", "250 hi\r\n", "221 bye\r\n"]);
+        let (port, received) =
+            fake_plain_server("220 ancient\r\n", vec!["502 no EHLO\r\n", "250 hi\r\n", "221 bye\r\n"]);
         test_smtp_login("127.0.0.1", port, MailSecurity::Plaintext, "jan@firma.cz", &secret()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(received.lock().unwrap().contains("HELO localhost"));

@@ -20,8 +20,11 @@ The normative specification is
 
 ## Features
 
-* **IMAP and SMTP over TLS only** (implicit TLS or STARTTLS, certificates always
-  validated); passwords or app passwords from the OS credential store, OAuth 2
+* **IMAP, POP3 and SMTP over TLS** (implicit TLS or STARTTLS, certificates always
+  validated, no downgrade); POP3 keeps messages on the server. Unencrypted
+  connections exist only for testing and only after an explicit warning
+  ([ADR 0011](docs/decisions/0011-pop3-and-unencrypted-test-connections.md)).
+  Passwords or app passwords from the OS credential store, OAuth 2
   (PKCE, system browser) for Gmail and Microsoft 365 (needs a registered client
   ID, not configured yet).
 * **Encrypted local storage:** SQLCipher database with full-text search (FTS5);
@@ -43,7 +46,9 @@ The normative specification is
   Sloupce); compact rows for Braille displays; single-letter shortcuts are off by
   default and every shortcut can be changed.
 
-## Installation (Windows)
+## Installation
+
+### Windows
 
 Download `EasyMail-1.0-setup.exe` from the
 [releases](https://github.com/balaz-martin/easymail/releases) once published, or
@@ -51,12 +56,31 @@ build it yourself (below). The installer is a standard Inno Setup wizard in
 Czech, installs per user without administrator rights and shows the licence
 before installing.
 
+### Linux (Fedora 43, Ubuntu 26.04 / 24.04)
+
+There is no RPM, DEB or Flatpak package yet; EasyMail runs from the source
+tree. Full guide in Czech, including troubleshooting and removal:
+**[docs/linux.md](docs/linux.md)**. Manual test checklist for real hardware:
+[docs/linux-test-protocol.md](docs/linux-test-protocol.md).
+
+```bash
+git clone https://github.com/balaz-martin/easymail.git
+cd easymail
+scripts/linux-setup.sh                         # system packages (sudo), Rust, .venv-linux, build
+scripts/linux-run.sh --check                   # environment check (Secret Service, wxPython, Orca, ...)
+scripts/linux-test.sh                          # all automated tests
+scripts/linux-run.sh --data ~/.easymail-test   # start with a separate data directory
+```
+
+Needs a desktop session with a Secret Service (GNOME Keyring or KWallet);
+EasyMail does not start without it and never stores secrets in files.
+
 ## Supported platforms
 
 | Platform | Status |
 |---|---|
 | Windows 11 x64 | Development platform; tests run here. |
-| Ubuntu 24.04 LTS x86-64, current Fedora x86-64 | Targeted; not yet built or tested. |
+| Fedora 43 x86-64, Ubuntu 26.04 LTS / 24.04 LTS x86-64 | Setup, run and test scripts ready ([docs/linux.md](docs/linux.md)); not yet built or tested on real hardware. Ubuntu 24.04 is the reference distribution of the specification. |
 
 ## Architecture in one paragraph
 
@@ -67,7 +91,9 @@ cryptography. All local data lives in a SQLCipher-encrypted database whose
 random key is kept in the OS credential store. Details:
 [docs/architecture.md](docs/architecture.md).
 
-## Build and run (development)
+## Build and run (development, Windows)
+
+On Linux use the scripts above ([docs/linux.md](docs/linux.md)).
 
 Prerequisites: Rust 1.85+ (edition 2024; developed with 1.99), Python **3.12**
 (the tested version; PyO3 0.29), a C toolchain (SQLCipher and OpenSSL are compiled from source).
@@ -102,7 +128,7 @@ scripts\build-installer.ps1          # target\installer\EasyMail-1.0-setup.exe
 ## Where data is stored
 
 * Windows: `%LOCALAPPDATA%\EasyMail` (database `easymail.db`, encrypted backups in `backups\`).
-* Linux: `~/.easymail`.
+* Linux: `~/.easymail` (database, `backups/`).
 * Logs: `logs\easymail.log` in the same directory, rotated at 1 MiB, at most
   5 older files. They contain event types, states, error codes and shortened
   account names, never passwords, tokens, subjects, bodies or addresses.
@@ -119,6 +145,7 @@ Security problems are reported privately, never in a public issue: see
 
 ## Documents
 
+* [Linux: installation, running, testing](docs/linux.md) and [test protocol](docs/linux-test-protocol.md)
 * [Product requirements and status](docs/product-requirements.md)
 * [Architecture](docs/architecture.md)
 * [Threat model](docs/threat-model.md)
