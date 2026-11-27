@@ -10,7 +10,8 @@
 #   * a throwaway test CA and a "localhost" server certificate (openssl).
 # The test CA is trusted only by builds with the `integration-tests` feature.
 #
-# Ports (127.0.0.1): IMAPS 3993, SMTPS 3465, API 8080.
+# Ports (127.0.0.1): IMAPS 3993, SMTPS 3465, POP3S 3995, API 8080; unencrypted POP3 3110,
+# IMAP 3143 and SMTP 3025 (only for the tests of ADR 0011).
 # Test users: jan@example.test / heslo-jan, eva@example.test / heslo-eva.
 #
 #   scripts/integration-server.sh          # prepare + start

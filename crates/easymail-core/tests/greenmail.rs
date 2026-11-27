@@ -1,4 +1,5 @@
-//! Integration tests against a controlled IMAP/SMTP server over TLS (§18.2).
+//! Integration tests against a controlled IMAP/POP3/SMTP server over TLS
+//! (§18.2), and without TLS for the owner-approved test mode (ADR 0011).
 //!
 //! Built only with `--features integration-tests` and run against a local
 //! GreenMail (`scripts/integration-server.ps1` or `docker compose -f
@@ -1067,5 +1068,243 @@ Content-Transfer-Encoding: base64\r\n\r\n/9j/\r\n--M--\r\n--A--\r\n";
     }
     assert_eq!(found.get(&with_photo), Some(&serde_json::json!(true)), "photo nested under multipart/alternative");
     assert_eq!(found.get(&plain), Some(&serde_json::json!(false)));
+    core.shutdown(2000).unwrap();
+}
+
+// ---------------------------------------------------------------- POP3 and unencrypted connections (ADR 0011)
+
+fn pop3s_port() -> u16 {
+    port("EASYMAIL_IT_POP3S_PORT", 3995)
+}
+fn pop3_port() -> u16 {
+    port("EASYMAIL_IT_POP3_PORT", 3110)
+}
+fn imap_plain_port() -> u16 {
+    port("EASYMAIL_IT_IMAP_PORT", 3143)
+}
+fn smtp_plain_port() -> u16 {
+    port("EASYMAIL_IT_SMTP_PORT", 3025)
+}
+
+/// Collect `account.created` / `folder.synced` headers of one request until
+/// the last batch (`has_more: false`) or a failure / `sync.completed`.
+fn headers_until_done(core: &EasyMailCore, ms: u64) -> (Vec<serde_json::Value>, Option<easymail_core::EventEnvelope>) {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    let mut headers = Vec::new();
+    while Instant::now() < deadline {
+        for evt in core.poll_events(50, 50) {
+            match evt.event_type.as_str() {
+                "account.created" | "folder.synced" => {
+                    headers.extend(evt.payload["messages"].as_array().cloned().unwrap_or_default());
+                    if evt.payload["has_more"] != serde_json::json!(true) {
+                        return (headers, Some(evt));
+                    }
+                }
+                "account.create_failed" | "folder.sync_failed" | "sync.completed" => return (headers, Some(evt)),
+                _ => {}
+            }
+        }
+    }
+    (headers, None)
+}
+
+fn deliver_to_inbox(user: (&str, &str), subject: &str) {
+    let mut raw = Raw::login(user);
+    raw.append("INBOX", &message(subject, &format!("{}@x", unique("p"))), "");
+}
+
+#[test]
+fn pop3s_downloads_new_mail_opens_bodies_and_keeps_mail_on_the_server() {
+    let subject = unique("IT-POP3S");
+    deliver_to_inbox(JAN, &subject);
+    let mut core = new_core(None);
+    let acct = "acc:pop3s-jan@example.test";
+    core.execute(CommandDto::with_params(
+        "account.create",
+        serde_json::json!({
+            "id": acct, "email_address": JAN.0, "username": JAN.0, "password": JAN.1, "provider": "custom",
+            "incoming_protocol": "pop3", "imap_host": HOST, "imap_port": pop3s_port(), "imap_tls": "ssl_tls",
+            "smtp_host": HOST, "smtp_port": smtps_port(), "smtp_tls": "ssl_tls",
+        }),
+    ))
+    .unwrap();
+    let (headers, last) = headers_until_done(&core, 30_000);
+    let last = last.expect("sync result");
+    assert_ne!(last.event_type, "account.create_failed", "{:?}", last.payload);
+    let ours = headers.iter().find(|h| h["subject"] == subject.as_str()).expect("the new message was downloaded");
+    let uid = ours["uid"].as_u64().unwrap() as u32;
+    let uidl = ours["pop3_uidl"].as_str().unwrap().to_string();
+    assert!(!uidl.is_empty() && ours["uidvalidity"] == 1);
+
+    // The body by its UIDL.
+    let id = message_id(acct, easymail_core::imap_folders::ROLE_INBOX, "INBOX", uid);
+    core.execute(CommandDto::with_params(
+        "message.get_body",
+        serde_json::json!({ "message_id": id, "account_id": acct, "uid": uid, "folder": "INBOX", "pop3_uidl": uidl }),
+    ))
+    .unwrap();
+    let evt = wait_for(&core, |t| t == "message.body_loaded" || t == "message.body_failed", 20_000).expect("body");
+    assert_eq!(evt.event_type, "message.body_loaded", "{:?}", evt.payload);
+    assert!(evt.payload["text_body"].as_str().unwrap().contains(&subject));
+
+    // The next sync with the stored UIDLs downloads nothing again.
+    let uidls: serde_json::Map<String, serde_json::Value> = headers
+        .iter()
+        .map(|h| (h["pop3_uidl"].as_str().unwrap().to_string(), h["uid"].clone()))
+        .collect();
+    let uids: Vec<serde_json::Value> = headers.iter().map(|h| h["uid"].clone()).collect();
+    core.execute(CommandDto::with_params(
+        "sync.account",
+        serde_json::json!({ "account_id": acct,
+                            "known": { acct: { "inbox": { "uidvalidity": 1, "uids": uids, "uidls": uidls } } } }),
+    ))
+    .unwrap();
+    let (again, last) = headers_until_done(&core, 30_000);
+    assert_ne!(last.map(|e| e.event_type), Some("folder.sync_failed".to_string()));
+    assert!(!again.iter().any(|h| h["subject"] == subject.as_str()), "already stored: not downloaded again");
+
+    // Deleting is local only: the message stays on the server.
+    assert!(core.apply_remote_message_op(&id, &RemoteMessageOp::Permanent).is_ok());
+    let mut raw = Raw::login(JAN);
+    assert_eq!(raw.search("INBOX", &format!("SUBJECT \"{subject}\"")).len(), 1, "never deleted on the server");
+    core.shutdown(2000).unwrap();
+}
+
+#[test]
+fn pop3_without_encryption_needs_the_confirmation_and_then_works_with_smtp() {
+    let subject = unique("IT-POP3-plain");
+    deliver_to_inbox(EVA, &subject);
+    let mut core = new_core(None);
+    let mut params = serde_json::json!({
+        "email_address": EVA.0, "username": EVA.0, "password": EVA.1, "incoming_protocol": "pop3",
+        "imap_host": HOST, "imap_port": pop3_port(), "imap_tls": "plaintext",
+        "smtp_host": HOST, "smtp_port": smtp_plain_port(), "smtp_tls": "plaintext",
+    });
+    core.execute(CommandDto::with_params("account.test", params.clone())).unwrap();
+    let evt = wait_for(&core, |t| t.starts_with("account.test_"), 10_000).expect("test result");
+    assert_eq!(evt.payload["message_key"], "account.plaintext_not_confirmed", "nothing without the confirmation");
+
+    params["allow_plaintext"] = serde_json::json!(true);
+    core.execute(CommandDto::with_params("account.test", params.clone())).unwrap();
+    let evt = wait_for(&core, |t| t.starts_with("account.test_"), 20_000).expect("test result");
+    assert_eq!(evt.event_type, "account.test_ok", "POP3 and SMTP without TLS: {:?}", evt.payload);
+
+    params["id"] = serde_json::json!("acc:pop3-eva@example.test");
+    core.execute(CommandDto::with_params("account.create", params)).unwrap();
+    let (headers, last) = headers_until_done(&core, 30_000);
+    assert_ne!(last.expect("sync").event_type, "account.create_failed");
+    assert!(headers.iter().any(|h| h["subject"] == subject.as_str()));
+    core.shutdown(2000).unwrap();
+}
+
+/// POP3 front end for GreenMail POP3S: offers STLS (RFC 2595) on a plain
+/// connection, or refuses it (`refuse`), and then relays to the server.
+/// The receiver gets, after a refusal, what the client sent afterwards.
+fn pop3_stls_front(refuse: bool) -> (u16, Receiver<Vec<u8>>) {
+    let acceptor = acceptor();
+    let (listener, port) = listen();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for mut tcp in listener.incoming().flatten() {
+            send_all(&mut tcp, b"+OK test front ready\r\n");
+            let Some(line) = line_from(&mut BufReader::new(&tcp)) else { continue };
+            if refuse {
+                send_all(&mut tcp, b"-ERR STLS not available\r\n");
+                let _ = tx.send(drain(&mut tcp));
+                continue;
+            }
+            assert!(line.trim().eq_ignore_ascii_case("STLS"), "{line}");
+            send_all(&mut tcp, b"+OK Begin TLS negotiation\r\n");
+            let Ok(client) = acceptor.accept(tcp) else { continue };
+            let mut client = BufReader::new(client);
+            let mut server = gm_tls(pop3s_port());
+            let _greeting = line_from(&mut server);
+            while let Some(cmd) = line_from(&mut client) {
+                send_all(server.get_mut(), cmd.as_bytes());
+                let Some(reply) = line_from(&mut server) else { break };
+                send_all(client.get_mut(), reply.as_bytes());
+                let words = cmd.split_whitespace().count();
+                let verb = cmd.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+                let multiline = match verb.as_str() {
+                    "UIDL" | "LIST" | "CAPA" => words == 1,
+                    "TOP" | "RETR" => true,
+                    _ => false,
+                };
+                if reply.starts_with("+OK") && multiline {
+                    while let Some(data) = line_from(&mut server) {
+                        send_all(client.get_mut(), data.as_bytes());
+                        if data == ".\r\n" {
+                            break;
+                        }
+                    }
+                }
+                if verb == "QUIT" {
+                    break;
+                }
+            }
+        }
+    });
+    (port, rx)
+}
+
+#[test]
+fn pop3_stls_is_used_and_a_refusal_never_sends_credentials() {
+    let password = MailAuth::Password(JAN.1.into());
+    let (port_ok, _) = pop3_stls_front(false);
+    easymail_core::pop3::test_login(HOST, port_ok, MailSecurity::StartTls, JAN.0, &password)
+        .expect("POP3 over STLS with a validated certificate");
+
+    let (port_refused, seen) = pop3_stls_front(true);
+    let err = easymail_core::pop3::test_login(HOST, port_refused, MailSecurity::StartTls, JAN.0, &password).unwrap_err();
+    assert_eq!(err.message_key, "pop3.stls_unsupported");
+    let after = String::from_utf8_lossy(&seen.recv_timeout(Duration::from_secs(10)).unwrap()).to_string();
+    assert!(!after.to_ascii_uppercase().contains("USER") && !after.contains(JAN.1), "sent after refusal: {after:?}");
+
+    // POP3S checks the host name like IMAPS.
+    let err = easymail_core::pop3::test_login("127.0.0.1", pop3s_port(), MailSecurity::ImplicitTls, JAN.0, &password)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::TlsValidationFailed.as_str());
+}
+
+#[test]
+fn imap_and_smtp_without_encryption_change_flags_and_send_mail() {
+    let mut core = new_core(None);
+    let acct = "acc:jan@example.test";
+    core.execute(CommandDto::with_params(
+        "account.create",
+        serde_json::json!({
+            "id": acct, "email_address": JAN.0, "username": JAN.0, "password": JAN.1, "register_only": true,
+            "imap_host": HOST, "imap_port": imap_plain_port(), "imap_tls": "plaintext",
+            "smtp_host": HOST, "smtp_port": smtp_plain_port(), "smtp_tls": "plaintext",
+            "known_folders": { "sent": "Sent" },
+        }),
+    ))
+    .unwrap();
+    wait_for(&core, |t| t == "account.registered", 5000).expect("a stored account carries its confirmation");
+
+    let mut raw = Raw::login(JAN);
+    let folder = unique("IT-Plain");
+    raw.create(&folder);
+    let uid = raw.append(&folder, &message("Bez šifrování", &format!("{}@x", unique("n"))), "");
+    core.set_remote_flag(&folder_msg(acct, &folder, uid), "\\Flagged", true).unwrap();
+    assert!(raw.flags(&folder, uid).contains("\\Flagged"), "changed over unencrypted IMAP");
+
+    let subject = unique("IT-Plain-Odeslani");
+    core.execute(CommandDto::with_params(
+        "outbox.enqueue",
+        serde_json::json!({ "account_id": acct, "to": [EVA.0], "cc": [], "bcc": [],
+                            "subject": subject, "body": "Bez šifrování", "send_delay_seconds": 0 }),
+    ))
+    .unwrap();
+    let evt = wait_for(&core, |t| t == "outbox.sent" || t == "outbox.failed" || t == "outbox.delivery_unknown", 30_000)
+        .expect("outbox result");
+    assert_eq!(evt.event_type, "outbox.sent", "{:?}", evt.payload);
+    let mut eva = Raw::login(EVA);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut hits = Vec::new();
+    while hits.is_empty() && Instant::now() < deadline {
+        hits = eva.search("INBOX", &format!("SUBJECT \"{subject}\""));
+    }
+    assert_eq!(hits.len(), 1, "sent over unencrypted SMTP");
     core.shutdown(2000).unwrap();
 }

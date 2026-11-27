@@ -11,8 +11,10 @@
   The test CA is trusted only by builds with the `integration-tests` feature.
   The certificates and keys are test material; never use them anywhere else.
 
-  Ports (all on 127.0.0.1): IMAPS 3993, SMTPS 3465, API 8080. GreenMail has
-  no STARTTLS; the tests put their own STARTTLS front end before it.
+  Ports (all on 127.0.0.1): IMAPS 3993, SMTPS 3465, POP3S 3995, API 8080;
+  unencrypted POP3 3110, IMAP 3143 and SMTP 3025 (only for the tests of
+  ADR 0011). GreenMail has no STARTTLS / STLS; the tests put their own front
+  end before it.
   Test users: jan@example.test / heslo-jan, eva@example.test / heslo-eva.
 
 .EXAMPLE
