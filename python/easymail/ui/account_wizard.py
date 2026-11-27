@@ -200,6 +200,20 @@ TEST_FAILURE_MESSAGES = {
     "smtp.starttls_unsupported": "Odchozí server nepodporuje STARTTLS. Zvolte SSL/TLS (obvykle port 465).",
     "smtp.starttls_failed": "Odchozí server nedokázal zahájit STARTTLS. Zvolte SSL/TLS (obvykle port 465).",
     "smtp.auth_rejected": "Odchozí server odmítl e-mailovou adresu nebo heslo.",
+    "smtp.ehlo_rejected": "Odchozí server odmítl úvodní příkaz (EHLO). Zkontrolujte port a typ zabezpečení.",
+    "smtp.command_failed": "Spojení s odchozím serverem se přerušilo. Zkontrolujte port a typ zabezpečení.",
+    "pop3.read_failed": "Server POP3 přestal odpovídat. Zkontrolujte port a typ zabezpečení.",
+    "pop3.connection_closed": (
+        "Server POP3 ukončil spojení. Bývá to tím, že je schránka právě otevřená v jiném programu "
+        "(POP3 dovoluje jen jedno připojení najednou), jinak zkontrolujte port a typ zabezpečení."
+    ),
+    "pop3.mailbox_in_use": (
+        "Schránka POP3 je právě otevřená v jiném programu nebo zařízení (POP3 dovoluje jen jedno připojení "
+        "najednou). EasyMail to zkusí znovu při příští synchronizaci."
+    ),
+    "pop3.list_failed": "Server POP3 nevrátil seznam zpráv.",
+    "pop3.message_too_large": "Zpráva na serveru POP3 je větší než 50 MB a nestáhne se.",
+    "imap.tls_init_failed": "Šifrování se nepodařilo připravit.",
     "smtp.greeting_failed": "Odchozí server neodpověděl jako server SMTP. Zkontrolujte port.",
     "smtp.server_not_ready": "Odchozí server neodpověděl jako server SMTP. Zkontrolujte port.",
     "pop3.connect_failed": "Nelze se připojit k příchozímu serveru POP3. Zkontrolujte jeho adresu a port.",
@@ -227,13 +241,16 @@ def describe_test_failure(payload: Dict[str, Any]) -> str:
     stage = str(payload.get("stage") or "")
     if key in TEST_FAILURE_MESSAGES:
         return TEST_FAILURE_MESSAGES[key]
+    # Unknown cause: say which server and give the code, so it can be looked up.
+    code = str(payload.get("code") or "")
+    detail = f" (kód chyby: {key or code})" if (key or code) else ""
     if stage == "imap":
-        return "Test příchozího serveru (IMAP) selhal. Zkontrolujte nastavení."
+        return f"Test příchozího serveru (IMAP) selhal. Zkontrolujte nastavení.{detail}"
     if stage == "pop3":
-        return "Test příchozího serveru (POP3) selhal. Zkontrolujte nastavení."
+        return f"Test příchozího serveru (POP3) selhal. Zkontrolujte nastavení.{detail}"
     if stage == "smtp":
-        return "Test odchozího serveru (SMTP) selhal. Zkontrolujte nastavení."
-    return "Test spojení se nezdařil."
+        return f"Test odchozího serveru (SMTP) selhal. Zkontrolujte nastavení.{detail}"
+    return f"Test spojení se nezdařil.{detail}"
 
 
 def deterministic_account_id(email: str) -> str:
@@ -726,7 +743,11 @@ class AddAccountDialog(wx.Dialog):
         if event_type == "command.cancelled":
             self.lbl_status.SetLabel("Test spojení byl zrušen. Účet nebyl uložen.")
             return
-        self.lbl_status.SetLabel("Chyba: " + describe_test_failure(payload) + " Účet nebyl uložen.")
+        text = describe_test_failure(payload) + " Účet nebyl uložen."
+        self.lbl_status.SetLabel("Chyba: " + text)
+        # A changed label is not announced by screen readers: the failure is
+        # said in a dialog, then focus returns to the form.
+        wx.MessageBox(text, "Test spojení se nezdařil", wx.OK | wx.ICON_ERROR, self)
         self.btn_ok.SetFocus()
 
     def _on_email_changed(self, _event: wx.CommandEvent) -> None:

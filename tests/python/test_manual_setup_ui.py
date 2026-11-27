@@ -232,14 +232,19 @@ def test_account_saved_only_after_successful_test(wizard):
     assert dlg.txt_pwd.GetValue() == ""
 
 
-def test_failed_test_explains_stage_and_keeps_dialog_open(wizard):
+def test_failed_test_explains_stage_and_keeps_dialog_open(wizard, monkeypatch):
+    import easymail.ui.account_wizard as aw
+
     dlg, core = wizard
+    boxes = []
+    monkeypatch.setattr(aw.wx, "MessageBox", lambda text, *a, **k: boxes.append(text))
     _fill_manual(dlg)
     dlg._on_submit(None)
     dlg.router.listeners["test-1"]("account.test_failed",
                                    {"stage": "imap", "message_key": "imap.starttls_unsupported"})
     assert dlg.ended == [] and dlg.account_data is None
     assert "nepodporuje STARTTLS" in dlg.lbl_status.GetLabel()
+    assert len(boxes) == 1 and "nepodporuje STARTTLS" in boxes[0], "a screen reader hears the failure"
     assert dlg.btn_ok.IsEnabled()
     assert "test-1" not in dlg.router.listeners
 

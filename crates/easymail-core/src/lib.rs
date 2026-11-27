@@ -5167,6 +5167,27 @@ mod tests {
     }
 
     #[test]
+    fn smtp_server_without_auth_is_used_without_sending_the_password() {
+        let (port, received) =
+            fake_plain_server("220 old relay\r\n", vec!["250-old\r\n250 SIZE 10000000\r\n", "221 bye\r\n"]);
+        test_smtp_login("127.0.0.1", port, MailSecurity::Plaintext, "jan@firma.cz", &secret()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let sent = received.lock().unwrap().clone();
+        assert!(!sent.contains("AUTH") && !sent.contains("VGFqbmU"), "{sent}");
+
+        // Only HELO (RFC 821): accepted for an unencrypted connection.
+        let (port, received) = fake_plain_server("220 ancient\r\n", vec!["502 no EHLO\r\n", "250 hi\r\n", "221 bye\r\n"]);
+        test_smtp_login("127.0.0.1", port, MailSecurity::Plaintext, "jan@firma.cz", &secret()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(received.lock().unwrap().contains("HELO localhost"));
+
+        // ...but never instead of STARTTLS.
+        let (port, _received) = fake_plain_server("220 ancient\r\n", vec!["502 no EHLO\r\n", "250 hi\r\n"]);
+        let err = test_smtp_login("127.0.0.1", port, MailSecurity::StartTls, "jan@firma.cz", &secret()).unwrap_err();
+        assert_eq!(err.message_key, "smtp.ehlo_rejected");
+    }
+
+    #[test]
     fn plaintext_needs_confirmation_and_never_applies_to_oauth() {
         let plain = [MailSecurity::Plaintext, MailSecurity::ImplicitTls];
         let none = serde_json::json!({});

@@ -157,13 +157,21 @@ def test_found_sent_folder_is_named(win):
     assert "synchronizována" in w._sent_folder_explanation("acc:jiny@x.cz")
 
 
-def test_failed_sync_is_reported_not_swallowed(win):
+def test_failed_sync_is_reported_not_swallowed(win, monkeypatch):
+    import easymail.ui.main_window as mw
+
     w, _core = win
+    boxes = []
+    monkeypatch.setattr(mw.wx, "MessageBox", lambda text, *a, **k: boxes.append(text))
     w.show_folder_view("sent", ACCT)
-    w.handle_backend_event(SimpleNamespace(
+    failed = SimpleNamespace(
         event_type="folder.sync_failed", request_id="sync-1", account_id=ACCT,
-        payload=json.dumps({"account_id": ACCT, "code": "NETWORK_UNAVAILABLE", "message_key": "imap.read_failed"})))
+        payload=json.dumps({"account_id": ACCT, "code": "NETWORK_UNAVAILABLE", "message_key": "imap.read_failed"}))
+    w.handle_backend_event(failed)
     assert "nezdařila" in w.GetStatusBar().GetStatusText(0)
+    assert len(boxes) == 1 and "imap.read_failed" in boxes[0], "said in a dialog: the status bar is not announced"
+    w.handle_backend_event(failed)
+    assert len(boxes) == 1, "the same failure of the periodic sync is not said again"
     assert "imap.read_failed" in w.txt_preview_headers.GetLabel()
     w.handle_backend_event(SimpleNamespace(event_type="sync.completed", request_id="sync-1",
                                            account_id=None, payload="{}"))

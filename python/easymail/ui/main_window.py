@@ -1784,7 +1784,14 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             code = payload.get("code") or "INTERNAL_ERROR"
             key = payload.get("message_key") or ""
             self.last_sync_error = {"account_id": account_id, "code": code, "message_key": key}
-            self.SetStatusText(f"Synchronizace se nezdařila (kód chyby: {code} {key}).".replace(" )", ")"), 0)
+            text = self.sync_failure_text(account_id, payload)
+            self.SetStatusText(text, 0)
+            # The status bar is not announced: the first failure of each kind
+            # per account is said in a dialog; repeats (periodic sync) are not.
+            shown = self.__dict__.setdefault("_sync_errors_shown", set())
+            if (account_id, code, key) not in shown:
+                shown.add((account_id, code, key))
+                wx.MessageBox(text, "Synchronizace se nezdařila", wx.OK | wx.ICON_ERROR, self)
             if self._view_role == "sent" and not self.messages:
                 self.txt_preview_headers.SetLabel(self._sent_folder_explanation(self._view_account_id))
             return
@@ -1817,6 +1824,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             self.ensure_idle()
             if getattr(self, "last_sync_error", None):
                 return  # keep the error visible
+            self.__dict__.get("_sync_errors_shown", set()).clear()  # a later failure is said again
             parts = [f"Synchronizace dokončena. {self._view_label()}: {len(self.messages)} zpráv."]
             if self._view_role == "sent":
                 parts.append(self._sent_folder_explanation(self._view_account_id))
@@ -1851,10 +1859,15 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 self.SetStatusText(f"Účet {email_addr} byl úspěšně připojen a ověřen", 0)
 
         elif event_type in ("account.create_failed", "sync.failed", "sync.error"):
+            from easymail.ui.account_wizard import TEST_FAILURE_MESSAGES
+
+            key = str(payload.get("message_key") or "")
             reason = (
-                payload.get("error")
+                TEST_FAILURE_MESSAGES.get(key)
+                or REMOTE_ERROR_TEXTS.get(key)
+                or payload.get("error")
                 or payload.get("reason")
-                or payload.get("code")
+                or " ".join(str(v) for v in (payload.get("code"), key) if v)
                 or payload.get("message")
                 or "Neznámá chyba"
             )
@@ -2259,6 +2272,21 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         if item is None or not item.IsOk() or item != self.tree_folders.GetSelection():
             return
         self.on_folder_selected(_TreeSelection(item))
+
+    def sync_failure_text(self, account_id: str, payload: Dict[str, Any]) -> str:
+        """Czech text of a failed sync: which account and why (§3.5)."""
+        from easymail.ui.account_wizard import TEST_FAILURE_MESSAGES
+
+        key = str(payload.get("message_key") or "")
+        code = str(payload.get("code") or "INTERNAL_ERROR")
+        acct = next((a for a in self.accounts if str(a.get("id")) == str(account_id)), None)
+        who = f" účtu {account_label(acct)}" if acct else ""
+        why = TEST_FAILURE_MESSAGES.get(key) or REMOTE_ERROR_TEXTS.get(key)
+        if why is None:
+            fake = type("E", (Exception,), {})()
+            fake.code, fake.message_key = code, key
+            why = remote_error_text(fake)
+        return f"Synchronizace{who} se nezdařila: {why} (kód chyby: {key or code})"
 
     def set_message_list_name(self, name: str) -> None:
         """Name of the message list as screen readers say it: the folder

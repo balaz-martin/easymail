@@ -240,9 +240,16 @@ fn open_authenticated(
     let retry =
         |e: CoreError| open_fail(Retryable(e.message_key), ErrorCode::NetworkUnavailable, "smtp.command_failed");
 
-    let (code, ehlo_resp) = smtp_command(&mut stream, "EHLO localhost\r\n").map_err(retry)?;
+    let (code, mut ehlo_resp) = smtp_command(&mut stream, "EHLO localhost\r\n").map_err(retry)?;
     if code != 250 {
-        return Err(open_fail(Retryable("Server odmítl příkaz EHLO".to_string()), net, "smtp.ehlo_rejected"));
+        // Very old servers know only HELO (RFC 821). Only for an unencrypted
+        // connection: HELO announces no STARTTLS, so TLS modes still need EHLO.
+        let helo_ok = security == MailSecurity::Plaintext
+            && smtp_command(&mut stream, "HELO localhost\r\n").map_err(retry)?.0 == 250;
+        if !helo_ok {
+            return Err(open_fail(Retryable("Server odmítl příkaz EHLO".to_string()), net, "smtp.ehlo_rejected"));
+        }
+        ehlo_resp.clear(); // no extensions, no AUTH
     }
 
     if security == MailSecurity::StartTls {
@@ -276,10 +283,11 @@ fn open_authenticated(
         stream = SmtpStream::Tls(BufReader::new(tls_stream));
 
         // Repeat EHLO after TLS negotiation (RFC 3207)
-        let (post_ehlo_code, _) = smtp_command(&mut stream, "EHLO localhost\r\n").map_err(retry)?;
+        let (post_ehlo_code, post_ehlo) = smtp_command(&mut stream, "EHLO localhost\r\n").map_err(retry)?;
         if post_ehlo_code != 250 {
             return Err(open_fail(Retryable("Server odmítl EHLO po STARTTLS".to_string()), net, "smtp.ehlo_rejected"));
         }
+        ehlo_resp = post_ehlo; // the capabilities that count are those after TLS
     }
 
     // OAuth2 accounts authenticate only with XOAUTH2 (no password fallback, §8).
@@ -307,6 +315,15 @@ fn open_authenticated(
         MailAuth::XOAuth2 { .. } => "",
     };
     if username.is_empty() || password.is_empty() {
+        return Ok(stream);
+    }
+    // A server that offers no AUTH (an internal relay, an old local server)
+    // accepts mail without logging in; sending the password would only fail
+    // the session (and expose the password for nothing).
+    let offers_auth = ehlo_resp
+        .lines()
+        .any(|l| l.get(4..).is_some_and(|ext| ext.trim_start().to_ascii_uppercase().starts_with("AUTH")));
+    if !offers_auth {
         return Ok(stream);
     }
 

@@ -39,8 +39,46 @@ fn net_err(key: &str) -> CoreError {
     CoreError::new_code(ErrorCode::NetworkUnavailable, key)
 }
 
+/// One session per mailbox at a time. A POP3 server locks the mailbox for
+/// the session (RFC 1939 §8) and refuses or closes any other connection, so
+/// a sync, a body fetch and a prefetch that overlap must take turns.
+struct MailboxSlot {
+    key: String,
+}
+
+static BUSY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static FREED: std::sync::Condvar = std::sync::Condvar::new();
+/// How long a POP3 job waits for the previous one on the same mailbox.
+const SLOT_WAIT: Duration = Duration::from_secs(180);
+
+impl MailboxSlot {
+    fn acquire(key: String) -> Result<Self, CoreError> {
+        let deadline = std::time::Instant::now() + SLOT_WAIT;
+        let mut busy = BUSY.lock().unwrap();
+        while busy.contains(&key) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(net_err("pop3.mailbox_in_use"));
+            }
+            busy = FREED.wait_timeout(busy, left).unwrap().0;
+        }
+        busy.push(key.clone());
+        Ok(Self { key })
+    }
+}
+
+impl Drop for MailboxSlot {
+    fn drop(&mut self) {
+        let mut busy = BUSY.lock().unwrap();
+        busy.retain(|k| *k != self.key);
+        FREED.notify_all();
+    }
+}
+
 pub struct Pop3Session {
     conn: MailConn,
+    /// Released when the session ends (after QUIT).
+    _slot: Option<MailboxSlot>,
 }
 
 impl Pop3Session {
@@ -153,8 +191,29 @@ impl Pop3Session {
 
 /// Connect, secure and log in (USER / PASS). Credentials are sent only after
 /// the TLS handshake validated the server, unless the user chose no
-/// encryption. OAuth accounts never use POP3.
+/// encryption. OAuth accounts never use POP3. Waits for an earlier session of
+/// EasyMail on the same mailbox; a mailbox still locked by the server (just
+/// released, or open in another program) is tried once more after a pause.
 pub fn connect_and_login(
+    host: &str,
+    port: u16,
+    security: MailSecurity,
+    user: &str,
+    auth: &MailAuth,
+) -> Result<Pop3Session, CoreError> {
+    let slot = MailboxSlot::acquire(format!("{}:{port}:{}", host.to_ascii_lowercase(), user.to_ascii_lowercase()))?;
+    let mut session = match open_session(host, port, security, user, auth) {
+        Err(e) if matches!(e.message_key.as_str(), "pop3.mailbox_in_use" | "pop3.connection_closed" | "pop3.greeting_failed") => {
+            std::thread::sleep(Duration::from_secs(3));
+            open_session(host, port, security, user, auth)?
+        }
+        other => other?,
+    };
+    session._slot = Some(slot);
+    Ok(session)
+}
+
+fn open_session(
     host: &str,
     port: u16,
     security: MailSecurity,
@@ -188,28 +247,38 @@ pub fn connect_and_login(
     let mut session = match security {
         MailSecurity::ImplicitTls => {
             let tls = connector.connect(host, tcp).map_err(|_| tls_failed())?;
-            let mut s = Pop3Session { conn: BufReader::new(MailStream::Tls(tls)) };
+            let mut s = Pop3Session { conn: BufReader::new(MailStream::Tls(tls)), _slot: None };
             greeting_ok(&mut s)?;
             s
         }
         MailSecurity::StartTls => {
-            let mut s = Pop3Session { conn: BufReader::new(MailStream::Plain(tcp)) };
+            let mut s = Pop3Session { conn: BufReader::new(MailStream::Plain(tcp)), _slot: None };
             greeting_ok(&mut s)?;
             // Mandatory upgrade before USER/PASS; a refusal is final (no fallback).
             s.command("STLS", (ErrorCode::TlsValidationFailed, "pop3.stls_unsupported"))?;
             let MailStream::Plain(tcp) = s.conn.into_inner() else { unreachable!("STLS starts unencrypted") };
             let tls = connector.connect(host, tcp).map_err(|_| tls_failed())?;
-            Pop3Session { conn: BufReader::new(MailStream::Tls(tls)) }
+            Pop3Session { conn: BufReader::new(MailStream::Tls(tls)), _slot: None }
         }
         MailSecurity::Plaintext => {
-            let mut s = Pop3Session { conn: BufReader::new(MailStream::Plain(tcp)) };
+            let mut s = Pop3Session { conn: BufReader::new(MailStream::Plain(tcp)), _slot: None };
             greeting_ok(&mut s)?;
             s
         }
     };
     let rejected = (ErrorCode::AuthRejected, "pop3.auth_rejected");
     session.command(&format!("USER {user}"), rejected)?;
-    session.command(&format!("PASS {password}"), rejected)?;
+    session.send(&format!("PASS {password}"))?;
+    let answer = session.read_line()?;
+    if !answer.starts_with("+OK") {
+        // "-ERR [IN-USE]" (RFC 2449) or a lock message: the password was right,
+        // the mailbox is open in another session.
+        let upper = answer.to_ascii_uppercase();
+        if upper.contains("IN-USE") || upper.contains("LOCK") || upper.contains("BUSY") {
+            return Err(net_err("pop3.mailbox_in_use"));
+        }
+        return Err(CoreError::new_code(rejected.0, rejected.1));
+    }
     Ok(session)
 }
 
@@ -392,6 +461,42 @@ pub(crate) mod tests {
 
     fn password() -> MailAuth {
         MailAuth::Password("heslo-123".into())
+    }
+
+    #[test]
+    fn sessions_on_the_same_mailbox_take_turns() {
+        let first = MailboxSlot::acquire("h:110:eva-test-slot".into()).unwrap();
+        let other = MailboxSlot::acquire("h:110:jan-test-slot".into()).unwrap(); // another mailbox: at once
+        let started = std::time::Instant::now();
+        let waiter = std::thread::spawn(move || {
+            let _second = MailboxSlot::acquire("h:110:eva-test-slot".into()).unwrap();
+            started.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        drop(first);
+        assert!(waiter.join().unwrap() >= Duration::from_millis(250), "waited for the first session");
+        drop(other);
+    }
+
+    #[test]
+    fn locked_mailbox_is_reported_as_in_use_not_as_a_wrong_password() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut sock) = stream else { return };
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let _ = sock.write_all(b"+OK\r\n");
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let _ = sock.write_all(b"+OK\r\n");
+                line.clear();
+                let _ = reader.read_line(&mut line);
+                let _ = sock.write_all(b"-ERR [IN-USE] maildrop already locked\r\n");
+            }
+        });
+        let err = connect_and_login("127.0.0.1", port, MailSecurity::Plaintext, "eva", &password()).err().unwrap();
+        assert_eq!(err.message_key, "pop3.mailbox_in_use", "tried twice, then reported");
     }
 
     #[test]
