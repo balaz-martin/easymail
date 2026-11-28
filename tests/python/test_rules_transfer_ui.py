@@ -224,7 +224,7 @@ def test_export_warns_and_shows_default_folder(wx_app):
     try:
         assert "nejsou šifrované" in d.lbl_warning.GetLabel()
         assert d.lbl_dir.GetLabel().startswith("Výchozí složka pro export: ")
-        assert d.radio_box.GetCount() == 5
+        assert d.radio_box.GetCount() == 7
     finally:
         d.Destroy()
 

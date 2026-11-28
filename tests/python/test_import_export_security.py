@@ -47,7 +47,7 @@ def test_import_export_dialog_options_and_accessibility(wx_app):
     dlg = ImportExportDialog(None, current_message=msg, current_messages=[msg])
     try:
         assert dlg.GetName() == "Průvodce importem a exportem"
-        assert dlg.radio_box.GetCount() == 5
+        assert dlg.radio_box.GetCount() == 7
         assert "EML" in dlg.radio_box.GetString(0)
         assert "MBOX" in dlg.radio_box.GetString(1)
         assert "vCard" in dlg.radio_box.GetString(3)

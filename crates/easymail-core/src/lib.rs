@@ -24,6 +24,7 @@ use easymail_crypto::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod account_transfer;
 pub mod auth_results;
 pub mod dto;
 pub mod idle;

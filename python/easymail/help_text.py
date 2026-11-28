@@ -222,6 +222,14 @@ V nabídce Soubor, [file.import_export]: export zpráv do EML nebo MBOX, import
 z MBOX do zvolené složky na serveru, import a export kontaktů vCard. Uloženou
 zprávu otevřete příkazem [file.open_eml], vybranou zprávu uložíte příkazem
 [file.save_as].
+
+Účty přenesete na jiný počítač exportem a importem nastavení účtů (také ve
+Správě účtů, tlačítka Exportovat účty a Importovat účty). Soubor obsahuje
+servery, porty, zabezpečení a přihlašovací jména, nikdy hesla ani přihlašovací
+tokeny. Před importem se zobrazí náhled: nové účty jsou vybrané, existující účet
+s jiným nastavením se změní, jen když ho zaškrtnete a potvrdíte. Heslo můžete
+zadat hned, nebo později ve Správě účtů tlačítkem Upravit; účty Gmail
+a Microsoft 365 se znovu přihlásí tlačítkem Přihlásit znovu.
 """),
     ("Nastavení a klávesové zkratky", """\
 Nastavení otevřete v nabídce Nástroje, [tools.settings]. Kategorie: Obecné,

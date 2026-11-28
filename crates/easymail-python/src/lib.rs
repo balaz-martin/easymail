@@ -15,7 +15,7 @@ use easymail_core::logging::{LogEvent, LogLevel, Logger, RotatingFileSink};
 use easymail_core::outbox_service::OutboxStore;
 use easymail_core::{
     CommandDto, CoreConfig, CoreError, CoreResult, EasyMailCore, ErrorCode, OutboxItem, OutboxState, QueryDto,
-    RemoteMessageOp, imap_folders, imap_ops, rules, transfer,
+    RemoteMessageOp, account_transfer, imap_folders, imap_ops, rules, transfer,
 };
 use easymail_crypto::{
     SecretStore, SecretStoreError, account_credential_key, create_default_secret_store, deterministic_account_id,
@@ -317,6 +317,17 @@ fn message_row_json(r: &MessageRecord) -> serde_json::Value {
             .filter(|ct| !ct.is_empty())
             .map(content_type_suggests_attachments)),
     })
+}
+
+/// Cached body and sender authentication of one message (one database read).
+fn cached_message_json(db: Option<&Database>, message_id: &str) -> String {
+    let body = db.and_then(|db| db.messages().get_body(message_id.trim()).ok().flatten());
+    let Some(body) = body else { return serde_json::json!({ "body": null }).to_string() };
+    let text = body.text_content.filter(|t| !t.trim().is_empty());
+    let auth = serde_json::from_str::<serde_json::Value>(&body.source_metadata)
+        .ok()
+        .and_then(|m| m.get("authentication").filter(|a| a.is_object()).cloned());
+    serde_json::json!({ "body": text, "authentication": auth }).to_string()
 }
 
 /// Message list of a folder as JSON. The database lock is held only while
@@ -1206,6 +1217,33 @@ fn folder_json(f: &FolderRecord) -> serde_json::Value {
 }
 
 impl EasyMailCorePy {
+    /// The stored accounts as non-secret transfer records `(id, settings)`.
+    fn transfer_accounts(&self, error_key: &'static str) -> PyResult<Vec<(String, account_transfer::TransferAccount)>> {
+        let guard = self
+            .database
+            .lock()
+            .map_err(|_| core_error_to_pyerr(&CoreError::new_code(ErrorCode::StorageLocked, error_key)))?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| core_error_to_pyerr(&CoreError::new_code(ErrorCode::StorageLocked, error_key)))?;
+        let records = db.accounts().list().map_err(|e| core_error_to_pyerr(&e))?;
+        Ok(records
+            .into_iter()
+            .map(|r| {
+                let cfg = |s: &str| serde_json::from_str(s).unwrap_or(serde_json::json!({}));
+                let acct = account_transfer::TransferAccount::from_stored(
+                    &r.display_name,
+                    &r.email_address,
+                    &r.provider,
+                    &r.auth_method,
+                    &cfg(&r.imap_config),
+                    &cfg(&r.smtp_config),
+                );
+                (r.id, acct)
+            })
+            .collect())
+    }
+
     fn vcf_with_existing(&self, path: &str) -> PyResult<(transfer::VcardAnalysis, HashMap<String, (String, String)>)> {
         let raw =
             transfer::read_limited(Path::new(path), transfer::MAX_VCF_BYTES).map_err(|e| core_error_to_pyerr(&e))?;
@@ -2167,6 +2205,29 @@ impl EasyMailCorePy {
         meta.get("authentication").filter(|a| a.is_object()).map(|a| a.to_string())
     }
 
+    /// Body and sender authentication of a message from the local cache, for
+    /// the GUI thread: never waits. JSON `{"busy": true}` when the database is
+    /// in use by another thread (a folder load, a sync batch); then the UI asks
+    /// `load_cached_message` from a worker. Otherwise `{"body": text|null,
+    /// "authentication": object|null}` (§3.2, §10.5).
+    fn peek_cached_message(&self, message_id: String) -> String {
+        match self.database.try_lock() {
+            Ok(guard) => cached_message_json(guard.as_ref(), &message_id),
+            Err(std::sync::TryLockError::WouldBlock) => serde_json::json!({ "busy": true }).to_string(),
+            Err(std::sync::TryLockError::Poisoned(_)) => serde_json::json!({ "body": null }).to_string(),
+        }
+    }
+
+    /// Same as `peek_cached_message`, but waits for the database with the GIL
+    /// released. Called from a worker thread only.
+    fn load_cached_message(&self, py: Python<'_>, message_id: String) -> String {
+        let db = self.database.clone();
+        py.detach(move || match db.lock() {
+            Ok(guard) => cached_message_json(guard.as_ref(), &message_id),
+            Err(_) => serde_json::json!({ "body": null }).to_string(),
+        })
+    }
+
     fn get_cached_message_body(&self, message_id: String) -> Option<String> {
         let guard = self.database.lock().ok()?;
         let db = guard.as_ref()?;
@@ -2815,6 +2876,55 @@ impl EasyMailCorePy {
         Ok(serde_json::json!({ "added": added, "updated": updated, "skipped": skipped,
                                "invalid": analysis.invalid })
         .to_string())
+    }
+
+    /// Export the settings of the given accounts (all when `account_ids` is
+    /// empty) to an account file (ADR 0012). Passwords and tokens are never
+    /// written. Returns the number of accounts written.
+    fn export_accounts(&self, py: Python<'_>, path: String, account_ids: Vec<String>) -> PyResult<usize> {
+        let chosen: Vec<account_transfer::TransferAccount> = self
+            .transfer_accounts("account_export.list_failed")?
+            .into_iter()
+            .filter(|(id, _)| account_ids.is_empty() || account_ids.contains(id))
+            .map(|(_, a)| a)
+            .collect();
+        if chosen.is_empty() {
+            return Err(core_error_to_pyerr(&CoreError::new_code(
+                ErrorCode::MessageNotFound,
+                "account_export.nothing",
+            )));
+        }
+        py.detach(move || {
+            let text = account_transfer::write_export(
+                &chosen,
+                &chrono::Utc::now().to_rfc3339(),
+                concat!("EasyMail ", env!("CARGO_PKG_VERSION")),
+            );
+            write_atomically(Path::new(&path), text.as_bytes())?;
+            Ok(chosen.len())
+        })
+        .map_err(|e: CoreError| core_error_to_pyerr(&e))
+    }
+
+    /// Preview of an account import (ADR 0012, §15): every entry of the file
+    /// with its status against the existing accounts (new, unchanged,
+    /// changed, conflict, duplicate, invalid). Changes nothing; the UI then
+    /// creates or updates the chosen accounts with `account.create` / `account.update`.
+    fn analyze_accounts_file(&self, py: Python<'_>, path: String) -> PyResult<String> {
+        let existing = self.transfer_accounts("account_import.list_failed")?;
+        py.detach(move || {
+            let meta = std::fs::metadata(&path)
+                .map_err(|_| CoreError::new_code(ErrorCode::MessageNotFound, "import.not_found"))?;
+            if meta.len() > account_transfer::MAX_FILE_BYTES {
+                return Err(CoreError::new_code(ErrorCode::AttachmentBlocked, "account_import.too_large"));
+            }
+            let bytes = std::fs::read(&path)
+                .map_err(|_| CoreError::new_code(ErrorCode::MessageNotFound, "import.read_failed"))?;
+            let analysis = account_transfer::analyze_import(account_transfer::parse_export(&bytes)?, &existing);
+            serde_json::to_string(&analysis)
+                .map_err(|_| CoreError::new_code(ErrorCode::InternalError, "account_import.analysis_failed"))
+        })
+        .map_err(|e: CoreError| core_error_to_pyerr(&e))
     }
 
     /// Work offline on/off (§6.4). Going online sends queued messages that are due.

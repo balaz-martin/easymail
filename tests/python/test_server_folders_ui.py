@@ -176,6 +176,9 @@ def test_custom_folder_opens_and_move_excludes_the_source(win, monkeypatch):
 def test_missing_trash_is_explained_not_shown_as_empty(win):
     w, core, _, _ = win
     core.list_folders.return_value = json.dumps([CUSTOM])
+    # The sync reports the server's folders: the cached folder records are dropped.
+    w.handle_backend_event(SimpleNamespace(event_type="folder.synced", request_id=None, account_id=ACCT,
+                                           payload=json.dumps({"account_id": ACCT, "folders": [CUSTOM]})))
     w.on_folder_selected(_ev(w, "Koš"))
     assert w._view_role == "unsynced"
     assert "nebyl nalezen koš" in w.txt_preview_headers.GetLabel()

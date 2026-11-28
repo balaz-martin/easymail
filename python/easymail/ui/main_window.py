@@ -613,7 +613,13 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
     FULL_LIST_LIMIT = 100000
     #: Arrowing through the folder tree opens a folder only once the selection
     #: rests this long, so passing folders are neither loaded nor synchronised.
-    FOLDER_SELECT_DELAY_MS = 250
+    FOLDER_SELECT_DELAY_MS = 120
+    #: A message body not stored locally is fetched from the server only once
+    #: the selection rests this long: arrowing past messages costs no downloads.
+    BODY_FETCH_DELAY_MS = 150
+    #: A folder opened again within this time is not synchronised again on
+    #: opening (F5 and the periodic sync still do).
+    FOLDER_RESYNC_SECONDS = 30.0
 
     # Older action names still dispatched by some controls.
     ACTION_ALIASES = {
@@ -677,6 +683,15 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.last_search_summary = ""
         # Body requests waiting for `message.body_loaded`/`body_failed` (one per message).
         self._body_requests_in_flight: set = set()
+        # Fast moving through messages (§10.5): the message the preview shows
+        # (one key press sends both "selected" and "focused"), the pending
+        # server fetch of a body (only once the selection rests), folder records
+        # per account (no database call on the GUI thread per folder switch) and
+        # when each folder was last synchronised on demand.
+        self._preview_msg: Optional[Dict[str, Any]] = None
+        self._body_fetch_timer: Optional[wx.CallLater] = None
+        self._folder_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._folder_synced_at: Dict[tuple, float] = {}
         # Per account: which server folder is synchronised as Sent (or why none).
         self.sent_folder_info: Dict[str, Dict[str, Any]] = {}
 
@@ -1188,9 +1203,15 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
     def server_folder_for_node(self, account_id: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Folder record (from the last sync) behind a tree node."""
         if data.get("role") in ("trash", "junk"):
-            return self._special_folder(account_id, "\\Trash" if data["role"] == "trash" else "\\Junk")
-        remote = data.get("remote_name")
-        return next((f for f in self._list_account_folders(account_id) if f.get("remote_name") == remote), None)
+            use = "\\trash" if data["role"] == "trash" else "\\junk"
+            pick = lambda folders: next(  # noqa: E731
+                (f for f in folders if str(f.get("special_use") or "").lower() == use), None)
+        else:
+            remote = data.get("remote_name")
+            pick = lambda folders: next(  # noqa: E731
+                (f for f in folders if f.get("remote_name") == remote), None)
+        # The cached records first; a folder not in them (new on the server) is read again.
+        return pick(self._cached_account_folders(account_id)) or pick(self._list_account_folders(account_id))
 
     def _show_empty_view(self, text: str) -> None:
         self._view_role = "unsynced"
@@ -1200,6 +1221,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.messages = []
         self.list_messages.set_items([])
         self.txt_preview.Clear()
+        self._preview_msg = None
         self._update_preview_attachments([])
         self.txt_preview_headers.SetLabel(text)
         self.SetStatusText(text, 0)
@@ -1224,11 +1246,13 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self._trigger_background_list_messages(force=True)
         self.sync_open_folder()
 
-    def sync_open_folder(self) -> bool:
+    def sync_open_folder(self, force: bool = False) -> bool:
         """Fetch new headers of the open folder at once (on demand): Trash,
         Junk, custom folders, and Sent. Sent is also part of every sync, but
         only after the whole inbox, which can take long for a large mailbox.
-        Returns whether a sync was started."""
+        A folder opened again within FOLDER_RESYNC_SECONDS is not fetched
+        again (moving back and forth between folders stays fast); `force`
+        fetches anyway. Returns whether a sync was started."""
         if not self.core or self._core_offline():
             return False
         if self._view_role == "sent" and self._view_account_id:
@@ -1237,8 +1261,14 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             params = {"account_id": self._view_account_id, "folder": self._view_folder.get("remote_name")}
         else:
             return False
+        key = (str(params["account_id"]), str(params.get("folder") or params.get("role")))
+        now = time.monotonic()
+        last = self._folder_synced_at.get(key)
+        if not force and last is not None and now - last < self.FOLDER_RESYNC_SECONDS:
+            return False
         try:
             self.core.execute("sync.folder", json.dumps(params))
+            self._folder_synced_at[key] = now
             return True
         except Exception as e:
             self.SetStatusText(f"Složku se nepodařilo synchronizovat ({getattr(e, 'code', e)}).", 0)
@@ -1304,6 +1334,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.messages = []
         self.list_messages.set_items([])
         self.txt_preview.Clear()
+        self._preview_msg = None
         self._update_preview_attachments([])
         self.SetStatusText("Koncepty: načítám…", 0)
         self._reload_drafts()
@@ -1421,6 +1452,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.messages = []
         self.list_messages.set_items([])
         self.txt_preview.Clear()
+        self._preview_msg = None
         self._update_preview_attachments([])
         self.SetStatusText("K odeslání: načítám…", 0)
         self._reload_outbox()
@@ -1715,6 +1747,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
 
         self.event_log.record(event_type, payload if isinstance(payload, dict) else {},
                               getattr(evt, "account_id", None))
+        if isinstance(payload, dict):
+            self._note_folder_changes(event_type, payload, getattr(evt, "account_id", None))
 
         request_id = getattr(evt, "request_id", None)
         listener = getattr(self, "_request_listeners", {}).get(request_id) if request_id else None
@@ -1855,6 +1889,13 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                 self._merge_incoming_messages(inbox_msgs, payload.get("id") or getattr(evt, "account_id", None))
                 msg_count = len(self.messages)
                 self.SetStatusText(f"Počet zpráv: {msg_count}", 0)
+            elif "folders" not in payload:
+                # Created without contacting the server (no password yet, e.g. an imported account).
+                if payload.get("auth_method") == "oauth2":
+                    hint = "Přihlaste se ve Správě účtů tlačítkem Přihlásit znovu."
+                else:
+                    hint = "Heslo zadejte ve Správě účtů tlačítkem Upravit."
+                self.SetStatusText(f"Účet {email_addr} byl přidán, ale zatím není připojen. {hint}", 0)
             else:
                 self.SetStatusText(f"Účet {email_addr} byl úspěšně připojen a ověřen", 0)
 
@@ -2177,6 +2218,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         if count == 0:
             self.list_messages.set_items([])
             self.txt_preview.Clear()
+            self._preview_msg = None
             self._update_preview_attachments([])
             self.txt_preview_headers.SetLabel("Žádné zprávy.")
             return
@@ -2264,6 +2306,10 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             if timer is not None:
                 timer.Stop()
                 self._folder_select_timer = None
+            fetch = getattr(self, "_body_fetch_timer", None)
+            if fetch is not None:
+                fetch.Stop()
+                self._body_fetch_timer = None
         event.Skip()
 
     def _open_pending_folder(self) -> None:
@@ -2334,6 +2380,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.messages = []
         self.list_messages.set_items([])
         self.txt_preview.Clear()
+        self._preview_msg = None
         self._update_preview_attachments([])
         self.txt_preview_headers.SetLabel(f"Složka {folder_name} se zatím nesynchronizuje.")
         self.SetStatusText(f"Složka {folder_name} se zatím nesynchronizuje.", 0)
@@ -2348,6 +2395,17 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             body = msg.get("body")
             msg_id = str(msg.get("id") or msg.get("uid") or "")
             self._current_selected_msg_id = msg_id
+            if msg is self._preview_msg:
+                # The same row again: one key press sends "selected" and
+                # "focused", list refreshes re-select it. The preview already
+                # shows it; only reading state is handled.
+                if not (isinstance(msg.get("outbox"), dict) or isinstance(msg.get("draft"), dict)):
+                    if self._user_selected_message():
+                        self._schedule_mark_read(msg)
+                return
+            self._preview_msg = msg
+            if self._body_fetch_timer is not None:
+                self._body_fetch_timer.Stop()  # the previous message is no longer wanted
 
             if isinstance(msg.get("outbox"), dict):
                 item = msg["outbox"]
@@ -2376,12 +2434,12 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
 
             if body and body.strip():
                 self.txt_preview.SetValue(clean_display_text(body))
-                if not atts and self.core:
-                    self._request_message_body(msg)
+                if not atts and self.core and not msg.get("body_loaded"):
+                    self._request_message_body(msg, wait_for_rest=True)
             else:
                 self.txt_preview.SetValue("Načítám tělo zprávy...")
                 if self.core:
-                    self._request_message_body(msg)
+                    self._request_message_body(msg, wait_for_rest=True)
 
             auth = msg.get("authentication") or {}
             warning = f" {auth.get('text_cs')}" if auth.get("verdict") == "fail" and auth.get("text_cs") else ""
@@ -2492,7 +2550,44 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             parsed = json.loads(self.core.list_folders(account_id))
         except Exception:
             return []
-        return parsed if isinstance(parsed, list) else []
+        folders = parsed if isinstance(parsed, list) else []
+        self._folder_cache[str(account_id)] = folders
+        return folders
+
+    def _cached_account_folders(self, account_id: str) -> List[Dict[str, Any]]:
+        """Folder records for opening a folder: from the last read, without a
+        database call on the GUI thread per folder switch (§10.5). The cache is
+        refreshed by every full read and dropped by every event with folders."""
+        cached = self._folder_cache.get(str(account_id))
+        return cached if cached is not None else self._list_account_folders(account_id)
+
+    def _note_folder_changes(self, event_type: str, payload: Dict[str, Any], account_id: Optional[str]) -> None:
+        """Drop the cached folder records of an account when its folders may
+        have changed. Sync batches repeat the known folder list; they keep the
+        cache while the set of folder names stays the same (no database read
+        per batch)."""
+        account = str(account_id or payload.get("account_id") or payload.get("id") or "")
+        if event_type.startswith(("folder.created", "folder.renamed", "folder.deleted", "folders.",
+                                  "account.")):
+            self._forget_cached_folders(account or None)
+            return
+        folders = payload.get("folders")
+        if folders is None:
+            return
+        cached = self._folder_cache.get(account)
+        if cached is None:
+            return
+        known = {str(f.get("remote_name")) for f in cached if isinstance(f, dict)}
+        names = {str(f.get("remote_name") or f.get("name") or f) if isinstance(f, dict) else str(f)
+                 for f in folders or []}
+        if names != known:  # a folder was added or removed on the server
+            self._forget_cached_folders(account)
+
+    def _forget_cached_folders(self, account_id: Optional[str] = None) -> None:
+        if account_id:
+            self._folder_cache.pop(str(account_id), None)
+        else:
+            self._folder_cache.clear()
 
     def _run_remote_message_op(
         self,
@@ -2921,10 +3016,33 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         }
         self.open_new_composer(initial_draft=draft, title="Přeposlat zprávu")
 
-    def _request_message_body(self, msg: Dict[str, Any]) -> None:
+    def _request_message_body(self, msg: Dict[str, Any], wait_for_rest: bool = False) -> None:
         """Show the body from the local encrypted cache at once; otherwise ask the
-        backend once, asynchronously. The GUI thread never waits for the network."""
+        backend once, asynchronously. The GUI thread never waits for the network
+        nor for the database (§3.2, §10.5): when another thread holds it, the
+        cache is read by a worker. `wait_for_rest`: a body that has to come from
+        the server is fetched only once the selection rests (arrowing past
+        messages downloads nothing)."""
         msg_id = str(msg.get("id") or msg.get("uid") or "")
+        peek = getattr(self.core, "peek_cached_message", None)
+        raw = None
+        if callable(peek):
+            try:
+                raw = peek(msg_id)
+            except Exception:
+                raw = None
+        if isinstance(raw, str):
+            try:
+                info = json.loads(raw)
+            except ValueError:
+                info = {}
+            if info.get("busy"):
+                self._load_cached_body_in_background(msg, wait_for_rest)
+            elif not self._show_cached_body(msg, info):
+                self._fetch_body_from_server(msg, wait_for_rest)
+            return
+
+        # Older core (and test doubles): blocking cache calls.
         if hasattr(self.core, "get_cached_message_body"):
             try:
                 cached = self.core.get_cached_message_body(msg_id)
@@ -2940,7 +3058,60 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                         pass
                 self._on_body_fetched_direct(msg_id, cached, None)
                 return
+        self._fetch_body_from_server(msg)
 
+    def _show_cached_body(self, msg: Dict[str, Any], info: Dict[str, Any]) -> bool:
+        """Apply a cache result (`peek_cached_message`); False when nothing is stored."""
+        body = info.get("body")
+        if not isinstance(body, str) or not body.strip():
+            return False
+        auth = info.get("authentication")
+        if isinstance(auth, dict) and "authentication" not in msg:
+            self._set_authentication(msg, auth)
+        self._on_body_fetched_direct(str(msg.get("id") or msg.get("uid") or ""), body, None)
+        return True
+
+    def _load_cached_body_in_background(self, msg: Dict[str, Any], wait_for_rest: bool) -> None:
+        """The database is busy: read the cache in a worker (GIL released while
+        it waits) and show the result only if the message is still selected."""
+        msg_id = str(msg.get("id") or msg.get("uid") or "")
+        load = getattr(self.core, "load_cached_message", None)
+        if not callable(load):
+            self._fetch_body_from_server(msg, wait_for_rest)
+            return
+
+        def done(raw: Any) -> None:
+            if not self or self._current_selected_msg_id != msg_id:
+                return  # the user moved on
+            try:
+                info = json.loads(raw) if isinstance(raw, str) else {}
+            except ValueError:
+                info = {}
+            if not self._show_cached_body(msg, info):
+                self._fetch_body_from_server(msg, wait_for_rest)
+
+        def work() -> None:
+            try:
+                raw = load(msg_id)
+            except Exception:
+                raw = None
+            wx.CallAfter(done, raw)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fetch_body_from_server(self, msg: Dict[str, Any], wait_for_rest: bool = False) -> None:
+        """Ask the core for a body that is not stored locally."""
+        msg_id = str(msg.get("id") or msg.get("uid") or "")
+        if wait_for_rest and self.BODY_FETCH_DELAY_MS > 0:
+            if self._body_fetch_timer is not None:
+                self._body_fetch_timer.Stop()
+
+            def due() -> None:
+                if self and self._current_selected_msg_id == msg_id:
+                    self._fetch_body_from_server(msg)
+
+            self._body_fetch_timer = wx.CallLater(self.BODY_FETCH_DELAY_MS, due)
+            return
         # Re-selecting the same message (e.g. list refresh during sync) must not
         # download the same body again while a request is still running.
         if msg_id in self._body_requests_in_flight:
@@ -3034,6 +3205,8 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
 
     def _update_preview_attachments(self, attachments: List[Dict[str, Any]] | None) -> None:
         """Show or hide attachment box in preview pane with Czech labels."""
+        if not attachments and not self.preview_attachments and not self.list_preview_att.IsShown():
+            return  # nothing shown, nothing to show: no relayout per row (§10.5)
         self.preview_attachments = attachments or []
         self.list_preview_att.Clear()
         count = len(self.preview_attachments)

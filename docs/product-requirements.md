@@ -24,6 +24,7 @@ verified manually with screen readers** (see [accessibility-test-plan.md](access
 | Search: full-text, quick filter, unread / starred / attachment filters, local folders (Koncepty, K odeslání) | §14 | Done |
 | Rules (on new inbox mail; broken targets are reported) | §13 | Done |
 | Import / export: EML, MBOX (mboxrd / mboxo), vCard | §15 | Done |
+| Export / import of account settings without passwords (preview, no overwrite without confirmation) | §15, ADR 0012 | Done |
 | Action Registry, shortcut manager, safe single-letter mode, settings | §11, §12 | Done |
 | Event log without sensitive data | §16 | Done |
 | Structured log files with rotation and size limit; diagnostic report with full preview before saving | §2.2, §16 | Done |

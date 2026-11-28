@@ -7,6 +7,7 @@
 * VCF export / import: contacts of the encrypted address book; the import
   preview shows new, unchanged and changed contacts and never overwrites
   without confirmation.
+* Account settings export / import (ADR 0012): see account_transfer.py.
 
 Exports are unencrypted files: the dialog says so and shows where it writes.
 All file and server work runs off the GUI thread.
@@ -18,11 +19,13 @@ import threading
 from typing import Any, Callable, Dict, List, Optional
 import wx
 
+from easymail.ui.account_transfer import run_account_export, run_account_import
 from easymail.ui.move_dialog import MoveMessageDialog
 
 UNENCRYPTED_WARNING = (
-    "Upozornění: exportované soubory (.eml, .mbox, .vcf) nejsou šifrované. Kdokoli s přístupem "
-    "k souboru může zprávy či kontakty přečíst. Ukládejte je jen na zabezpečené místo."
+    "Upozornění: exportované soubory (.eml, .mbox, .vcf, nastavení účtů) nejsou šifrované. Kdokoli "
+    "s přístupem k souboru může zprávy, kontakty či nastavení účtů přečíst. Ukládejte je jen na zabezpečené "
+    "místo. Nastavení účtů neobsahuje hesla ani přihlašovací tokeny."
 )
 
 
@@ -40,6 +43,8 @@ class ImportExportDialog(wx.Dialog):
         ("mbox_import", "Importovat zprávy ze souboru .MBOX do složky na serveru"),
         ("vcf_export", "Exportovat kontakty adresáře do souboru .VCF (vCard)"),
         ("vcf_import", "Importovat kontakty ze souboru .VCF (vCard)"),
+        ("accounts_export", "Exportovat nastavení účtů do souboru (bez hesel)"),
+        ("accounts_import", "Importovat účty ze souboru s nastavením účtů EasyMailu"),
     ]
 
     def __init__(
@@ -50,7 +55,7 @@ class ImportExportDialog(wx.Dialog):
         current_messages: Optional[List[Dict[str, Any]]] = None,
         accounts: Optional[List[Dict[str, Any]]] = None,
     ):
-        super().__init__(parent, title="Import a export zpráv a kontaktů", size=(620, 480),
+        super().__init__(parent, title="Import a export zpráv, kontaktů a účtů", size=(640, 560),
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.core = core
         self.current_message = current_message
@@ -317,3 +322,9 @@ class ImportExportDialog(wx.Dialog):
             self.status(f"Přidáno {r['added']} kontaktů, aktualizováno {r['updated']}, ponecháno {r['skipped']}.")
 
         self._run(lambda: self.core.analyze_vcf(path), analysed, "Analyzuji soubor…")
+
+    def _accounts_export(self) -> None:
+        run_account_export(self, self.core, self.status)
+
+    def _accounts_import(self) -> None:
+        run_account_import(self, self.core, self.status)

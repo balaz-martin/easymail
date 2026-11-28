@@ -34,6 +34,7 @@ The normative specification is
   are picked up at every sync.
 * **Messages:** read, star, move, copy, delete (to Trash) and permanent delete;
   folders can be created, renamed and deleted; rules move, mark or star new mail.
+* **Moving accounts:** account settings (servers, ports, security, login name, never passwords or tokens) can be exported and imported with a preview ([ADR 0012](docs/decisions/0012-account-settings-export-import.md)).
 * **Durable outbox:** every message is stored before sending; undo-send window;
   a message whose delivery is unknown is never resent automatically.
 * **Offline mode:** stored mail stays readable, changes wait for the connection

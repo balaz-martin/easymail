@@ -12,6 +12,7 @@ Actions:
   - Otestovat (Test)
   - Synchronizovat (Synchronize)
   - Odstranit (Remove) with confirmation
+  - Exportovat / Importovat účty (settings without passwords, ADR 0012)
 
 Accessibility:
   - Accessible name/role for the list and buttons
@@ -117,6 +118,16 @@ class AccountManagerDialog(wx.Dialog):
         self.btn_delete.Bind(wx.EVT_BUTTON, self._on_delete)
         btn_panel.Add(self.btn_delete, 0, wx.EXPAND | wx.BOTTOM, 6)
 
+        self.btn_export = wx.Button(self, label="E&xportovat účty...")
+        self.btn_export.SetName("Exportovat nastavení účtů do souboru, bez hesel")
+        self.btn_export.Bind(wx.EVT_BUTTON, self._on_export)
+        btn_panel.Add(self.btn_export, 0, wx.EXPAND | wx.TOP, 12)
+
+        self.btn_import = wx.Button(self, label="&Importovat účty...")
+        self.btn_import.SetName("Importovat účty ze souboru s nastavením účtů")
+        self.btn_import.Bind(wx.EVT_BUTTON, self._on_import)
+        btn_panel.Add(self.btn_import, 0, wx.EXPAND | wx.TOP, 6)
+
         body_sizer.Add(btn_panel, 0, wx.EXPAND)
         main_sizer.Add(body_sizer, 1, wx.EXPAND | wx.ALL, 10)
 
@@ -133,7 +144,10 @@ class AccountManagerDialog(wx.Dialog):
         self.SetSizer(main_sizer)
 
     def _load_accounts(self) -> None:
-        """Query accounts from backend or keep memory list."""
+        """Query accounts from backend or keep memory list. The selected account
+        stays selected (a refresh must not move the screen reader to the first row)."""
+        previous = self._get_selected_account() if self.list_accounts.GetItemCount() else None
+        keep_id = str(previous.get("id")) if previous else None
         self.list_accounts.DeleteAllItems()
         if self.core:
             try:
@@ -160,8 +174,9 @@ class AccountManagerDialog(wx.Dialog):
             self.list_accounts.SetItem(item, 3, self._status_text(acct))
 
         if self.accounts:
-            self.list_accounts.Select(0)
-            self.list_accounts.Focus(0)
+            row = next((i for i, a in enumerate(self.accounts) if keep_id and str(a.get("id")) == keep_id), 0)
+            self.list_accounts.Select(row)
+            self.list_accounts.Focus(row)
         self._update_action_state()
 
     def _accounts_needing_reauth(self) -> set:
@@ -369,3 +384,31 @@ class AccountManagerDialog(wx.Dialog):
 
     def _on_delete(self, _event: wx.CommandEvent) -> None:
         self._delete_selected_account()
+
+    def _set_status(self, text: str) -> None:
+        if self:
+            self.lbl_status.SetLabel(text)
+
+    def _on_export(self, _event: Optional[wx.CommandEvent]) -> None:
+        from easymail.ui.account_transfer import run_account_export
+
+        if not self.core:
+            self._set_status("Jádro aplikace neběží; export není možný.")
+            return
+        selected = self._get_selected_account()
+        run_account_export(self, self.core, self._set_status,
+                           preselected_id=str(selected.get("id")) if selected else None)
+
+    def _on_import(self, _event: Optional[wx.CommandEvent]) -> None:
+        from easymail.ui.account_transfer import run_account_import
+
+        if not self.core:
+            self._set_status("Jádro aplikace neběží; import není možný.")
+            return
+
+        def refresh() -> None:
+            self._notify_parent_refresh()
+            # The new accounts reach the database once the core has created them.
+            wx.CallLater(1500, lambda: self and self._load_accounts())
+
+        run_account_import(self, self.core, self._set_status, on_done=refresh)

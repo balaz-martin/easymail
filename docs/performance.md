@@ -56,7 +56,31 @@ migration 0007). Database size with this data: 68 MiB.
 | Storing 80,000 synced headers | 386 s | 22 s |
 
 Arrowing through the folder tree opens a folder only once the selection
-rests for 250 ms; work for a folder that was left is skipped.
+rests for 120 ms; work for a folder that was left is skipped.
+
+### Moving through folders and messages (2026-11-28)
+
+* One key press in the message list sends "selected" and "focused"; the row
+  is handled once (the preview is not rebuilt, the cache not read twice).
+* The preview reads the stored body with `peek_cached_message`, which never
+  waits: when another thread holds the database (folder load, sync batch),
+  `load_cached_message` reads it in a worker with the GIL released. Before,
+  the GUI thread waited for the database lock while holding the GIL, up to
+  the 165 ms of a large folder load.
+* A body that is not stored is fetched from the server only once the
+  selection rests for 150 ms; arrowing past messages downloads nothing.
+* The attachment box is not rebuilt (no relayout) when neither the old nor
+  the new message has attachments.
+* Opening a folder takes its folder record from a cache instead of the
+  database; the cache is dropped when the server's folder set changes.
+* A folder opened again within 30 s is not synchronised again on opening
+  (F5 and the periodic sync still do).
+
+| Measurement (development PC) | Result |
+|---|---|
+| Row change with the real core and encrypted database, p95 (`test_navigation_speed.py`) | 5.9 ms |
+| Row change, 100,000 messages, p95 | 5.1 ms |
+| GUI thread while the database is busy (worker reads the cache) | < 50 ms, no wait |
 
 ## Fixed by these measurements
 
