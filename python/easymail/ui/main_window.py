@@ -19,6 +19,8 @@ import time
 from typing import Any, Dict, List, Optional
 import wx
 
+from easymail.ui.a11y_controls import folder_tree_class, report_list_class
+
 from easymail.actions.registry import ActionRegistry, ActionScope, get_default_registry
 from easymail.ui.account_manager_dialog import AccountManagerDialog
 from easymail.ui.account_wizard import (
@@ -330,7 +332,7 @@ class AccessibleContactsDialog(wx.Dialog):
         lbl.SetName("Popisek kontaktů")
         sizer.Add(lbl, 0, wx.ALL, 8)
 
-        self.list_ctrl = wx.ListCtrl(
+        self.list_ctrl = report_list_class()(
             panel,
             style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
         )
@@ -525,7 +527,7 @@ class _TreeSelection:
         return self._item
 
 
-class VirtualMessageListCtrl(wx.ListCtrl):
+class VirtualMessageListCtrl(report_list_class()):
     """Accessible virtual ListCtrl that supports 50,000+ items without UI freeze (§10.1)."""
 
     def __init__(self, parent: wx.Window):
@@ -927,7 +929,7 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         )
 
         # Pane 1: Folder and account tree (Ctrl+1)
-        self.tree_folders = wx.TreeCtrl(
+        self.tree_folders = folder_tree_class()(
             self.splitter_horizontal,
             style=wx.TR_DEFAULT_STYLE | wx.TR_HIDE_ROOT | wx.BORDER_THEME,
         )
@@ -2523,6 +2525,13 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         if isinstance(msg.get("outbox"), dict):
             self.handle_outbox_item(msg["outbox"])
             return
+        # One Enter can reach us twice on GTK (key press and row activation of
+        # the native list): one reading window.
+        now = time.monotonic()
+        last = getattr(self, "_last_reader_open", None)
+        if last is not None and last[0] is msg and now - last[1] < 0.5:
+            return
+        self._last_reader_open = (msg, now)
         if is_unread(msg) and not msg.get("local_only") and self.settings.get("display.mark_read_on_view"):
             self.change_flag(msg, "seen", True, quiet=True)  # opened in its own window: read now
         reader = MessageReaderWindow(self, msg, core=self.core, accounts=self.accounts)

@@ -13,6 +13,8 @@ import threading
 from typing import Any, Callable, Dict, List, Optional
 import wx
 
+from easymail.ui.a11y_controls import report_list_class
+
 from easymail.ui.move_dialog import MoveMessageDialog, folder_label
 
 FIELDS = [("from", "Odesílatel"), ("to", "Příjemce"), ("subject", "Předmět")]
@@ -198,7 +200,7 @@ class MessageRulesDialog(wx.Dialog):
         sizer = wx.BoxSizer(wx.VERTICAL)
         sizer.Add(wx.StaticText(panel, label="Pravidla pro nové zprávy v Doručené poště (prováděna v tomto pořadí):"),
                   0, wx.ALL, 10)
-        self.list_rules = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME)
+        self.list_rules = report_list_class()(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME)
         self.list_rules.SetName("Seznam pravidel pro poštu")
         for i, (title, width) in enumerate([("Pořadí", 60), ("Název", 160), ("Podmínka", 230), ("Akce", 180), ("Stav", 80)]):
             self.list_rules.InsertColumn(i, title, width=width)

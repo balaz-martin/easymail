@@ -22,7 +22,9 @@ Accessibility:
 
 import json
 from typing import Any, Dict, List, Optional
-import wx
+import wx
+
+from easymail.ui.a11y_controls import report_list_class
 
 from easymail.ui.account_wizard import AddAccountDialog, delete_gui_session
 
@@ -70,7 +72,7 @@ class AccountManagerDialog(wx.Dialog):
         body_sizer = wx.BoxSizer(wx.HORIZONTAL)
 
         # Account List
-        self.list_accounts = wx.ListCtrl(
+        self.list_accounts = report_list_class()(
             self,
             style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
         )

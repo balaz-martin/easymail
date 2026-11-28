@@ -20,6 +20,9 @@ project owner instead of choosing one.
   negative tests that prove unsafe input is rejected.
 * **Accessibility:** every control has a name and label, a logical tab order and
   keyboard access; state is never shown by colour or icon alone.
+  Lists and trees use `report_list_class()` / `folder_tree_class()` from
+  `easymail.ui.a11y_controls`, never `wx.ListCtrl` / `wx.TreeCtrl` directly: on Linux those
+  are not readable by Orca (ADR 0013). A field's label is the `wx.StaticText` created just before it.
 * **Decisions** that change architecture, data formats, security or send/delete
   semantics need the owner's approval and an ADR in `docs/decisions/`.
 * **Dependencies** need a reason and a check of licence, maintenance and security.

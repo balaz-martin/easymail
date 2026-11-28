@@ -24,6 +24,7 @@ except ImportError:
         EasyMailCorePy = None
 
 from easymail.actions.registry import get_default_registry
+from easymail.ui.a11y_controls import gtk_accessibility_filter
 from easymail.ui.main_window import EasyMailMainWindow
 
 
@@ -96,6 +97,13 @@ class EasyMailApp(wx.App):
         #: set by the main window; EasyMail starts again after a clean shutdown
         self.restart_requested = False
         super().__init__(*args, **kwargs)
+
+    if wx.Platform == "__WXGTK__":
+        def FilterEvent(self, event: wx.Event) -> int:
+            """GTK: accessible names for Orca (wx's SetName does not reach
+            AT-SPI); see easymail.ui.a11y_controls. Defined only on GTK, so
+            other platforms do not pay for a Python call per event."""
+            return gtk_accessibility_filter(event)
 
     def OnInit(self) -> bool:
         # Unhandled errors (also in event handlers and worker threads) are

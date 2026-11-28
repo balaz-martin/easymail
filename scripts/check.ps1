@@ -51,6 +51,11 @@ if (Test-Path $Ruff) {
     Write-Host "`n==== ruff check: skipped (ruff not installed in $Venv; install requirements-dev.lock)" -ForegroundColor Yellow
 }
 Invoke-Step "pytest" { & $Python -m pytest -q }
+# The list and tree controls Linux uses (wx.dataview, read by Orca), here on Windows.
+Invoke-Step "pytest (DataView controls, as on Linux)" {
+    $env:EASYMAIL_DATAVIEW = "1"
+    try { & $Python -m pytest -q } finally { Remove-Item Env:EASYMAIL_DATAVIEW -ErrorAction SilentlyContinue }
+}
 
 if ($Audit) {
     # A known vulnerability fails the check; "unmaintained" notices are shown, not fatal.

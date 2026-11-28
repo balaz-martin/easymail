@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 import wx
 
+from easymail.ui.a11y_controls import report_list_class
+
 from easymail.actions.registry import ActionRegistry, ActionScope, get_default_registry
 from easymail.ui.message_tools import SCOPE_LABELS
 from easymail.ui.shortcuts import RESERVED_SHORTCUTS, format_shortcut, parse_shortcut
@@ -141,7 +143,7 @@ class ShortcutManagerDialog(wx.Dialog):
         self.chk_safe.SetValue(self.safe_single_letter)
         sizer.Add(self.chk_safe, 0, wx.ALL, 10)
 
-        self.list_table = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME)
+        self.list_table = report_list_class()(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME)
         self.list_table.SetName("Tabulka klávesových zkratek")
         for i, (title, width) in enumerate([("Akce", 260), ("Oblast", 130), ("Zkratka", 130), ("Stav", 170), ("Výchozí", 110)]):
             self.list_table.InsertColumn(i, title, width=width)

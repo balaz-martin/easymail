@@ -8,6 +8,8 @@ import uuid
 from typing import Any, Dict, List, Optional
 import wx
 
+from easymail.ui.a11y_controls import report_list_class
+
 from easymail.ui.composer_window import extract_email_address
 
 
@@ -46,7 +48,7 @@ class ContactsDialog(wx.Dialog):
         sizer.Add(filter_sizer, 0, wx.EXPAND | wx.ALL, 10)
 
         # Contacts list
-        self.list_ctrl = wx.ListCtrl(
+        self.list_ctrl = report_list_class()(
             panel,
             style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
         )

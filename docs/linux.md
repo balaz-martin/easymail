@@ -242,11 +242,24 @@ vyžaduje plnou použitelnost s Orcou bez zvláštního můstku (§11).
   neohlašovala fokus, zkuste pro porovnání `GDK_BACKEND=x11 scripts/linux-run.sh`
   a výsledek zapište do protokolu.
 
-**Na co se zaměřit.** Na Windows dávají ovládacím prvkům jména pro odečítače
-`SetName` a MSAA. Na GTK 3 wxWidgets jméno okna nemusí předat do ATK, takže
-Orca může u některých polí číst jen typ prvku („textové pole“) bez popisku, nebo
-popisek odhadne z okolního textu. To je hlavní neznámá linuxové verze a
-nejdůležitější část ručního testu ([protokol](linux-test-protocol.md), část I).
+**Jak je přístupnost na Linuxu řešená** ([ADR 0013](decisions/0013-native-gtk-lists-for-orca.md)):
+
+* Strom složek, seznam zpráv a tabulky (účty, kontakty, pravidla, klávesové
+  zkratky) jsou na Linuxu nativní GtkTreeView (`wx.dataview`). Orca je čte
+  jako strom a tabulku: název složky, úroveň, rozbalení, buňky řádku
+  a záhlaví sloupců. (Běžné `wx.ListCtrl` / `wx.TreeCtrl` jsou na GTK
+  kreslené prvky bez AT-SPI, Orca na nich mlčela.)
+* Jména polí (popisek před polem, stejně jako na Windows) nastavuje EasyMail
+  přes ATK při zobrazení okna a při přesunu fokusu.
+* Tab v hlavním okně: strom složek, hledání, seznam zpráv, text zprávy.
+  Ctrl+1 / Ctrl+2 / Ctrl+3 skočí přímo na strom, seznam a náhled.
+* Pro srovnání lze vynutit staré prvky: `EASYMAIL_DATAVIEW=0 scripts/linux-run.sh`
+  (Orca na nich mlčí; jen pro hlášení chyb).
+
+**Na co se zaměřit:** čte Orca názvy všech polí a tlačítek, řádky seznamu
+zpráv (stav, odesílatel, předmět, datum) a složky ve stromu včetně
+rozbalení? Zvláště velké složky: je pohyb šipkami plynulý? Nejdůležitější část
+ručního testu ([protokol](linux-test-protocol.md), část I).
 
 ## 8. Kde jsou data a jak je smazat
 
