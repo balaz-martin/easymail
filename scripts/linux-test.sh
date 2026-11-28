@@ -104,6 +104,13 @@ else
     skip "pytest" "neither xvfb-run nor a display"
 fi
 
+# Keyboard focus needs the real desktop (window manager): Tab order of the main window.
+if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+    run "Tab order (desktop)" env EASYMAIL_FOCUS_TESTS=1 python -m pytest -q tests/python/test_tab_order.py
+else
+    skip "Tab order (desktop)" "no desktop session"
+fi
+
 if [[ "$IT" == 1 ]]; then
     it() {
         scripts/integration-server.sh || return 1

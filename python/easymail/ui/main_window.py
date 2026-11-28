@@ -904,10 +904,24 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
             pass
 
     def _init_layout(self) -> None:
-        """Create the three primary panes with accessibility attributes (§10.1)."""
+        """Create the three primary panes with accessibility attributes (§10.1).
+
+        Everything sits on one root wx.Panel: a panel, not the frame, runs wx's
+        keyboard navigation. Without it GTK moves Tab only between native GTK
+        widgets (search box, message text) and skips the folder tree and the
+        message list, which are wx's own controls there (Fedora, Orca).
+        """
+        self.root_panel = wx.Panel(self, style=wx.TAB_TRAVERSAL)
+        self.root_panel.SetName("Hlavní okno EasyMail")
+        root_sizer = wx.BoxSizer(wx.VERTICAL)
+        self.root_panel.SetSizer(root_sizer)
+        frame_sizer = wx.BoxSizer(wx.VERTICAL)
+        frame_sizer.Add(self.root_panel, 1, wx.EXPAND)
+        self.SetSizer(frame_sizer)
         self.splitter_horizontal = wx.SplitterWindow(
-            self, style=wx.SP_3D | wx.SP_LIVE_UPDATE
+            self.root_panel, style=wx.SP_3D | wx.SP_LIVE_UPDATE
         )
+        root_sizer.Add(self.splitter_horizontal, 1, wx.EXPAND)
         self.splitter_vertical = wx.SplitterWindow(
             self.splitter_horizontal, style=wx.SP_3D | wx.SP_LIVE_UPDATE
         )
@@ -1035,6 +1049,9 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
         self.splitter_horizontal.SplitVertically(
             self.tree_folders, self.splitter_vertical, 240
         )
+        # Tab order follows creation order; the tree was created after the right
+        # pane, so it would come last. Folders, then search, list and preview.
+        self.tree_folders.MoveBeforeInTabOrder(self.splitter_vertical)
 
         self.preview_visible = True
 

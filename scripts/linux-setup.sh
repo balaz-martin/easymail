@@ -71,7 +71,7 @@ if [[ "$FAMILY" == fedora ]]; then
     WX_OPTIONAL=(python3-wxpython4-webview)
     WX_BUILD=(gtk3-devel webkit2gtk4.1-devel libnotify-devel SDL2-devel freeglut-devel
               libjpeg-turbo-devel libpng-devel libtiff-devel)
-    install() { sudo dnf install -y "$@"; }
+    pkg_install() { sudo dnf install -y "$@"; }
     install_optional() { sudo dnf install -y --skip-unavailable "$@" || true; }
     step "dnf install"
 else
@@ -82,20 +82,20 @@ else
     WX_OPTIONAL=(python3-wxgtk-webview4.0)
     WX_BUILD=(libgtk-3-dev libwebkit2gtk-4.1-dev libnotify-dev libsdl2-dev freeglut3-dev
               libjpeg-dev libpng-dev libtiff-dev)
-    install() { sudo apt-get install -y --no-install-recommends "$@"; }
+    pkg_install() { sudo apt-get install -y --no-install-recommends "$@"; }
     install_optional() {
         local p
-        for p in "$@"; do install "$p" || echo "NOTE: optional package $p not installed." >&2; done
+        for p in "$@"; do pkg_install "$p" || echo "NOTE: optional package $p not installed." >&2; done
     }
     step "apt-get install"
     sudo apt-get update
 fi
-install "${PKGS[@]}"
+pkg_install "${PKGS[@]}"
 install_optional "${OPTIONAL[@]}"
 if [[ "$WX_SOURCE" == 1 ]]; then
-    install "${WX_BUILD[@]}"
+    pkg_install "${WX_BUILD[@]}"
 else
-    install "${WX_PKGS[@]}"
+    pkg_install "${WX_PKGS[@]}"
     install_optional "${WX_OPTIONAL[@]}"
 fi
 
