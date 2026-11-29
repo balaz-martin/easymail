@@ -82,7 +82,7 @@ Při chybě přiložte souhrn a log kroku z `target/linux-test/`.
 |---|---|---|---|
 | E1 | Ctrl+1 / Ctrl+2 / Ctrl+3 | fokus: strom složek / seznam zpráv / náhled | |
 | E2 | Otevření zprávy (Enter), F8 náhled | text zprávy čitelný, prostý text; vzdálený obsah se nenačte | |
-| E3 | Ctrl+Q přečteno/nepřečteno, hvězdička | stav se změní i na serveru | |
+| E3 | Ctrl+Shift+M přečteno/nepřečteno, hvězdička | stav se změní i na serveru | |
 | E4 | Ctrl+Shift+V přesun, Ctrl+Shift+Y kopie | zpráva je v cílové složce, i na serveru | |
 | E5 | Delete (do koše), Shift+Delete (trvale, s potvrzením) | jen vybraná zpráva; ostatní nedotčené | |
 | E6 | Alt+1 přílohy: uložit přílohu | soubor uložen; před otevřením spustitelného souboru varování | |
@@ -104,6 +104,7 @@ Při chybě přiložte souhrn a log kroku z `target/linux-test/`.
 | F5 | Odeslání bez sítě (vypnout Wi-Fi) | zpráva čeká v k odeslání; po připojení odejde (Ctrl+M) | |
 | F6 | Přerušení spojení během odesílání | stav „doručení nejisté“; **nikdy se automaticky neodešle znovu** | |
 | F7 | Ukončení aplikace s rozepsanou zprávou | dotaz na uložení; nic se neztratí | |
+| F8 | Ctrl+Q s rozepsanou zprávou, v dotazu „Pokračovat v úpravách“ | EasyMail běží dál, editor je vpředu; bez rozepsané zprávy Ctrl+Q aplikaci ukončí | |
 
 ## G. Offline a odolnost
 
@@ -144,6 +145,7 @@ zapište: kde (okno, prvek), co Orca řekla, co měla říct.
 | I5 | Náhled a okno zprávy | text zprávy čitelný po řádcích a znacích (Orca: čtení textu, ne jen celek) | |
 | I6 | Editor zprávy | popisky Komu, Kopie, Skrytá kopie, Předmět, Text; ohlášení přidání přílohy | |
 | I7 | Menu (F10 / Alt) | všechny položky čteny s klávesovou zkratkou; zaškrtávací a přepínací stav ohlášen | |
+| I7a | Levý Alt sám (stisk a puštění) | otevře se nabídka Soubor, Orca ji přečte s první položkou; pravý Alt (AltGr) ani Alt+písmeno nic navíc nedělá; nastavení je na konci nabídky Úpravy | |
 | I8 | Dialogy (Nastavení, Pravidla, Správa účtů, Přesun do složky, Hledání) | název dialogu, popisky všech prvků, výchozí tlačítko, Escape zavře | |
 | I9 | Chybové a potvrzovací dialogy | Orca přečte celý text dialogu automaticky | |
 | I10 | Ohlášení na pozadí (nová pošta, odesláno, chyba synchronizace) | Orca je přečte bez přesunu fokusu | |

@@ -2087,6 +2087,21 @@ class EasyMailMainWindow(
 
     def on_close(self, event: wx.CloseEvent) -> None:
         """Safe shutdown."""
+        # Open composers first: "Pokračovat v úpravách" (or a draft that could
+        # not be saved) keeps EasyMail running, the text is never lost (§12).
+        # Ctrl+Q quits from anywhere on Linux, so this matters (ADR 0015).
+        for composer in list(self.open_composers):
+            try:
+                closed = composer.Close()
+            except Exception:
+                closed = True
+            if not closed and event.CanVeto():
+                event.Veto()
+                try:
+                    composer.Raise()
+                except Exception:
+                    pass
+                return
         if hasattr(self, "event_timer") and self.event_timer.IsRunning():
             self.event_timer.Stop()
         if hasattr(self, "_coalescing_timer") and self._coalescing_timer and self._coalescing_timer.IsRunning():
@@ -2101,11 +2116,6 @@ class EasyMailMainWindow(
         for reader in list(self.open_readers):
             try:
                 reader.Close()
-            except Exception:
-                pass
-        for composer in list(self.open_composers):
-            try:
-                composer.Close()
             except Exception:
                 pass
         event.Skip()

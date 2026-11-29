@@ -111,7 +111,9 @@ def test_registry_allows_same_shortcut_in_non_overlapping_scopes():
 
 
 def test_core_shortcuts_match_specification_table():
-    registry = get_default_registry()
+    # The specification's table is the Windows one; Linux differs only where
+    # ADR 0015 says so (test_linux_conventions.py).
+    registry = ActionRegistry(platform="win32")
     mapping = {
         "msg.new": "Ctrl+N",
         "folder.new": "Ctrl+Shift+N",

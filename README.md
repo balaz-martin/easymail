@@ -46,6 +46,9 @@ The normative specification is
   of the message list and their spoken order can be chosen (context menu,
   Sloupce); compact rows for Braille displays; single-letter shortcuts are off by
   default and every shortcut can be changed.
+* **At home on Linux:** Ctrl+Q quits, the left Alt key opens the menu bar,
+  Settings are in the Edit menu ([ADR 0015](docs/decisions/0015-linux-desktop-conventions.md));
+  Windows keeps its own conventions.
 
 ## Installation
 

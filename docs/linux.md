@@ -258,7 +258,22 @@ vyžaduje plnou použitelnost s Orcou bez zvláštního můstku (§11).
 * Jména polí (popisek před polem, stejně jako na Windows) nastavuje EasyMail
   přes ATK při zobrazení okna a při přesunu fokusu.
 * Tab v hlavním okně: strom složek, hledání, seznam zpráv, text zprávy.
-  Ctrl+1 / Ctrl+2 / Ctrl+3 skočí přímo na strom, seznam a náhled.
+  Ctrl+1 / Ctrl+2 / Ctrl+3 skočí přímo na strom, seznam a náhled. Záhlaví
+  sloupců tabulek nejsou zastávkou Tab (Orca je čte u buněk).
+
+**Rozdíly oproti Windows** (zvyklosti linuxových prostředí,
+[ADR 0015](decisions/0015-linux-desktop-conventions.md)):
+
+* **Ctrl+Q** ukončí EasyMail (Alt+F4 zavře okno přes správce oken). Rozepsaná
+  zpráva se neztratí: zvolíte-li v dotazu „Pokračovat v úpravách“, EasyMail
+  běží dál a editor je vpředu.
+* **Ctrl+Shift+M** přepne zprávu přečtená / nepřečtená (na Windows Ctrl+Q).
+* **Levý Alt** stisknutý a puštěný samostatně otevře nabídku Soubor, jako na
+  Windows (F10 funguje také). Pravý Alt (AltGr) píše znaky a menu neotevírá;
+  Alt v kombinaci s jinou klávesou (Alt+Tab, Alt+Shift, Alt+písmeno) také ne.
+* **Nastavení** je na konci nabídky Úpravy (na Windows v Nástrojích); Ctrl+,
+  funguje všude.
+* Všechny zkratky lze změnit v Nástroje, Klávesové zkratky (Ctrl+Alt+K).
 * Pro srovnání lze vynutit staré prvky: `EASYMAIL_DATAVIEW=0 scripts/linux-run.sh`
   (Orca na nich mlčí; jen pro hlášení chyb).
 
@@ -385,9 +400,9 @@ Přístupnost se ptá na buňku tabulky ve chvíli, kdy v ní není vybraný ř�
 EasyMail i Orca dál fungují normálně; hlášení se prověřuje ([záznam testu](test-runs/2026-11-fedora43.md)).
 Pokud se po něm Orca odmlčí, napište, v kterém seznamu a po jakém kroku.
 
-**Tab se zastaví i na záhlaví tabulky.** U seznamu zpráv a tabulek
-(GtkTreeView) je záhlaví sloupců samostatná zastávka Tabu; Orca ho přečte
-a dalším Tabem se pokračuje. Je to chování GTK, ne chyba.
+**Tab se zastaví na záhlaví tabulky.** Od 2026-11-29 se to stát nemá: EasyMail
+záhlaví sloupců vyřadí z pořadí Tab (Orca je čte u buněk, ADR 0013 bod 4).
+Pokud se Tab na záhlaví přesto zastaví, napište, v kterém okně a tabulce.
 
 **Orca u stromu nebo seznamu mlčí.** Zkontrolujte, že běží nová verze
 (`git pull`) a nejsou vynucené staré prvky: proměnná `EASYMAIL_DATAVIEW` nesmí

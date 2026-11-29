@@ -55,11 +55,16 @@ Add a section per run below with date, tester, configuration and findings
   ([run record](test-runs/2026-11-fedora43.md)) and reports every check as
   passed ("orca na linuxu bez problémů přístupnost, všechny kontroly jsou
   ok"). Not run: Braille display (none connected), Wayland (X11 only).
-* Observation, accepted: Tab also stops on the column header of a table
-  (GtkTreeView); Orca reads it and the next Tab goes on. Not a defect for the
-  project owner.
+* Observation, later fixed: Tab also stopped on the column headers of a
+  table (GtkTreeView). First accepted, then fixed on the owner's request (see
+  below).
 * Defects found and fixed during the run: Orca silent on lists and trees
   (native GTK controls, ADR 0013); the process stayed alive without a window
   after closing while a large sync was running; Left / Right did not collapse
   or expand the folder tree; Tab order in the main window verified over AT-SPI
-  (tree, search, message list, preview).
+  (tree, search, message list, preview); Tab stopped on the column headers of
+  the message list (fixed, ADR 0013 item 4, confirmed by the owner with Orca);
+  quitting did not wait for a composer kept open (fixed, ADR 0015).
+* Linux conventions on the owner's request (ADR 0015), confirmed with Orca:
+  Ctrl+Q quits, Ctrl+Shift+M toggles read, the left Alt alone opens the menu
+  bar, Settings at the end of the Edit menu.

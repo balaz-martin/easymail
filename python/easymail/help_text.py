@@ -24,9 +24,10 @@ Mezi částmi se přesouváte uvedenými zkratkami nebo klávesou Tab. Ve stromu
 složek Enter otevře složku a přesune vás rovnou do seznamu zpráv. Šipky vlevo
 a vpravo sbalí a rozbalí účet nebo složku s podsložkami.
 
-Všechny příkazy najdete v nabídkách (Alt). Zkratky, které právě platí, ukáže
-příkaz [help.shortcuts]. Stavový řádek dole oznamuje průběh a výsledek každé
-akce; odečítač ho čte automaticky.
+Všechny příkazy najdete v nabídkách (levý Alt nebo F10). Zkratky, které právě
+platí, ukáže příkaz [help.shortcuts]. Stavový řádek dole oznamuje průběh
+a výsledek každé akce; odečítač ho čte automaticky. EasyMail ukončíte příkazem
+[app.exit] v nabídce Soubor; rozepsanou zprávu vám předtím nabídne uložit.
 """),
     ("Účty", """\
 Účty spravujete v nabídce Soubor, [tools.accounts].
@@ -232,7 +233,7 @@ zadat hned, nebo později ve Správě účtů tlačítkem Upravit; účty Gmail
 a Microsoft 365 se znovu přihlásí tlačítkem Přihlásit znovu.
 """),
     ("Nastavení a klávesové zkratky", """\
-Nastavení otevřete v nabídce Nástroje, [tools.settings]. Kategorie: Obecné,
+Nastavení otevřete v nabídce {settings_menu}, [tools.settings]. Kategorie: Obecné,
 Zobrazení, Vzhled a čitelnost, Přístupnost, Synchronizace, Soukromí
 a zabezpečení, Vytváření zpráv, Úložiště.
 
@@ -314,5 +315,10 @@ def reflow(text: str) -> str:
     return "\n".join(out)
 
 
-def chapters(registry: Optional[Any]) -> List[Tuple[str, str]]:
-    return [(title, reflow(resolve(text, registry))) for title, text in CHAPTERS]
+def chapters(registry: Optional[Any], platform: Optional[str] = None) -> List[Tuple[str, str]]:
+    # The menu with Settings differs per platform (ADR 0015); imported here:
+    # easymail.ui.menu needs wx, this module is plain text otherwise.
+    from easymail.ui.menu import settings_menu_name
+
+    menu = settings_menu_name(platform)
+    return [(title, reflow(resolve(text.replace("{settings_menu}", menu), registry))) for title, text in CHAPTERS]

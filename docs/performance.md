@@ -123,6 +123,13 @@ rests for 120 ms; work for a folder that was left is skipped.
 
 ## Open
 
+* **Live new mail with a screen reader on Linux (found 2026-11-29).** With
+  GTK's AT-SPI bridge loaded (Orca running), merging 200 new messages into a
+  list of 20,000 takes about 85 ms on the GUI thread (23 ms without the
+  bridge; limit 50 ms). `test_large_folder_never_blocks_the_gui_thread` runs
+  without the bridge and does not see it. Likely the accessibility events GTK
+  sends for the changed rows; to be measured and fixed.
+
 * The reference PC of §10.5 is not defined yet; repeat these measurements there.
 * Not measured yet: a search announcing progress when it is slow, startup time,
   memory use with 100,000 messages (only headers are kept in memory; bodies are

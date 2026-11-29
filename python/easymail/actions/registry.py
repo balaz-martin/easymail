@@ -4,9 +4,15 @@ All menu items, keyboard shortcuts and assistive announcements originate here.
 Single-letter shortcuts are disabled by default per sections 11.1 and 13.
 """
 
+import sys
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Dict, List, Optional
+
+
+def is_linux_platform(platform: Optional[str] = None) -> bool:
+    """Linux desktop conventions apply (shortcuts, menu layout; ADR 0015)."""
+    return (platform or sys.platform).startswith("linux")
 
 
 class ActionScope(str, Enum):
@@ -42,10 +48,23 @@ class Action:
     # Rendered as one of a group of radio items (the current sort key, the
     # current filter): screen readers say which one is chosen.
     radio_group: Optional[str] = None
+    # Default on Linux when it differs from the specification's (Windows)
+    # default: Ctrl+Q quits there, as in GNOME and Thunderbird (ADR 0015).
+    linux_shortcut: Optional[str] = None
 
 
-def create_default_actions() -> List[Action]:
-    """Return all defined actions of EasyMail (sections 13 and 26)."""
+def create_default_actions(platform: Optional[str] = None) -> List[Action]:
+    """Return all defined actions of EasyMail (sections 13 and 26), with the
+    default shortcuts of the platform (`sys.platform` when not given)."""
+    actions = _actions()
+    if is_linux_platform(platform):
+        for action in actions:
+            if action.linux_shortcut:
+                action.default_shortcut = action.linux_shortcut
+    return actions
+
+
+def _actions() -> List[Action]:
     return [
         # File / Soubor
         Action(
@@ -135,6 +154,7 @@ def create_default_actions() -> List[Action]:
             description_cs="Ukončit aplikaci EasyMail",
             scope=ActionScope.GLOBAL,
             default_shortcut="Alt+F4",
+            linux_shortcut="Ctrl+Q",
             announcement_template="Ukončení aplikace",
         ),
         # Edit / Úpravy
@@ -505,6 +525,7 @@ def create_default_actions() -> List[Action]:
             description_cs="Přepnout stav přečtení zprávy",
             scope=ActionScope.MESSAGE_LIST,
             default_shortcut="Ctrl+Q",
+            linux_shortcut="Ctrl+Shift+M",
             single_letter="M",
             announcement_template="Stav přečtení změněn",
         ),
@@ -699,11 +720,11 @@ def create_default_actions() -> List[Action]:
 class ActionRegistry:
     """Central registry of actions, shortcuts and availability."""
 
-    def __init__(self, actions: Optional[List[Action]] = None):
+    def __init__(self, actions: Optional[List[Action]] = None, platform: Optional[str] = None):
         # Safe single-letter mode (§27.3, §28): while on, no single letter does anything.
         self.safe_single_letter = True
         self._actions: Dict[str, Action] = {}
-        for action in (actions or create_default_actions()):
+        for action in (actions or create_default_actions(platform)):
             self.register(action)
         self.validate()
 

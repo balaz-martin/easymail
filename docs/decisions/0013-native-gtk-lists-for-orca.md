@@ -93,7 +93,8 @@ Orca. Changed during the test:
   terminal (a table cell asked for without a current row); it does not affect
   Orca, the message stays to be looked into.
 * The whole Linux test protocol passed with Orca (project owner,
-  2026-11-29); Tab also stops on a table's column header, which is accepted.
+  2026-11-29). Tab also stopped on a table's column headers: first accepted,
+  then fixed on the owner's request (Decision, item 4).
 
 ## Consequences
 

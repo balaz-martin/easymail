@@ -6,7 +6,7 @@ Accessibility & screen reader design (§10.4, §11):
   - Reads security warnings first without stealing user focus
   - Alt+1 focuses attachments list
   - Alt+2 extracts and displays links with phishing check (§9.3)
-  - Ctrl+Q toggles read/unread state
+  - Ctrl+Q toggles read/unread state (Linux: Ctrl+Shift+M, ADR 0015)
   - Ctrl+R opens reply, Ctrl+Shift+R opens reply-all, Ctrl+L opens forward (§13)
 """
 

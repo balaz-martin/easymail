@@ -77,7 +77,7 @@ SETTINGS: List[Setting] = [
             ["status", "sender", "subject", "date", "size"], kind="columns"),
     Setting("display.mark_read_on_view", "display", "Označit zprávu jako přečtenou po zobrazení",
             "Zpráva vybraná v seznamu nebo otevřená v okně se označí jako přečtená (i na serveru). "
-            "Vypnuto: jen ručně (Ctrl+Q).", True),
+            "Vypnuto: jen ručně (Zpráva, Označit jako přečtené nebo nepřečtené).", True),
     Setting("display.mark_read_delay", "display", "Prodleva před označením jako přečtené (sekundy)",
             "Jak dlouho musí zpráva zůstat vybraná, než se označí jako přečtená. Při procházení "
             "seznamu šipkami se tak neoznačí zprávy, přes které jen přejdete. 0 znamená ihned.",

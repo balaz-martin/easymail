@@ -9,7 +9,7 @@ from typing import Callable, Dict, List, Optional
 
 import wx
 
-from easymail.actions.registry import ActionRegistry, get_default_registry
+from easymail.actions.registry import ActionRegistry, get_default_registry, is_linux_platform
 
 from easymail import __version__ as APP_VERSION  # noqa: E402
 
@@ -61,6 +61,28 @@ MENU_LAYOUT: List[tuple] = [
 ]
 
 
+def menu_layout(platform: Optional[str] = None) -> List[tuple]:
+    """MENU_LAYOUT for the platform. Linux: Settings at the end of Edit, as
+    in GNOME applications (Úpravy, Předvolby); Windows: in Tools (§26.5).
+    ADR 0015."""
+    if not is_linux_platform(platform):
+        return MENU_LAYOUT
+    layout: List[tuple] = []
+    for title, entries in MENU_LAYOUT:
+        entries = [e for e in entries if e != "tools.settings"]
+        while entries and entries[-1] is None:
+            entries.pop()
+        if title == "Ú&pravy":
+            entries += [None, "tools.settings"]
+        layout.append((title, entries))
+    return layout
+
+
+def settings_menu_name(platform: Optional[str] = None) -> str:
+    """The menu that holds Settings, as the manual names it."""
+    return "Úpravy" if is_linux_platform(platform) else "Nástroje"
+
+
 def show_about_dialog(parent: Optional[wx.Window] = None) -> None:
     """About EasyMail (§26.6): name, version, licence, copyright and third-party components."""
     text = (
@@ -95,7 +117,7 @@ class EasyMailMenuBar(wx.MenuBar):
         self.is_checked = is_checked or (lambda _aid: False)
         self.menu_item_map: Dict[int, str] = {}
         self.items_by_action: Dict[str, List[wx.MenuItem]] = {}
-        for title, entries in MENU_LAYOUT:
+        for title, entries in menu_layout():
             self.Append(self._build_menu(entries), title)
 
     def _build_menu(self, entries: list) -> wx.Menu:
