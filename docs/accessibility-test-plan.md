@@ -68,3 +68,19 @@ Add a section per run below with date, tester, configuration and findings
 * Linux conventions on the owner's request (ADR 0015), confirmed with Orca:
   Ctrl+Q quits, Ctrl+Shift+M toggles read, the left Alt alone opens the menu
   bar, Settings at the end of the Edit menu.
+
+### 2026-11-29 (evening): Fedora 43, AT-SPI audit with Orca running
+
+* Same configuration; commit `fb96c6a`. An automated walk over AT-SPI (what
+  Orca reads) of the main window and 19 windows and dialogs, real Tab /
+  Shift+Tab key presses in 13 of them; real core, throwaway data, local
+  GreenMail. Details: [run record](test-runs/2026-11-fedora43.md).
+* Result: every control named (or labelled by its label), logical Tab order
+  without traps, initial focus as designed, table headers and cells, menu
+  items with shortcuts and check states exposed. Dialogs carry the role
+  "frame" (window type dialog, modal); the owner confirmed by ear that Orca
+  presents them, and the combo boxes, correctly.
+* Owner's verdict: accessibility with Orca on Linux meets the requirements.
+* Minor, not blocking: menu items have no mnemonics (menus and submenus do);
+  empty column headers (status column, Columns dialog, manual chapters);
+  the Settings tabs have no group name.
