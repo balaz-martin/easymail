@@ -6,7 +6,7 @@ Normative source: specification §3. Decisions: [decisions/](decisions/).
 
 ```text
 ┌──────────────────────────── Python / wxPython (GUI thread only) ───────────────────────────┐
-│ app.py · ui/main_window.py (+ main_actions.py) · reader / composer / dialogs               │
+│ app.py · ui/main_window.py (+ main_* mixins, message_list.py) · reader / composer / dialogs│
 │ actions/registry.py (Action Registry → menus, shortcuts, help) · settings.py               │
 └───────────────▲──────────────────────────── commands, queries ─────────────────▲───────────┘
                 │ events (poll_events on a wx.Timer)                              │ DTOs (JSON)

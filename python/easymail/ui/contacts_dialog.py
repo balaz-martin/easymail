@@ -1,231 +1,240 @@
-"""Contacts / Address Book manager dialog per specification sections 4.1, 15, and 26.5.
+"""Contacts / address book dialog per specification sections 4.1, 15 and 26.5.
 
-Accessible list of contacts, search filter, add contact, edit, favorite toggle, and delete.
+The encrypted database is the only contact store: every change is written
+through the core first and the list is reloaded from it afterwards, so the
+dialog never shows a contact that was not saved (or hides one that was not
+deleted). Failures are reported to the user, never swallowed.
 """
 
 import json
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+
 import wx
 
 from easymail.ui.a11y_controls import report_list_class
-
 from easymail.ui.composer_window import extract_email_address
+
+#: Columns of the contacts list: (key, header, width).
+COLUMNS = (
+    ("display_name", "Jméno", 200),
+    ("email_address", "E-mail", 240),
+    ("user_notes", "Poznámka", 180),
+    ("is_favorite", "Oblíbený", 80),
+)
+
+
+def contact_note(contact: Dict[str, Any]) -> str:
+    """The user's note; the core reports it as ``user_notes``."""
+    return str(contact.get("user_notes") or contact.get("notes") or "")
+
+
+def contact_cell(contact: Dict[str, Any], key: str) -> str:
+    if key == "is_favorite":
+        return "Ano" if contact.get("is_favorite") else "Ne"
+    if key == "user_notes":
+        return contact_note(contact)
+    return str(contact.get(key) or "")
+
+
+def matches_filter(contact: Dict[str, Any], term: str) -> bool:
+    term = term.strip().lower()
+    if not term:
+        return True
+    return any(term in contact_cell(contact, key).lower() for key in ("display_name", "email_address", "user_notes"))
+
+
+class ContactEditDialog(wx.Dialog):
+    """Create or edit one contact: name, e-mail address and note in one form."""
+
+    def __init__(self, parent: Optional[wx.Window], contact: Optional[Dict[str, Any]] = None):
+        editing = bool(contact)
+        super().__init__(parent, title="Upravit kontakt" if editing else "Nový kontakt", size=(480, 240))
+        self.SetName("Úprava kontaktu" if editing else "Nový kontakt")
+        contact = contact or {}
+        self.result: Optional[Dict[str, str]] = None
+
+        panel = wx.Panel(self)
+        grid = wx.FlexGridSizer(cols=2, vgap=6, hgap=10)
+        grid.AddGrowableCol(1, 1)
+
+        def add(label: str, value: str) -> wx.TextCtrl:
+            grid.Add(wx.StaticText(panel, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
+            ctrl = wx.TextCtrl(panel, value=value)
+            ctrl.SetName(label.rstrip(":"))
+            grid.Add(ctrl, 1, wx.EXPAND)
+            return ctrl
+
+        self.txt_name = add("Jméno:", str(contact.get("display_name") or ""))
+        self.txt_email = add("E-mailová adresa:", str(contact.get("email_address") or ""))
+        self.txt_note = add("Poznámka:", contact_note(contact))
+
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        sizer.Add(grid, 1, wx.EXPAND | wx.ALL, 10)
+        buttons = wx.StdDialogButtonSizer()
+        ok = wx.Button(panel, wx.ID_OK, label="Uložit")
+        ok.SetDefault()
+        ok.Bind(wx.EVT_BUTTON, self.on_ok)
+        buttons.AddButton(ok)
+        buttons.AddButton(wx.Button(panel, wx.ID_CANCEL, label="Zrušit"))
+        buttons.Realize()
+        sizer.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        panel.SetSizer(sizer)
+        self.SetEscapeId(wx.ID_CANCEL)
+        (self.txt_email if editing else self.txt_name).SetFocus()
+
+    def on_ok(self, _event: Optional[wx.CommandEvent]) -> None:
+        email = extract_email_address(self.txt_email.GetValue())
+        if not email or "@" not in email:
+            wx.MessageBox("Zadejte platnou e-mailovou adresu.", "Neplatná adresa", wx.OK | wx.ICON_WARNING, self)
+            self.txt_email.SetFocus()
+            return
+        self.result = {
+            "display_name": self.txt_name.GetValue().strip() or email,
+            "email_address": email,
+            "user_notes": self.txt_note.GetValue().strip(),
+        }
+        self.EndModal(wx.ID_OK)
 
 
 class ContactsDialog(wx.Dialog):
-    """Accessible Contacts / Address Book dialog."""
+    """Accessible contacts / address book dialog."""
 
-    def __init__(self, parent: wx.Window, core: Optional[Any] = None):
+    def __init__(
+        self,
+        parent: Optional[wx.Window],
+        core: Optional[Any] = None,
+        on_compose_to: Optional[Callable[[str], None]] = None,
+        open_composers: Optional[Callable[[], List[Any]]] = None,
+    ):
         super().__init__(
             parent,
-            title="Kontakty a adresář",
-            size=(750, 520),
+            title="Adresář kontaktů",
+            size=(760, 520),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
-        self.core = core
-        self.contacts: List[Dict[str, Any]] = []
-
         self.SetName("Správce kontaktů")
+        self.core = core
+        self.on_compose_to = on_compose_to
+        self.open_composers = open_composers or (lambda: [])
+        #: Every contact of the address book, as the core returned it.
+        self.contacts: List[Dict[str, Any]] = []
+        #: The contacts shown in the list (after the filter), row by row.
+        self.visible: List[Dict[str, Any]] = []
+
         self._init_ui()
         self._load_contacts()
         self.CentreOnParent()
+
+    # --- layout -----------------------------------------------------------------------------
 
     def _init_ui(self) -> None:
         panel = wx.Panel(self)
         sizer = wx.BoxSizer(wx.VERTICAL)
 
-        # Search / Filter
         filter_sizer = wx.BoxSizer(wx.HORIZONTAL)
         lbl_filter = wx.StaticText(panel, label="Hledat kontakt:")
         self.txt_filter = wx.TextCtrl(panel)
-        self.txt_filter.SetName("Pole pro vyhledání v kontaktech")
-        self.txt_filter.SetHelpText("Zadejte jméno nebo e-mail pro rychlé filtrování.")
+        self.txt_filter.SetName("Hledat kontakt")
+        self.txt_filter.SetHelpText("Zadejte jméno, e-mail nebo poznámku pro rychlé filtrování.")
         self.txt_filter.Bind(wx.EVT_TEXT, self.on_filter_changed)
-
         filter_sizer.Add(lbl_filter, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         filter_sizer.Add(self.txt_filter, 1, wx.EXPAND)
         sizer.Add(filter_sizer, 0, wx.EXPAND | wx.ALL, 10)
 
-        # Contacts list
-        self.list_ctrl = report_list_class()(
-            panel,
-            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
-        )
+        self.list_ctrl = report_list_class()(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_THEME)
         self.list_ctrl.SetName("Seznam kontaktů")
-        self.list_ctrl.InsertColumn(0, "Jméno", width=220)
-        self.list_ctrl.InsertColumn(1, "E-mail", width=260)
-        self.list_ctrl.InsertColumn(2, "Oblíbený", width=80)
-        self.list_ctrl.InsertColumn(3, "Zdroj", width=100)
-        self.list_ctrl.Bind(wx.EVT_LIST_ITEM_SELECTED, self.on_selection_changed)
+        for col, (_key, header, width) in enumerate(COLUMNS):
+            self.list_ctrl.InsertColumn(col, header, width=width)
+        self.list_ctrl.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.on_compose_message)
+        self.list_ctrl.Bind(wx.EVT_KEY_DOWN, self.on_list_key_down)
         sizer.Add(self.list_ctrl, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
-        # Action Buttons
         btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
 
-        self.btn_add = wx.Button(panel, label="Přidat kontakt...")
-        self.btn_add.SetName("Přidat nový kontakt")
-        self.btn_add.Bind(wx.EVT_BUTTON, self.on_add_contact)
-        btn_sizer.Add(self.btn_add, 0, wx.RIGHT, 6)
+        def button(label: str, name: str, handler: Callable[[Any], None]) -> wx.Button:
+            btn = wx.Button(panel, label=label)
+            btn.SetName(name)
+            btn.Bind(wx.EVT_BUTTON, handler)
+            btn_sizer.Add(btn, 0, wx.RIGHT, 6)
+            return btn
 
-        self.btn_delete = wx.Button(panel, label="Smazat kontakt")
-        self.btn_delete.SetName("Smazat vybraný kontakt")
-        self.btn_delete.Bind(wx.EVT_BUTTON, self.on_delete_contact)
-        self.btn_delete.Disable()
-        btn_sizer.Add(self.btn_delete, 0, wx.RIGHT, 6)
-
-        self.btn_toggle_fav = wx.Button(panel, label="Označit jako oblíbený")
-        self.btn_toggle_fav.SetName("Přepnout stav oblíbeného kontaktu")
-        self.btn_toggle_fav.Bind(wx.EVT_BUTTON, self.on_toggle_favorite)
-        self.btn_toggle_fav.Disable()
-        btn_sizer.Add(self.btn_toggle_fav, 0, wx.RIGHT, 6)
-
-        self.btn_compose_to = wx.Button(panel, label="Vložit do zprávy...")
-        self.btn_compose_to.SetName("Vložit vybraný kontakt do rozepsané zprávy nebo vytvořit novou zprávu")
-        self.btn_compose_to.Bind(wx.EVT_BUTTON, self.on_compose_to_contact)
-        self.btn_compose_to.Disable()
-        btn_sizer.Add(self.btn_compose_to, 0, wx.RIGHT, 10)
+        # Buttons stay enabled: with no contact selected they say so, which a
+        # screen reader user hears, instead of being skipped by Tab.
+        self.btn_add = button("Přidat kontakt...", "Přidat nový kontakt", self.on_add_contact)
+        self.btn_edit = button("Upravit...", "Upravit vybraný kontakt", self.on_edit_contact)
+        self.btn_delete = button("Smazat", "Smazat vybraný kontakt", self.on_delete_contact)
+        self.btn_toggle_fav = button("Oblíbený", "Přepnout oblíbený kontakt", self.on_toggle_favorite)
+        self.btn_compose = button("Napsat zprávu", "Napsat novou zprávu vybranému kontaktu", self.on_compose_message)
+        self.btn_insert = button("Vložit do otevřené zprávy", "Vložit vybraný kontakt do otevřené zprávy",
+                                 self.on_insert_into_composer)
+        self.btn_insert.Show(bool(self.open_composers()))
 
         btn_sizer.AddStretchSpacer(1)
-
         self.btn_close = wx.Button(panel, wx.ID_CANCEL, label="Zavřít")
-        self.btn_close.SetName("Zavřít správce kontaktů")
+        self.btn_close.SetName("Zavřít adresář")
         btn_sizer.Add(self.btn_close, 0)
 
         sizer.Add(btn_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         panel.SetSizer(sizer)
+        self.SetEscapeId(wx.ID_CANCEL)
 
-    def _load_contacts(self) -> None:
-        """Load contacts from the encrypted address book."""
+    # --- data -------------------------------------------------------------------------------
+
+    def _load_contacts(self, select_email: Optional[str] = None) -> None:
+        """Reload the address book from the encrypted database."""
         self.contacts = []
         if self.core:
             try:
                 res = self.core.query("contact.list", json.dumps({}))
-                self.contacts = json.loads(res) if isinstance(res, str) else res
-            except Exception:
-                pass
-        self._populate_list(self.contacts)
+                parsed = json.loads(res) if isinstance(res, str) else res
+                self.contacts = [c for c in parsed or [] if isinstance(c, dict)]
+            except Exception as e:
+                self._report_error("Adresář se nepodařilo načíst.", e)
+        self._populate_list(select_email)
 
-    def _populate_list(self, items: List[Dict[str, Any]]) -> None:
+    def _populate_list(self, select_email: Optional[str] = None) -> None:
+        term = self.txt_filter.GetValue()
+        self.visible = [c for c in self.contacts if matches_filter(c, term)]
         self.list_ctrl.DeleteAllItems()
-        for idx, c in enumerate(items):
-            index = self.list_ctrl.InsertItem(idx, c.get("display_name", ""))
-            self.list_ctrl.SetItem(index, 1, c.get("email_address", ""))
-            self.list_ctrl.SetItem(index, 2, "Ano" if c.get("is_favorite") else "Ne")
-            self.list_ctrl.SetItem(index, 3, c.get("source", "ruční"))
-
-        if items:
-            self.list_ctrl.Select(0)
-            self.list_ctrl.Focus(0)
-
-    def on_filter_changed(self, _event: wx.CommandEvent) -> None:
-        term = self.txt_filter.GetValue().lower().strip()
-        if not term:
-            self._populate_list(self.contacts)
+        for idx, c in enumerate(self.visible):
+            self.list_ctrl.InsertItem(idx, contact_cell(c, COLUMNS[0][0]))
+            for col, (key, _header, _width) in enumerate(COLUMNS[1:], start=1):
+                self.list_ctrl.SetItem(idx, col, contact_cell(c, key))
+        if not self.visible:
             return
+        row = 0
+        if select_email:
+            wanted = select_email.lower()
+            row = next((i for i, c in enumerate(self.visible)
+                        if str(c.get("email_address") or "").lower() == wanted), 0)
+        self.list_ctrl.Select(row)
+        self.list_ctrl.Focus(row)
+        self.list_ctrl.EnsureVisible(row)
 
-        filtered = [
-            c for c in self.contacts
-            if term in c.get("display_name", "").lower()
-            or term in c.get("email_address", "").lower()
-        ]
-        self._populate_list(filtered)
-
-    def on_selection_changed(self, _event: wx.ListEvent) -> None:
+    def selected_contact(self) -> Optional[Dict[str, Any]]:
         idx = self.list_ctrl.GetFirstSelected()
-        has_sel = (idx != wx.NOT_FOUND)
-        self.btn_delete.Enable(has_sel)
-        self.btn_toggle_fav.Enable(has_sel)
-        if hasattr(self, "btn_compose_to"):
-            self.btn_compose_to.Enable(has_sel)
+        if 0 <= idx < len(self.visible):
+            return self.visible[idx]
+        return None
 
-    def on_compose_to_contact(self, _event: wx.CommandEvent) -> None:
-        idx = self.list_ctrl.GetFirstSelected()
-        if idx == wx.NOT_FOUND or idx >= len(self.contacts):
-            return
+    def _require_selection(self, title: str) -> Optional[Dict[str, Any]]:
+        contact = self.selected_contact()
+        if contact is None:
+            wx.MessageBox("Nejprve vyberte kontakt v seznamu.", title, wx.OK | wx.ICON_INFORMATION, self)
+        return contact
 
-        contact = self.contacts[idx]
-        email_addr = contact.get("email_address", "").strip()
-        if not email_addr:
-            return
+    def _owner_of(self, email: str, except_id: Any = None) -> Optional[Dict[str, Any]]:
+        """Another contact that already has this address (addresses are unique)."""
+        wanted = email.lower()
+        for c in self.contacts:
+            if str(c.get("email_address") or "").lower() == wanted and c.get("id") != except_id:
+                return c
+        return None
 
-        parent = self.GetParent()
-        # If open composers exist in main window, insert into the active one
-        if hasattr(parent, "open_composers") and parent.open_composers:
-            active_composer = parent.open_composers[-1]
-            if hasattr(active_composer, "add_recipient"):
-                active_composer.add_recipient(email_addr)
-                wx.MessageBox(
-                    f"Adresa {email_addr} byla vložena do otevřené zprávy.",
-                    "Kontakt vložen",
-                    wx.OK | wx.ICON_INFORMATION,
-                    self,
-                )
-                self.Close()
-                return
-
-        # Otherwise open new composer addressed to this contact
-        if hasattr(parent, "open_new_composer"):
-            parent.open_new_composer(initial_draft={"to": [email_addr]})
-            self.Close()
-
-    def on_add_contact(self, _event: wx.CommandEvent) -> None:
-        dlg = wx.TextEntryDialog(self, "Zadejte e-mailovou adresu nového kontaktu:", "Nový kontakt")
-        dlg.SetName("Dialog zadání e-mailové adresy")
-        try:
-            if dlg.ShowModal() == wx.ID_OK:
-                raw_input = dlg.GetValue().strip()
-                email = extract_email_address(raw_input)
-                if not email or "@" not in email:
-                    wx.MessageBox("Zadejte platnou e-mailovou adresu.", "Neplatná adresa", wx.OK | wx.ICON_WARNING, self)
-                    return
-
-                name_dlg = wx.TextEntryDialog(self, "Zadejte jméno kontaktu (nepovinné):", "Jméno kontaktu", value=email)
-                try:
-                    name = name_dlg.GetValue().strip() if name_dlg.ShowModal() == wx.ID_OK else email
-                finally:
-                    name_dlg.Destroy()
-
-                new_contact = {
-                    "id": str(uuid.uuid4()),
-                    "email_address": email,
-                    "display_name": name or email,
-                    "is_favorite": False,
-                    "source": "manual",
-                }
-
-                if not self._store("contact.create", new_contact, "Kontakt se nepodařilo uložit."):
-                    return
-                self._load_contacts()
-        finally:
-            dlg.Destroy()
-
-    def on_delete_contact(self, _event: wx.CommandEvent) -> None:
-        idx = self.list_ctrl.GetFirstSelected()
-        if idx == wx.NOT_FOUND or idx >= len(self.contacts):
-            return
-
-        contact = self.contacts[idx]
-        confirm = wx.MessageBox(
-            f"Opravdu si přejete smazat kontakt {contact.get('display_name')} ({contact.get('email_address')})?",
-            "Smazat kontakt",
-            wx.YES_NO | wx.ICON_QUESTION,
-            self,
-        )
-        if confirm == wx.YES and self._store("contact.delete", {"id": contact.get("id")}, "Kontakt se nepodařilo smazat."):
-            self._load_contacts()
-
-    def on_toggle_favorite(self, _event: wx.CommandEvent) -> None:
-        idx = self.list_ctrl.GetFirstSelected()
-        if idx != wx.NOT_FOUND and idx < len(self.contacts):
-            c = dict(self.contacts[idx])
-            c["is_favorite"] = not c.get("is_favorite", False)
-            if self._store("contact.create", c, "Změnu oblíbeného kontaktu se nepodařilo uložit."):
-                self._load_contacts()
-                for i, item in enumerate(self.contacts):
-                    if item.get("email_address") == c.get("email_address"):
-                        self.list_ctrl.Select(i)
-                        self.list_ctrl.Focus(i)
+    def _report_error(self, failure: str, error: Exception) -> None:
+        detail = getattr(error, "message_key", None) or getattr(error, "code", None) or str(error)
+        wx.MessageBox(f"{failure}\n{detail}", "Kontakty", wx.OK | wx.ICON_ERROR, self)
 
     def _store(self, command: str, params: Dict[str, Any], failure: str) -> bool:
         """Write to the encrypted address book; the list changes only after it succeeded."""
@@ -236,6 +245,120 @@ class ContactsDialog(wx.Dialog):
             self.core.execute(command, json.dumps(params))
             return True
         except Exception as e:
-            wx.MessageBox(f"{failure}\n{getattr(e, 'code', '')} {getattr(e, 'message_key', e)}", "Kontakty",
-                          wx.OK | wx.ICON_ERROR, self)
+            self._report_error(failure, e)
             return False
+
+    # --- handlers ---------------------------------------------------------------------------
+
+    def on_filter_changed(self, _event: Optional[wx.CommandEvent]) -> None:
+        self._populate_list()
+
+    def on_list_key_down(self, event: wx.KeyEvent) -> None:
+        if event.GetKeyCode() == wx.WXK_DELETE and not event.HasAnyModifiers():
+            self.on_delete_contact(None)
+            return
+        event.Skip()
+
+    def _edit(self, contact: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+        dlg = ContactEditDialog(self, contact)
+        try:
+            return dlg.result if dlg.ShowModal() == wx.ID_OK else None
+        finally:
+            dlg.Destroy()
+
+    def on_add_contact(self, _event: Optional[wx.CommandEvent]) -> None:
+        values = self._edit(None)
+        if values is None:
+            return
+        email = values["email_address"]
+        if self._owner_of(email):
+            wx.MessageBox(f"Kontakt s adresou {email} už v adresáři je. Upravte ho tlačítkem Upravit.",
+                          "Kontakt už existuje", wx.OK | wx.ICON_WARNING, self)
+            self._populate_list(email)
+            return
+        contact = {"id": str(uuid.uuid4()), **values, "is_favorite": False, "source": "manual"}
+        if self._store("contact.create", contact, "Kontakt se nepodařilo uložit."):
+            self._load_contacts(email)
+
+    def on_edit_contact(self, _event: Optional[wx.CommandEvent]) -> None:
+        contact = self._require_selection("Upravit kontakt")
+        if contact is None:
+            return
+        values = self._edit(contact)
+        if values is None:
+            return
+        old_email = str(contact.get("email_address") or "")
+        new_email = values["email_address"]
+        params = {**values, "id": contact.get("id"), "is_favorite": bool(contact.get("is_favorite"))}
+        if new_email.lower() == old_email.lower():
+            if self._store("contact.update", params, "Změny kontaktu se nepodařilo uložit."):
+                self._load_contacts(new_email)
+            return
+        if self._owner_of(new_email, except_id=contact.get("id")):
+            wx.MessageBox(f"Adresu {new_email} už má jiný kontakt v adresáři. Změna se neuložila.",
+                          "Kontakt už existuje", wx.OK | wx.ICON_WARNING, self)
+            return
+        # The database keys contacts by address: a new address is saved as a
+        # new contact first; the old one is removed only once that succeeded.
+        params["id"] = str(uuid.uuid4())
+        if not self._store("contact.create", params, "Změny kontaktu se nepodařilo uložit."):
+            return
+        self._store("contact.delete", {"id": contact.get("id")},
+                    f"Kontakt s novou adresou je uložen, ale původní adresu {old_email} se nepodařilo odstranit.")
+        self._load_contacts(new_email)
+
+    def on_delete_contact(self, _event: Optional[wx.CommandEvent]) -> None:
+        contact = self._require_selection("Smazat kontakt")
+        if contact is None:
+            return
+        confirm = wx.MessageBox(
+            f"Opravdu si přejete smazat kontakt {contact.get('display_name')} ({contact.get('email_address')})?",
+            "Smazat kontakt",
+            wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
+            self,
+        )
+        if confirm != wx.YES:
+            return
+        row = self.list_ctrl.GetFirstSelected()
+        if self._store("contact.delete", {"id": contact.get("id")}, "Kontakt se nepodařilo smazat."):
+            self._load_contacts()
+            if self.visible:
+                row = min(max(row, 0), len(self.visible) - 1)
+                self.list_ctrl.Select(row)
+                self.list_ctrl.Focus(row)
+
+    def on_toggle_favorite(self, _event: Optional[wx.CommandEvent]) -> None:
+        contact = self._require_selection("Oblíbený kontakt")
+        if contact is None:
+            return
+        params = {
+            "id": contact.get("id"),
+            "display_name": contact.get("display_name") or "",
+            "email_address": contact.get("email_address") or "",
+            "user_notes": contact_note(contact),
+            "is_favorite": not contact.get("is_favorite", False),
+        }
+        if self._store("contact.update", params, "Změnu oblíbeného kontaktu se nepodařilo uložit."):
+            self._load_contacts(str(params["email_address"]))
+
+    def on_compose_message(self, _event: Any) -> None:
+        contact = self._require_selection("Napsat zprávu")
+        if contact is None:
+            return
+        email = str(contact.get("email_address") or "")
+        self.EndModal(wx.ID_OK)
+        if self.on_compose_to:
+            self.on_compose_to(email)
+
+    def on_insert_into_composer(self, _event: Any) -> None:
+        contact = self._require_selection("Vložit do zprávy")
+        if contact is None:
+            return
+        composers = self.open_composers()
+        if not composers:
+            wx.MessageBox("Žádná zpráva není rozepsaná.", "Vložit do zprávy", wx.OK | wx.ICON_INFORMATION, self)
+            return
+        email = str(contact.get("email_address") or "")
+        composers[-1].add_recipient(email)
+        self.EndModal(wx.ID_OK)
+        composers[-1].Raise()

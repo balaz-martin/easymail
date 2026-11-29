@@ -1889,7 +1889,9 @@ impl EasyMailCorePy {
                 && let Ok(guard) = self.database.lock()
                 && let Some(ref db) = *guard
             {
-                let _ = db.delete_contact(id);
+                // A failed delete is reported: the address book must not show
+                // a contact as removed while it is still stored.
+                db.delete_contact(id).map_err(|e| core_error_to_pyerr(&e))?;
             }
         }
 

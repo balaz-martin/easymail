@@ -326,13 +326,13 @@ def test_contacts_change_only_after_the_store_succeeded(wx_app, monkeypatch):
         core.execute.side_effect = RuntimeError("STORAGE_CORRUPT")
         dlg.list_ctrl.Select(0)
         dlg.on_toggle_favorite(None)
-        assert dlg.list_ctrl.GetItemText(0, 2) == "Ne", "failed save leaves the list as it was"
+        assert dlg.list_ctrl.GetItemText(0, 3) == "Ne", "failed save leaves the list as it was"
         core.execute.side_effect = None
         stored[0]["is_favorite"] = True
         dlg.on_toggle_favorite(None)
         sent = json.loads(core.execute.call_args[0][1])
         assert sent["is_favorite"] is True
-        assert dlg.list_ctrl.GetItemText(0, 2) == "Ano"
+        assert dlg.list_ctrl.GetItemText(0, 3) == "Ano"
     finally:
         dlg.Destroy()
 

@@ -24,6 +24,7 @@ from easymail.ui.message_tools import (
     print_message,
     shortcut_help_text,
 )
+from easymail.ui.main_support import remote_error_text
 from easymail.ui.move_dialog import folder_label
 
 SORT_LABELS = {
@@ -333,7 +334,6 @@ class MainWindowActions:
             return False
 
     def _error_text(self, error: Exception) -> str:
-        from easymail.ui.main_window import remote_error_text  # avoid an import cycle
 
         if getattr(error, "message_key", "") == "app.offline":
             return "Aplikace pracuje offline. Vypněte Soubor, Pracovat offline."
