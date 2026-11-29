@@ -59,12 +59,26 @@ before installing.
 
 ### Linux (Fedora 43, Ubuntu 26.04 / 24.04)
 
-On Fedora an RPM can be built and installed (`scripts/build-rpm.sh`; unsigned
-preview build, see [docs/linux.md](docs/linux.md), chapter 12). There is no DEB or
-Flatpak package yet; otherwise EasyMail runs from the source tree. Full guide in Czech, including troubleshooting and removal:
-**[docs/linux.md](docs/linux.md)**. EasyMail runs on Fedora 43 (tested on real hardware, also with Orca).
+EasyMail runs on Fedora 43 (tested on real hardware, also with Orca; [run
+record](docs/test-runs/2026-11-fedora43.md)). The folder tree, the message
+list and the tables are native GTK controls there, so Orca reads them
+([ADR 0013](docs/decisions/0013-native-gtk-lists-for-orca.md)). Full guide in
+Czech, including troubleshooting and removal: **[docs/linux.md](docs/linux.md)**.
 Manual test checklist for real hardware:
 [docs/linux-test-protocol.md](docs/linux-test-protocol.md).
+
+**Fedora: RPM package** (unsigned preview build, [ADR 0014](docs/decisions/0014-fedora-rpm.md),
+[docs/linux.md](docs/linux.md) chapter 12):
+
+```bash
+scripts/build-rpm.sh --deps                       # lists missing build packages (sudo dnf install ...)
+scripts/build-rpm.sh                              # -> target/rpm/RPMS/x86_64/easymail-*.rpm
+sudo dnf install target/rpm/RPMS/x86_64/easymail-*.rpm
+easymail                                          # or from the applications menu
+```
+
+There is no DEB or Flatpak package yet. **From the source tree** (any
+supported distribution, development and testing):
 
 ```bash
 git clone https://github.com/balaz-martin/easymail.git
@@ -149,7 +163,7 @@ Security problems are reported privately, never in a public issue: see
 
 ## Documents
 
-* [Linux: installation, running, testing](docs/linux.md) and [test protocol](docs/linux-test-protocol.md)
+* [Linux: installation, running, testing](docs/linux.md), [test protocol](docs/linux-test-protocol.md) and [test run records](docs/test-runs/)
 * [Product requirements and status](docs/product-requirements.md)
 * [Architecture](docs/architecture.md)
 * [Threat model](docs/threat-model.md)

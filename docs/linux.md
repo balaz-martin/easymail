@@ -375,6 +375,25 @@ certifikáty vůči systémovým kořenovým certifikátům (Fedora
 vypnout. Zkontrolujte `ca-certificates`, systémový čas a že server opravdu má
 platný certifikát pro zadaný název.
 
+**Orca hlásí aplikaci jako „__main__.py“.** Tak se jmenuje aplikace spuštěná
+ze složky projektu (`python -m easymail`, `scripts/linux-run.sh`). Po instalaci
+z balíčku RPM ([kapitola 12](#12-balíček-rpm-pro-fedoru)) se hlásí jako
+„easymail“. Na funkci to nemá vliv.
+
+**V terminálu se objeví `Atk-CRITICAL: atk_table_ref_at: assertion 'row >= 0'`.**
+Přístupnost se ptá na buňku tabulky ve chvíli, kdy v ní není vybraný řádek.
+EasyMail i Orca dál fungují normálně; hlášení se prověřuje ([záznam testu](test-runs/2026-11-fedora43.md)).
+Pokud se po něm Orca odmlčí, napište, v kterém seznamu a po jakém kroku.
+
+**Tab se zastaví i na záhlaví tabulky.** U seznamu zpráv a tabulek
+(GtkTreeView) je záhlaví sloupců samostatná zastávka Tabu; Orca ho přečte
+a dalším Tabem se pokračuje. Je to chování GTK, ne chyba.
+
+**Orca u stromu nebo seznamu mlčí.** Zkontrolujte, že běží nová verze
+(`git pull`) a nejsou vynucené staré prvky: proměnná `EASYMAIL_DATAVIEW` nesmí
+být `0` (`echo $EASYMAIL_DATAVIEW`). Strom a seznamy jsou na Linuxu nativní
+GtkTreeView ([ADR 0013](decisions/0013-native-gtk-lists-for-orca.md)).
+
 ## 11. Hlášení chyb
 
 Chyby hlaste jako [GitHub issue](https://github.com/balaz-martin/easymail/issues)

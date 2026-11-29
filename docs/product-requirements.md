@@ -25,6 +25,7 @@ verified manually with screen readers** (see [accessibility-test-plan.md](access
 | Rules (on new inbox mail; broken targets are reported) | §13 | Done |
 | Import / export: EML, MBOX (mboxrd / mboxo), vCard | §15 | Done |
 | Export / import of account settings without passwords (preview, no overwrite without confirmation) | §15, ADR 0012 | Done |
+| Linux accessibility: native GTK lists and folder tree (GtkTreeView), field names and label relations for AT-SPI | §11, ADR 0013 | Done; the whole Linux test protocol passed with Orca on Fedora 43 (project owner, 2026-11-29) |
 | Action Registry, shortcut manager, safe single-letter mode, settings | §11, §12 | Done |
 | Event log without sensitive data | §16 | Done |
 | Structured log files with rotation and size limit; diagnostic report with full preview before saving | §2.2, §16 | Done |
@@ -33,7 +34,7 @@ verified manually with screen readers** (see [accessibility-test-plan.md](access
 
 ## Not implemented or not verified
 
-* Manual accessibility runs (NVDA, JAWS, Narrator, Orca, Braille).
+* Manual accessibility runs with NVDA, JAWS, Narrator and a Braille display (Orca on Fedora 43: passed 2026-11-29).
 * Linux: Fedora 43 built, run and checked with Orca on real hardware (2026-11-29, [run record](test-runs/2026-11-fedora43.md)); unsigned RPM for Fedora (ADR 0014); Ubuntu 26.04 / 24.04 not yet run on real hardware, no DEB.
 * Trusted code-signing certificate (installer exists, signing step tested with a test certificate); update channel.
 * HTML: experimental opt-in view in the reading window only (ADR 0010, exception to §9.2); no independent security audit yet.

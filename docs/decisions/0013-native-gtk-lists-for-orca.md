@@ -52,6 +52,33 @@ of edit fields, choices and spin controls.
 * Not verified automatically: what Orca says on GTK. That is the manual test
   in `docs/linux-test-protocol.md`, part I.
 
+## Update 2026-11-29: after the first test on Fedora 43 with Orca
+
+Fedora 43 (MATE, X11), wxPython 4.2.4 / wxWidgets 3.2.8 from Fedora, Orca
+49.7 ([run record](../test-runs/2026-11-fedora43.md)): the folder tree, the
+message list and the tables are read; the project owner checked keyboard and
+Orca. Changed during the test:
+
+* Names are set only when they differ: `atk_object_set_name` sends a
+  name-changed event that Orca may read again.
+* A field is tied to its text label with the ATK relations LABELLED_BY /
+  LABEL_FOR (what `gtk_label_set_mnemonic_widget` does), not only by name;
+  wrong label relations wxGTK adds to check boxes and buttons are removed,
+  so Orca does not read a neighbour's label.
+* Dialogs set their initial focus where wx reports it.
+* Folder tree: Left collapses a folder or moves to its parent, Right expands
+  it or moves to the first subfolder, as wx.TreeCtrl on Windows (GtkTreeView
+  does not do this itself).
+* A folder that gets its first subfolder is inserted again with its children
+  (wxGTK otherwise stopped on an assertion).
+* Known: started from the source tree, Orca names the application
+  "__main__.py"; installed from the RPM (ADR 0014) it is "easymail".
+  `Atk-CRITICAL: atk_table_ref_at: assertion 'row >= 0'` can appear on the
+  terminal (a table cell asked for without a current row); it does not affect
+  Orca, the message stays to be looked into.
+* The whole Linux test protocol passed with Orca (project owner,
+  2026-11-29); Tab also stops on a table's column header, which is accepted.
+
 ## Consequences
 
 * New list or tree controls use `report_list_class()` / `folder_tree_class()`,
