@@ -39,6 +39,17 @@ of edit fields, choices and spin controls.
    only the names are missing.
 3. **Root panel** in the main window: wx's keyboard navigation runs on every
    platform; Tab order: folders, search, message list, message text.
+4. **Column headers are no Tab stops** (added 2026-11-29, found by the
+   owner with Orca). wxGTK makes every column header a clickable GtkButton,
+   and GTK then moves Tab from the rows through each header (Orca:
+   "záhlaví sloupce", the status column without a name) before the next
+   control. `ReportList` makes its headers not clickable
+   (`gtk_tree_view_set_headers_clickable`) after a column is added, on
+   `EVT_IDLE` (wxDataViewColumn::OnInternalIdle makes a header clickable
+   again once the view is realized) and when the list gets the focus.
+   EasyMail does nothing on a header click; the headers stay in the AT-SPI
+   table, so Orca still reads them with the cells. Windows ListCtrl headers
+   are no Tab stops either.
 
 ## Verification
 
@@ -49,6 +60,11 @@ of edit fields, choices and spin controls.
   `EASYMAIL_DATAVIEW=1` (the Linux controls on Windows).
 * Performance with DataView, 100,000 messages (Windows, generic DataView):
   row change p95 13 ms, folder shown 18.7 ms.
+* Column headers: `test_tab_does_not_stop_on_column_headers` (in its own
+  process: the event loop loads GTK's AT-SPI bridge when a screen reader
+  runs, which would slow the GUI timing tests) and a control test that sees
+  the Tab stops without the fix; in the running app over AT-SPI no header
+  of the message list is focusable.
 * Not verified automatically: what Orca says on GTK. That is the manual test
   in `docs/linux-test-protocol.md`, part I.
 

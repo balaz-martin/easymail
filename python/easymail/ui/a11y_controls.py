@@ -83,6 +83,11 @@ class _Atk:
         self.gtk.gtk_label_get_mnemonic_widget.restype = p
         self.gtk.gtk_label_get_mnemonic_widget.argtypes = [p]
         self.gtk.gtk_label_set_mnemonic_widget.argtypes = [p, p]
+        self.gtk.gtk_tree_view_set_headers_clickable.argtypes = [p, i]
+        self.gtk.gtk_tree_view_get_column.restype = p
+        self.gtk.gtk_tree_view_get_column.argtypes = [p, i]
+        self.gtk.gtk_tree_view_column_get_clickable.restype = i
+        self.gtk.gtk_tree_view_column_get_clickable.argtypes = [p]
         self.ok = True
 
     def accessible(self, window: wx.Window) -> Optional[int]:
@@ -125,6 +130,44 @@ class _Atk:
             return int(getter() or 0) if callable(getter) else 0
         except Exception:
             return 0
+
+    def tree_view(self, window: wx.Window) -> int:
+        """The GtkTreeView of a DataViewCtrl (inside its GtkScrolledWindow), else 0."""
+        widget = self._widget(window)
+        if widget and self.gobject.g_type_name_from_instance(widget) == b"GtkScrolledWindow":
+            widget = self.gtk.gtk_bin_get_child(widget) or 0
+        if widget and self.gobject.g_type_name_from_instance(widget) == b"GtkTreeView":
+            return widget
+        return 0
+
+    def headers_out_of_tab_order(self, window: wx.Window) -> bool:
+        """Column headers that are not buttons, so Tab does not stop on them.
+
+        wxGTK makes every column header a clickable GtkButton; GTK then moves
+        Tab from the rows to each header in turn (Orca: "záhlaví sloupce",
+        often without a name) before the next control. A Windows ListCtrl's
+        header is no Tab stop, and EasyMail does nothing on a header click.
+        The headers stay in the table for AT-SPI: Orca still reads them with
+        the cells. Measured on Fedora 43, wxGTK 3.2, Orca 49.
+
+        wxDataViewColumn::OnInternalIdle makes a column clickable again once
+        the view is realized (once per column), so this runs on idle too;
+        only a clickable header is changed. True: a header was changed."""
+        if not self.ok:
+            return False
+        view = self.tree_view(window)
+        if not view:
+            return False
+        n = 0
+        while True:
+            column = self.gtk.gtk_tree_view_get_column(view, n)
+            if not column:
+                return False
+            if self.gtk.gtk_tree_view_column_get_clickable(column):
+                break
+            n += 1
+        self.gtk.gtk_tree_view_set_headers_clickable(view, 0)
+        return True
 
     def unlink_label(self, label: wx.Window, control: wx.Window) -> bool:
         """Undo wxGTK's gtk_label_set_mnemonic_widget(label, control).
@@ -191,6 +234,17 @@ def set_accessible_description(window: wx.Window, description: str) -> bool:
         return False
     try:
         return atk.set(window, None, description)
+    except Exception:
+        return False
+
+
+def headers_out_of_tab_order(window: wx.Window) -> bool:
+    """Column headers of a DataViewCtrl that Tab skips (GTK); no-op elsewhere."""
+    atk = _atk()
+    if atk is None:
+        return False
+    try:
+        return atk.headers_out_of_tab_order(window)
     except Exception:
         return False
 
@@ -307,6 +361,19 @@ class ReportList(dv.DataViewCtrl):
         super().Bind(dv.EVT_DATAVIEW_SELECTION_CHANGED, self._on_selection_changed)
         super().Bind(dv.EVT_DATAVIEW_ITEM_ACTIVATED, self._on_activated)
         super().Bind(dv.EVT_DATAVIEW_ITEM_CONTEXT_MENU, self._on_item_context_menu)
+        # Column headers are no Tab stops (GTK); wx sends EVT_IDLE right after
+        # its OnInternalIdle, which makes them clickable again.
+        if wx.Platform == "__WXGTK__":
+            super().Bind(wx.EVT_IDLE, self._on_idle_headers)
+            super().Bind(wx.EVT_SET_FOCUS, self._on_focus_headers)
+
+    def _on_idle_headers(self, event: wx.IdleEvent) -> None:
+        event.Skip()
+        headers_out_of_tab_order(self)
+
+    def _on_focus_headers(self, event: wx.FocusEvent) -> None:
+        event.Skip()
+        headers_out_of_tab_order(self)
 
     # --- events ------------------------------------------------------------------------
 
@@ -415,6 +482,9 @@ class ReportList(dv.DataViewCtrl):
     def InsertColumn(self, col: int, heading: str, format: int = wx.LIST_FORMAT_LEFT, width: int = -1) -> int:
         self.AppendTextColumn(heading, self._column_count, width=width if width and width > 0 else -1,
                               mode=dv.DATAVIEW_CELL_INERT)
+        # wxGTK makes each new column's header clickable (a Tab stop), and
+        # again on idle once shown: see _Atk.headers_out_of_tab_order.
+        headers_out_of_tab_order(self)
         self._column_count += 1
         for row in self._rows:
             row.extend([""] * (self._column_count - len(row)))

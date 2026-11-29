@@ -272,3 +272,90 @@ def test_accessible_name_is_a_no_op_off_gtk(frame):
     assert lst.GetName() == "Seznam zpráv"
     if wx.Platform != "__WXGTK__":
         assert ac.set_accessible_name(lst, "x") is False
+
+
+_HEADERS_CHECK = r"""
+import ctypes, json, sys
+import wx
+import easymail.ui.a11y_controls as ac
+
+if sys.argv[1] == "off":
+    ac.headers_out_of_tab_order = lambda window: False
+gtk = ctypes.CDLL("libgtk-3.so.0")
+p = ctypes.c_void_p
+gtk.gtk_tree_view_get_column.restype = p
+gtk.gtk_tree_view_get_column.argtypes = [p, ctypes.c_int]
+gtk.gtk_tree_view_column_get_button.restype = p
+gtk.gtk_tree_view_column_get_button.argtypes = [p]
+gtk.gtk_widget_get_can_focus.argtypes = [p]
+
+
+def focusable(ctrl):
+    # Whether GTK can focus each column header button, i.e. Tab stops there.
+    view = ac._atk().tree_view(ctrl)
+    out = []
+    for n in range(ctrl.GetColumnCount()):
+        button = gtk.gtk_tree_view_column_get_button(gtk.gtk_tree_view_get_column(view, n))
+        out.append(bool(button and gtk.gtk_widget_get_can_focus(button)))
+    return out
+
+
+app = wx.App()
+frame = wx.Frame(None)
+panel = wx.Panel(frame)
+lst = ac.ReportList(panel, style=wx.LC_REPORT)
+lst.InsertColumn(0, "")  # the status column has an empty header
+lst.InsertColumn(1, "Předmět")
+other = wx.TextCtrl(panel)
+frame.Show()
+# GTK realizes the window in the event loop; then wx's idle processing runs
+# wxDataViewColumn::OnInternalIdle, which makes the headers clickable.
+wx.SafeYield(frame)
+result = {"shown": focusable(lst)}
+# Columns chosen again (Zobrazit > Sloupce) while the window is shown.
+lst.DeleteAllColumns()
+for n, title in enumerate(["Od", "Předmět", "Datum"]):
+    lst.InsertColumn(n, title)
+wx.SafeYield(frame)
+result["new_columns"] = focusable(lst)
+other.SetFocus()
+lst.SetFocus()
+wx.SafeYield(frame)
+result["focused"] = focusable(lst)
+result["titles"] = [lst.GetColumn(n).GetText() for n in range(lst.GetColumnCount())]
+frame.Destroy()
+print(json.dumps(result))
+"""
+
+
+def _headers_check(mode):
+    """Runs in its own process: the event loop loads GTK's AT-SPI bridge when
+    a screen reader runs, which would slow the GUI timing tests after it."""
+    import json
+    import os
+    import subprocess
+    import sys
+    src = os.path.join(os.path.dirname(__file__), "..", "..", "python")
+    env = dict(os.environ, PYTHONPATH=os.path.abspath(src) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    done = subprocess.run([sys.executable, "-c", _HEADERS_CHECK, mode], env=env, capture_output=True,
+                          text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.skipif(wx.Platform != "__WXGTK__", reason="GtkTreeView column headers (Linux)")
+def test_tab_does_not_stop_on_column_headers():
+    result = _headers_check("on")
+    assert result["shown"] == [False, False]
+    assert result["new_columns"] == [False, False, False]
+    assert result["focused"] == [False, False, False]
+    # The headers are still there for screen readers (read with the cells).
+    assert result["titles"] == ["Od", "Předmět", "Datum"]
+
+
+@pytest.mark.skipif(wx.Platform != "__WXGTK__", reason="GtkTreeView column headers (Linux)")
+def test_column_header_check_sees_wxgtk_tab_stops():
+    """The check above would notice the bug: without the fix wxGTK's headers
+    are Tab stops once the window is shown."""
+    result = _headers_check("off")
+    assert result["shown"] == [True, True]
