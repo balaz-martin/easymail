@@ -34,7 +34,7 @@ verified manually with screen readers** (see [accessibility-test-plan.md](access
 ## Not implemented or not verified
 
 * Manual accessibility runs (NVDA, JAWS, Narrator, Orca, Braille).
-* Linux build and tests on real hardware: setup, run and test scripts and the guide exist ([linux.md](linux.md)), the first run is pending; Orca with wxGTK not verified.
+* Linux: Fedora 43 built, run and checked with Orca on real hardware (2026-11-29, [run record](test-runs/2026-11-fedora43.md)); Ubuntu 26.04 / 24.04 not yet run on real hardware.
 * Trusted code-signing certificate (installer exists, signing step tested with a test certificate); update channel.
 * HTML: experimental opt-in view in the reading window only (ADR 0010, exception to §9.2); no independent security audit yet.
 * Performance measurement on the defined reference PC (§10.5); development-PC results in performance.md.

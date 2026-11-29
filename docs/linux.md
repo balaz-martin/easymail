@@ -4,10 +4,13 @@ Tento návod popisuje, jak EasyMail sestavit, spustit a otestovat na skutečném
 počítači s Linuxem. Je určený pro **Fedora 43** a **Ubuntu 26.04 LTS**; postup
 platí i pro Ubuntu 24.04 LTS (referenční distribuce specifikace) a WSL2.
 
-> **Stav (2026-11-27):** linuxové sestavení zatím nikdo nespustil na skutečném
-> hardwaru. Skripty a tento návod jsou připravené právě pro první test. Vývoj a
-> všechny dosavadní testy proběhly na Windows 11. Výsledky testu zapisujte do
-> protokolu [linux-test-protocol.md](linux-test-protocol.md).
+> **Stav (2026-11-29):** EasyMail **běží na Linuxu**. Na Fedoře 43 (MATE, X11)
+> byl sestaven a vyzkoušen na skutečném počítači: Python 3.14, wxPython 4.2.4 /
+> wxWidgets 3.2.8 z distribuce, Orca 49.7. Automatické testy (Rust i Python)
+> procházejí. Ovládání z klávesnice a práci s Orcou ověřil vlastník projektu;
+> testování pokračuje ([záznam](test-runs/2026-11-fedora43.md)). Ubuntu
+> 26.04 / 24.04 zatím na skutečném počítači vyzkoušeno nebylo. Další výsledky
+> zapisujte do protokolu [linux-test-protocol.md](linux-test-protocol.md).
 
 Zatím neexistuje balíček RPM/DEB ani Flatpak. EasyMail se spouští z vývojového
 prostředí ve složce projektu (virtuální prostředí Pythonu `.venv-linux`).
@@ -115,8 +118,8 @@ Skript lze pouštět opakovaně; už nainstalované části přeskočí nebo akt
 * Na Windows se testuje s **Pythonem 3.12 a wxPythonem 4.3.2**. Fedora 43 i
   Ubuntu 26.04 mají novější systémový Python a v distribuci zpravidla starší
   wxPython (4.2.x). Kód vyžaduje Python ≥ 3.12 a wxPython ≥ 4.2.1 a nepoužívá nic
-  specifického pro 4.3, ale tato kombinace zatím nebyla vyzkoušena. Skript
-  vypíše skutečné verze; zapište je do protokolu.
+  specifického pro 4.3. Vyzkoušeno na Fedoře 43 s Pythonem 3.14 a wxPythonem
+  4.2.4 z distribuce. Skript vypíše skutečné verze; zapište je do protokolu.
 * Na Linuxu se jako úložiště tajemství používá Secret Service přes D-Bus.
 
 ## 4. Ruční instalace (když skript selže)

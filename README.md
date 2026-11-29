@@ -61,7 +61,8 @@ before installing.
 
 There is no RPM, DEB or Flatpak package yet; EasyMail runs from the source
 tree. Full guide in Czech, including troubleshooting and removal:
-**[docs/linux.md](docs/linux.md)**. Manual test checklist for real hardware:
+**[docs/linux.md](docs/linux.md)**. EasyMail runs on Fedora 43 (tested on real hardware, also with Orca).
+Manual test checklist for real hardware:
 [docs/linux-test-protocol.md](docs/linux-test-protocol.md).
 
 ```bash
@@ -81,7 +82,8 @@ EasyMail does not start without it and never stores secrets in files.
 | Platform | Status |
 |---|---|
 | Windows 11 x64 | Development platform; tests run here. |
-| Fedora 43 x86-64, Ubuntu 26.04 LTS / 24.04 LTS x86-64 | Setup, run and test scripts ready ([docs/linux.md](docs/linux.md)); not yet built or tested on real hardware. Ubuntu 24.04 is the reference distribution of the specification. |
+| Fedora 43 x86-64 | Runs: built and tested on real hardware (2026-11-29, MATE / X11, Python 3.14, wxPython 4.2.4 / wxWidgets 3.2.8 from Fedora, Orca 49.7); automated tests pass; Orca and keyboard checked by the project owner ([run record](docs/test-runs/2026-11-fedora43.md)). |
+| Ubuntu 26.04 LTS / 24.04 LTS x86-64 | Same scripts ([docs/linux.md](docs/linux.md)); not yet run on real hardware. Ubuntu 24.04 is the reference distribution of the specification. |
 
 ## Architecture in one paragraph
 
