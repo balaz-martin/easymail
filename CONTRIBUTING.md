@@ -96,6 +96,22 @@ scripts\test-installer.ps1                        # install, start, uninstall (t
 A release is signed with the real certificate (`-Thumbprint` or
 `-CertificateFile`, with timestamp); see ADR 0007.
 
+### Fedora RPM
+
+Native package on the system Python and wxPython (ADR 0014); details in
+[docs/linux.md](docs/linux.md), chapter 12.
+
+```bash
+scripts/build-rpm.sh --deps        # build packages still missing (sudo dnf install ...)
+scripts/build-rpm.sh               # from the last commit -> target/rpm/RPMS/x86_64
+scripts/build-rpm.sh --worktree    # test build with uncommitted changes (release ".dirty")
+```
+
+A new version needs a `<release>` entry in
+`packaging/linux/io.github.balaz_martin.EasyMail.metainfo.xml`
+(`tests/python/test_linux_packaging.py` checks it). The RPM is unsigned
+until a GPG key exists; do not distribute it.
+
 UI tests must not pump the wx event loop (`wx.Yield`): the first-run account
 wizard is modal and would block the run. Run worker threads and `CallAfter`
 inline through a stub (see `run_inline` in the tests) instead.

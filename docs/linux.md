@@ -12,8 +12,10 @@ platí i pro Ubuntu 24.04 LTS (referenční distribuce specifikace) a WSL2.
 > 26.04 / 24.04 zatím na skutečném počítači vyzkoušeno nebylo. Další výsledky
 > zapisujte do protokolu [linux-test-protocol.md](linux-test-protocol.md).
 
-Zatím neexistuje balíček RPM/DEB ani Flatpak. EasyMail se spouští z vývojového
-prostředí ve složce projektu (virtuální prostředí Pythonu `.venv-linux`).
+Pro Fedoru lze sestavit **balíček RPM** ([kapitola 12](#12-balíček-rpm-pro-fedoru));
+zatím je nepodepsaný a jen na zkoušku. Balíček DEB ani Flatpak zatím není.
+Jinak se EasyMail spouští z vývojového prostředí ve složce projektu
+(virtuální prostředí Pythonu `.venv-linux`).
 
 ## Obsah
 
@@ -28,6 +30,7 @@ prostředí ve složce projektu (virtuální prostředí Pythonu `.venv-linux`).
 9. [Aktualizace na novou verzi](#9-aktualizace-na-novou-verzi)
 10. [Řešení problémů](#10-řešení-problémů)
 11. [Hlášení chyb](#11-hlášení-chyb)
+12. [Balíček RPM pro Fedoru](#12-balíček-rpm-pro-fedoru)
 
 ## 1. Požadavky
 
@@ -386,3 +389,53 @@ Chyby hlaste jako [GitHub issue](https://github.com/balaz-martin/easymail/issues
 Log ani diagnostika neobsahují hesla, tokeny, předměty, těla ani adresy. Přesto
 je před přiložením projděte. Nikdy nepřikládejte databázi, zálohy ani výstup
 `secret-tool`.
+
+## 12. Balíček RPM pro Fedoru
+
+Nativní balíček nad Pythonem a wxPythonem z Fedory (rozhodnutí
+[ADR 0014](decisions/0014-fedora-rpm.md)). Vyzkoušeno na Fedoře 43
+(2026-11-29): instalace přes `dnf`, spuštění, Orca aplikaci hlásí jako
+„easymail“. Balíček je **nepodepsaný předběžný build**: jen na zkoušku, ne k
+rozdávání.
+
+**Sestavení** (ve složce projektu):
+
+```bash
+scripts/build-rpm.sh --deps        # vypíše chybějící balíčky (sudo dnf install ...)
+scripts/build-rpm.sh               # balíček z posledního commitu
+scripts/build-rpm.sh --worktree    # zkušební balíček i s necommitnutými změnami (".dirty")
+```
+
+Skript zabalí commit a knihovny Rustu (`cargo vendor`), takže `rpmbuild` sám
+nepotřebuje síť. Zkontroluje soubor `.desktop`, metadata AppStream, načtení
+jádra do systémového Pythonu a spustí `rpmlint`. Výsledek je ve složce
+`target/rpm/RPMS/x86_64/`. Překlad jádra v Rustu trvá několik minut.
+
+**Instalace a spuštění:**
+
+```bash
+sudo dnf install target/rpm/RPMS/x86_64/easymail-*.rpm
+easymail                                     # nebo nabídka Aplikace → Internet → EasyMail
+EASYMAIL_DATA_DIR=~/.easymail-test easymail  # s oddělenými testovacími daty
+```
+
+Novější sestavení se instaluje stejným příkazem a nahradí starší. Nespouštějte
+zároveň nainstalovanou verzi a verzi ze složky projektu se stejnými daty.
+
+**Co balíček obsahuje:** `/usr/bin/easymail`, Python a jádro v Rustu v
+`/usr/lib64/python3.*/site-packages/easymail`, položku nabídky, ikonu a
+metadata AppStream (`io.github.balaz_martin.EasyMail`). Závislosti doinstaluje
+`dnf`: wxPython (`python3-wxpython4`), xdg-utils; doporučeny jsou GNOME Keyring
+nebo KWallet a libcanberra-gtk3.
+
+**Odinstalace:** balíček data v domovské složce nemaže. Hesla, klíč databáze a
+místní data smažete předem příkazem `easymail --remove-local-data`
+(viz [kapitola 8](#8-kde-jsou-data-a-jak-je-smazat)), potom:
+
+```bash
+sudo dnf remove easymail
+```
+
+**Omezení:** po přechodu Fedory na novější Python je třeba balíček sestavit
+znovu. OpenSSL je zkompilované v EasyMailu, aktualizace OpenSSL přes `dnf` se
+ho netýkají (při bezpečnostní opravě OpenSSL je potřeba nové sestavení).

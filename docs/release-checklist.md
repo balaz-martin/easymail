@@ -20,7 +20,7 @@ every item is checked. Current state for 1.0 is marked.
 - [ ] Braille output contains states and labels (manual run pending)
 - [ ] Performance targets measured on the reference machine (§10.5) — measured and met on the development PC, see [performance.md](performance.md); reference PC not defined yet
 - [ ] Migration from the previous version and rollback tested (database of the previous storage code, SQLCipher 4.5.3, opens with the current one, SQLCipher 4.20: `crates/easymail-storage/tests/compat.rs`; rollback of the application version: not tested)
-- [ ] Installer and uninstaller exist and are accessible (Inno Setup installer and automated install/start/uninstall test: done; screen-reader run of the wizard: pending)
+- [ ] Installer and uninstaller exist and are accessible (Inno Setup installer and automated install/start/uninstall test: done; screen-reader run of the wizard: pending; Fedora: RPM built with `scripts/build-rpm.sh`, installed with `dnf` and started 2026-11-29, unsigned, ADR 0014; Ubuntu DEB: pending)
 - [ ] Release artifacts signed and signatures verified (signing step built and tested with a test certificate; real certificate: missing, ADR 0007)
 - [ ] Documentation, changelog and known limitations published
 
@@ -28,6 +28,6 @@ every item is checked. Current state for 1.0 is marked.
 
 1. Pin toolchains (Rust, Python 3.12, maturin) and record versions.
 2. `cargo test --workspace`, the GreenMail integration tests (see CONTRIBUTING), `maturin build --release`, `pytest -q`.
-3. Build the installer: `scripts\build-installer.ps1 -Thumbprint <certificate>` (Windows) / package (Ubuntu, Fedora).
+3. Build the installer: `scripts\build-installer.ps1 -Thumbprint <certificate>` (Windows) / `scripts/build-rpm.sh` (Fedora; sign the RPM) / package (Ubuntu).
 4. `scripts\test-installer.ps1`, verify signatures, run the accessibility matrix on the built artifact.
 5. Back up a test profile, install over the previous version, check migration and rollback.

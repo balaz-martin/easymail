@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- EasyMail application icon: an envelope on a rounded square, high contrast. GPL-3.0-or-later. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>EasyMail</title>
+  <rect x="4" y="4" width="120" height="120" rx="24" fill="#1d4f91"/>
+  <rect x="20" y="34" width="88" height="60" rx="6" fill="#ffffff"/>
+  <path d="M22 38 L64 70 L106 38" fill="none" stroke="#1d4f91" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22 90 L52 62 M106 90 L76 62" fill="none" stroke="#1d4f91" stroke-width="5" stroke-linecap="round"/>
+</svg>

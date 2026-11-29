@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=EasyMail
+GenericName=Email Client
+GenericName[cs]=Poštovní klient
+Comment=Accessible email client for keyboard and screen readers
+Comment[cs]=Přístupný poštovní klient pro klávesnici a odečítače obrazovky
+Exec=easymail
+Icon=io.github.balaz_martin.EasyMail
+Terminal=false
+Categories=Network;Email;GTK;
+Keywords=mail;email;e-mail;IMAP;POP3;SMTP;accessibility;screen reader;Orca;
+Keywords[cs]=pošta;e-mail;email;IMAP;POP3;SMTP;přístupnost;odečítač;Orca;
+StartupNotify=true
+StartupWMClass=easymail

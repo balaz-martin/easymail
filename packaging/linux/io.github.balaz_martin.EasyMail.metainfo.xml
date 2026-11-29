@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright Martin Baláž -->
+<component type="desktop-application">
+  <id>io.github.balaz_martin.EasyMail</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>EasyMail</name>
+  <summary>Accessible email client for keyboard and screen readers</summary>
+  <summary xml:lang="cs">Přístupný poštovní klient pro klávesnici a odečítače obrazovky</summary>
+  <developer id="io.github.balaz_martin">
+    <name>Martin Baláž</name>
+  </developer>
+  <description>
+    <p>
+      EasyMail is a desktop email client built for full keyboard control and
+      screen readers such as Orca. Mail is shown as plain text by default and
+      remote content is never loaded automatically.
+    </p>
+    <p xml:lang="cs">
+      EasyMail je poštovní klient ovladatelný celý z klávesnice a s odečítači
+      obrazovky, například s Orcou. Zprávy se ve výchozím stavu zobrazují jako
+      prostý text a vzdálený obsah se nikdy nenačítá automaticky.
+    </p>
+    <ul>
+      <li>IMAP and POP3 with SMTP, TLS required unless you confirm otherwise</li>
+      <li>Local data in an encrypted database, key in the Secret Service</li>
+      <li>Durable outbox: a message is never sent twice by mistake</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.balaz_martin.EasyMail.desktop</launchable>
+  <url type="homepage">https://github.com/balaz-martin/easymail</url>
+  <url type="bugtracker">https://github.com/balaz-martin/easymail/issues</url>
+  <categories>
+    <category>Network</category>
+    <category>Email</category>
+  </categories>
+  <provides>
+    <binary>easymail</binary>
+  </provides>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.0" date="2026-11-29"/>
+  </releases>
+</component>

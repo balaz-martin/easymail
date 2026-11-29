@@ -59,8 +59,9 @@ before installing.
 
 ### Linux (Fedora 43, Ubuntu 26.04 / 24.04)
 
-There is no RPM, DEB or Flatpak package yet; EasyMail runs from the source
-tree. Full guide in Czech, including troubleshooting and removal:
+On Fedora an RPM can be built and installed (`scripts/build-rpm.sh`; unsigned
+preview build, see [docs/linux.md](docs/linux.md), chapter 12). There is no DEB or
+Flatpak package yet; otherwise EasyMail runs from the source tree. Full guide in Czech, including troubleshooting and removal:
 **[docs/linux.md](docs/linux.md)**. EasyMail runs on Fedora 43 (tested on real hardware, also with Orca).
 Manual test checklist for real hardware:
 [docs/linux-test-protocol.md](docs/linux-test-protocol.md).
