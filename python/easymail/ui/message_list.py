@@ -2,6 +2,7 @@
 so folders with thousands of messages open without blocking the GUI thread.
 """
 
+import operator
 from typing import Any, Dict, List
 import wx
 
@@ -11,6 +12,27 @@ from easymail.ui.columns_dialog import DEFAULT_COLUMNS, MESSAGE_COLUMNS, list_he
 from easymail.ui.main_actions import READ_TEXT, UNREAD_TEXT, is_unread
 from easymail.ui.reader_window import clean_header_text
 from easymail.ui.main_support import compact_date
+
+
+def _same(a: List[Any], b: List[Any]) -> bool:
+    """The same message objects in the same order (identity, not equality)."""
+    return len(a) == len(b) and all(map(operator.is_, a, b))
+
+
+def _prepended(old: List[Any], new: List[Any]) -> int:
+    """How many rows `new` adds in front of an unchanged `old`, else 0."""
+    added = len(new) - len(old)
+    if added <= 0 or new[added] is not old[0] or new[-1] is not old[-1]:
+        return 0
+    return added if _same(new[added:], old) else 0
+
+
+def _removed_one(old: List[Any], new: List[Any]) -> int:
+    """Index of the one row `new` lacks, the others unchanged, else -1."""
+    if len(new) != len(old) - 1:
+        return -1
+    i = next((n for n, same in enumerate(map(operator.is_, old, new)) if not same), len(new))
+    return i if _same(new[i:], old[i + 1:]) else -1
 
 
 class _TreeSelection:
@@ -37,7 +59,18 @@ class VirtualMessageListCtrl(report_list_class()):
         self.columns: List[str] = list(DEFAULT_COLUMNS)
 
     def set_items(self, items: List[Dict[str, Any]]) -> None:
-        self._items = items
+        old, self._items = self._items, items
+        # Linux (ReportList): new mail on top or one message gone is told to
+        # GTK as just that change, not as a new model (§10.5, ReportList.PrependItems).
+        prepend = getattr(self, "PrependItems", None)
+        if prepend is not None and old and len(items) != len(old):
+            added = _prepended(old, items)
+            if added:
+                prepend(added)
+                return
+            removed = _removed_one(old, items)
+            if removed >= 0 and self.DeleteItemAt(removed):
+                return
         self.SetItemCount(len(items))
 
     def get_items(self) -> List[Dict[str, Any]]:

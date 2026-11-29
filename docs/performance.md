@@ -120,15 +120,23 @@ rests for 120 ms; work for a folder that was left is skipped.
   go through an id index.
 * **Every row change scanned the whole list** when the message body arrived.
   The selected row is checked first now.
+* **Live new mail and deletes with a screen reader on Linux (found and fixed
+  2026-11-29).** With GTK's AT-SPI bridge loaded (Orca running) every list
+  update reset the GTK model and rebuilt every row: 200 new messages into
+  20,000 took about 85 ms on the GUI thread (106 ms measured on a shown
+  window, 483 ms at 100,000). New mail on top and one deleted or moved
+  message are now told to GTK as just that change (`ReportList.PrependItems`,
+  `ReportList.DeleteItemAt`); the selected row stays selected. Removing a
+  message from the lists takes one pass per list. Measured on Fedora 43 with
+  Orca running, shown window
+  (`test_shown_list_new_mail_and_delete_stay_within_budget`):
+
+  | Messages | 200 new on top | Delete one |
+  |---|---|---|
+  | 20,000 | 12.2 ms | 6.7 ms |
+  | 100,000 | 37.1 ms | 29.6 ms |
 
 ## Open
-
-* **Live new mail with a screen reader on Linux (found 2026-11-29).** With
-  GTK's AT-SPI bridge loaded (Orca running), merging 200 new messages into a
-  list of 20,000 takes about 85 ms on the GUI thread (23 ms without the
-  bridge; limit 50 ms). `test_large_folder_never_blocks_the_gui_thread` runs
-  without the bridge and does not see it. Likely the accessibility events GTK
-  sends for the changed rows; to be measured and fixed.
 
 * The reference PC of §10.5 is not defined yet; repeat these measurements there.
 * Not measured yet: a search announcing progress when it is slow, startup time,

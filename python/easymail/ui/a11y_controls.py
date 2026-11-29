@@ -479,6 +479,34 @@ class ReportList(dv.DataViewCtrl):
             super().Select(item)
             self.SetCurrentItem(item)
 
+    def PrependItems(self, count: int) -> None:
+        """Virtual list: `count` new rows at the top (new mail), the others
+        unchanged. GTK is told only about these rows: a Reset rebuilds every
+        row, and with GTK's AT-SPI bridge loaded (Orca running) that took
+        about 100 ms for 20,000 rows on the GUI thread (§10.5, limit 50 ms).
+        The selected row stays selected (GTK moves it down)."""
+        count = max(0, int(count))
+        if not self._virtual or not count:
+            return
+        for _ in range(count):
+            self._model.RowPrepended()
+        self._count += count
+        if self._last_row >= 0:
+            self._last_row += count
+
+    def DeleteItemAt(self, index: int) -> bool:
+        """Virtual list: the row at `index` is gone, the others unchanged
+        (a deleted or moved message). Like PrependItems, without a Reset."""
+        if not self._virtual or not 0 <= index < self._count:
+            return False
+        self._model.RowDeleted(index)
+        self._count -= 1
+        if self._last_row == index:
+            self._last_row = -1
+        elif self._last_row > index:
+            self._last_row -= 1
+        return True
+
     def InsertColumn(self, col: int, heading: str, format: int = wx.LIST_FORMAT_LEFT, width: int = -1) -> int:
         self.AppendTextColumn(heading, self._column_count, width=width if width and width > 0 else -1,
                               mode=dv.DATAVIEW_CELL_INERT)

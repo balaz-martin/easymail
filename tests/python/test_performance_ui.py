@@ -113,3 +113,70 @@ def test_live_merge_keeps_order_when_new_rows_are_not_the_newest(window):
     w._merge_incoming_messages([dict(r, date="Mon, 03 Nov 2026 10:00:00 +0100") for r in rows(0, 2)])
     assert [m["uid"] for m in w.messages][-2:] == [2, 1]
     assert w.messages[0]["uid"] == 20
+
+
+_SHOWN_WINDOW_CHECK = r"""
+import json, os, sys, time
+from unittest.mock import MagicMock
+import wx
+sys.path.insert(0, os.environ["EASYMAIL_TESTS_DIR"])
+from test_performance_ui import rows, N
+from easymail.ui.main_window import EasyMailMainWindow
+
+app = wx.App()
+core = MagicMock()
+core.list_accounts.return_value = "[]"
+core.list_messages.return_value = "[]"
+w = EasyMailMainWindow(core=core)
+w._trigger_background_list_messages = lambda force=False: None
+w.Show()
+wx.SafeYield(w)  # realized, as in the running app (and GTK's AT-SPI bridge loaded with a screen reader)
+w._apply_loaded_view(w._prepare_loaded_view(rows(0, N), w._view_snapshot(), w._order_state(), {}))
+w.list_messages.Select(500)
+selected = w.messages[500]
+start = time.perf_counter()
+w._merge_incoming_messages(rows(N, N + 200))
+live_new = (time.perf_counter() - start) * 1000
+out = {"live_new": live_new, "selected_kept": w.messages[w.list_messages.GetFirstSelected()] is selected,
+       "count": w.list_messages.GetItemCount(), "first_uid": w.messages[0]["uid"]}
+doomed = w.messages[700]
+after = w.messages[701]
+w.list_messages.Select(700)
+start = time.perf_counter()
+w._remove_message_from_list_and_refocus(str(doomed["id"]))
+out["delete"] = (time.perf_counter() - start) * 1000
+out["next_selected"] = w.messages[w.list_messages.GetFirstSelected()] is after
+out["count_after_delete"] = w.list_messages.GetItemCount()
+out["gone"] = all(m is not doomed for m in w.all_messages)
+w.Destroy()
+print(json.dumps(out))
+"""
+
+
+@pytest.mark.skipif(wx.Platform != "__WXGTK__", reason="GtkTreeView model updates (Linux)")
+def test_shown_list_new_mail_and_delete_stay_within_budget():
+    """The message list as in the running app: shown and realized. With
+    GTK's AT-SPI bridge loaded (a screen reader runs) a model Reset rebuilt
+    every row: 106 ms for 20,000 messages, 483 ms for 100,000. New mail on
+    top and one deleted message are now told to GTK as just that change.
+    In its own process: the event loop it needs must not change the timing
+    of the other tests."""
+    import json
+    import subprocess
+    import sys
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    env = dict(os.environ, EASYMAIL_TESTS_DIR=here,
+               PYTHONPATH=os.path.join(here, "..", "..", "python") + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    done = subprocess.run([sys.executable, "-c", _SHOWN_WINDOW_CHECK], env=env, capture_output=True,
+                          text=True, timeout=300)
+    assert done.returncode == 0, done.stderr[-2000:]
+    out = json.loads(done.stdout.strip().splitlines()[-1])
+    print(f"\n§10.5 shown list, {N} messages: live 200 new {out['live_new']:.1f} ms, "
+          f"delete one {out['delete']:.1f} ms")
+    assert out["count"] == N + 200 and out["first_uid"] == N + 200
+    assert out["selected_kept"], "the selected message stays selected when new mail arrives"
+    assert out["count_after_delete"] == N + 199 and out["gone"]
+    assert out["next_selected"], "after a delete the next message is selected"
+    assert out["live_new"] < GUI_BUDGET_MS, f"live new: {out['live_new']:.1f} ms"
+    assert out["delete"] < GUI_BUDGET_MS, f"delete: {out['delete']:.1f} ms"

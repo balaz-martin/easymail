@@ -13,7 +13,9 @@ Layout:
   6. Stage 4 & 5 Productivity Dialogs (Contacts, Move/Copy, Rules, Event Log, Shortcuts, Import/Export)
 """
 
+import itertools
 import json
+import operator
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -1030,11 +1032,19 @@ class EasyMailMainWindow(
 
         cur_sel = self.list_messages.GetFirstSelected()
         target_idx = preferred_index
-        if self._current_selected_msg_id:
-            for i, m in enumerate(self.messages):
-                if str(m.get("id") or m.get("uid") or "") == self._current_selected_msg_id:
-                    target_idx = i
-                    break
+        selected_id = self._current_selected_msg_id
+        if selected_id:
+            # The selected row usually still shows it: checked before searching.
+            def key_of(m: Dict[str, Any]) -> str:
+                return str(m.get("id") or m.get("uid") or "")
+
+            if 0 <= cur_sel < count and key_of(self.messages[cur_sel]) == selected_id:
+                target_idx = cur_sel
+            else:
+                for i, m in enumerate(self.messages):
+                    if key_of(m) == selected_id:
+                        target_idx = i
+                        break
         elif cur_sel != wx.NOT_FOUND and 0 <= cur_sel < count:
             target_idx = cur_sel
 
@@ -1056,20 +1066,43 @@ class EasyMailMainWindow(
     def _remove_message_from_list_and_refocus(self, msg_id: Optional[str]) -> None:
         if not msg_id:
             return
-        target_idx = -1
-        for i, m in enumerate(self.messages):
-            if str(m.get("id")) == str(msg_id) or str(m.get("uid")) == str(msg_id):
-                target_idx = i
-                break
+        key = str(msg_id)
+        # str(uid) == key for an int uid, without str() per message.
+        key_int = int(key) if key.isdigit() and str(int(key)) == key else None
 
-        self.messages = [
-            m for m in self.messages
-            if str(m.get("id")) != str(msg_id) and str(m.get("uid")) != str(msg_id)
-        ]
-        self.all_messages = [
-            m for m in self.all_messages
-            if str(m.get("id")) != str(msg_id) and str(m.get("uid")) != str(msg_id)
-        ]
+        def hit(m: Dict[str, Any]) -> bool:
+            # Same result as str(m.get("id")) == key or str(m.get("uid")) == key.
+            mid = m.get("id")
+            if mid == key or (mid.__class__ is not str and str(mid) == key):
+                return True
+            uid = m.get("uid")
+            if uid.__class__ is int:
+                return uid == key_int
+            return uid == key if uid.__class__ is str else str(uid) == key
+
+        # One pass per list (§10.5: a delete in a folder of 100,000 messages
+        # stays under 50 ms on the GUI thread).
+        hits = [i for i, m in enumerate(self.messages) if hit(m)]
+        target_idx = hits[0] if hits else -1
+        removed = self.messages[target_idx] if hits else None
+        if len(hits) == 1:
+            self.messages = self.messages[:target_idx] + self.messages[target_idx + 1:]
+        elif hits:
+            self.messages = [m for m in self.messages if not hit(m)]
+        # A full message id (not a bare uid) names one message, listed once in
+        # all_messages (see _merge_incoming_messages): found by identity.
+        j = -1
+        if len(hits) == 1 and key_int is None:
+            j = next((n for n, same in enumerate(map(operator.is_, self.all_messages, itertools.repeat(removed)))
+                      if same), -1)
+        if j >= 0:
+            self.all_messages = self.all_messages[:j] + self.all_messages[j + 1:]
+        else:
+            self.all_messages = [m for m in self.all_messages if not hit(m)]
+        if removed is not None and self._current_selected_msg_id == str(removed.get("id") or removed.get("uid") or ""):
+            # The selected message is gone: the one now in its place gets the
+            # selection, without searching the list for the deleted id.
+            self._current_selected_msg_id = None
 
         if target_idx != -1:
             self._populate_message_list(preferred_index=target_idx)
