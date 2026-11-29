@@ -43,7 +43,17 @@ def use_dataview() -> bool:
 # --------------------------------------------------------------------------------------
 
 class _Atk:
-    """ctypes access to the few GTK / ATK calls that set an accessible name."""
+    """ctypes access to the few GTK / ATK calls that set an accessible name.
+
+    Orca reads what ATK holds at the moment a control gets the focus. So
+    names are set before a window is shown, only when they differ (every
+    atk_object_set_name emits a name-changed event, which Orca may read again,
+    see ATK bug 665870 / GTK issue 6454), and a control is tied to its text
+    label by LABELLED_BY / LABEL_FOR, as gtk_label_set_mnemonic_widget does.
+    """
+
+    LABEL_FOR = 3     # AtkRelationType
+    LABELLED_BY = 4
 
     def __init__(self) -> None:
         self.ok = False
@@ -55,14 +65,24 @@ class _Atk:
             self.gobject = ctypes.CDLL("libgobject-2.0.so.0")
         except OSError:
             return
-        self.gtk.gtk_widget_get_accessible.restype = ctypes.c_void_p
-        self.gtk.gtk_widget_get_accessible.argtypes = [ctypes.c_void_p]
-        self.gtk.gtk_bin_get_child.restype = ctypes.c_void_p
-        self.gtk.gtk_bin_get_child.argtypes = [ctypes.c_void_p]
-        self.gobject.g_type_name_from_instance.restype = ctypes.c_char_p
-        self.gobject.g_type_name_from_instance.argtypes = [ctypes.c_void_p]
-        self.atk.atk_object_set_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-        self.atk.atk_object_set_description.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        p, s, i = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int
+        self.gtk.gtk_widget_get_accessible.restype = p
+        self.gtk.gtk_widget_get_accessible.argtypes = [p]
+        self.gtk.gtk_bin_get_child.restype = p
+        self.gtk.gtk_bin_get_child.argtypes = [p]
+        self.gobject.g_type_name_from_instance.restype = s
+        self.gobject.g_type_name_from_instance.argtypes = [p]
+        self.atk.atk_object_set_name.argtypes = [p, s]
+        self.atk.atk_object_set_description.argtypes = [p, s]
+        self.atk.atk_object_get_name.restype = s
+        self.atk.atk_object_get_name.argtypes = [p]
+        self.atk.atk_object_get_description.restype = s
+        self.atk.atk_object_get_description.argtypes = [p]
+        self.atk.atk_object_add_relationship.restype = i
+        self.atk.atk_object_add_relationship.argtypes = [p, i, p]
+        self.gtk.gtk_label_get_mnemonic_widget.restype = p
+        self.gtk.gtk_label_get_mnemonic_widget.argtypes = [p]
+        self.gtk.gtk_label_set_mnemonic_widget.argtypes = [p, p]
         self.ok = True
 
     def accessible(self, window: wx.Window) -> Optional[int]:
@@ -82,31 +102,106 @@ class _Atk:
                 widget = child
         return self.gtk.gtk_widget_get_accessible(widget) or None
 
-    def set(self, window: wx.Window, name: str, description: str = "") -> bool:
+    def set(self, window: wx.Window, name: Optional[str], description: str = "") -> bool:
+        """Set name (None: keep it) and description, each only when it differs."""
         if not self.ok:
             return False
         acc = self.accessible(window)
         if not acc:
             return False
-        self.atk.atk_object_set_name(acc, name.encode("utf-8"))
+        if name is not None:
+            encoded = name.encode("utf-8")
+            if self.atk.atk_object_get_name(acc) != encoded:
+                self.atk.atk_object_set_name(acc, encoded)
         if description:
-            self.atk.atk_object_set_description(acc, description.encode("utf-8"))
+            encoded = description.encode("utf-8")
+            if self.atk.atk_object_get_description(acc) != encoded:
+                self.atk.atk_object_set_description(acc, encoded)
+        return True
+
+    def _widget(self, window: wx.Window) -> int:
+        getter = getattr(window, "GetGtkWidget", None)
+        try:
+            return int(getter() or 0) if callable(getter) else 0
+        except Exception:
+            return 0
+
+    def unlink_label(self, label: wx.Window, control: wx.Window) -> bool:
+        """Undo wxGTK's gtk_label_set_mnemonic_widget(label, control).
+
+        wxGTK makes every wx.StaticText the mnemonic label of the window
+        created after it. For a control with its own text (check box, radio
+        button, button) that adds a wrong LABELLED_BY, so Orca reads the
+        unrelated text first ("description of the previous option, check box
+        name")."""
+        if not self.ok:
+            return False
+        label_widget, control_widget = self._widget(label), self._widget(control)
+        if not label_widget or not control_widget:
+            return False
+        if self.gobject.g_type_name_from_instance(label_widget) != b"GtkLabel":
+            return False
+        if self.gtk.gtk_label_get_mnemonic_widget(label_widget) != control_widget:
+            return False
+        self.gtk.gtk_label_set_mnemonic_widget(label_widget, None)
+        return True
+
+    def relate(self, label: wx.Window, control: wx.Window) -> bool:
+        """LABELLED_BY / LABEL_FOR between a text label and its control.
+        atk_object_add_relationship adds nothing when the pair exists already."""
+        if not self.ok:
+            return False
+        label_acc, control_acc = self.accessible(label), self.accessible(control)
+        if not label_acc or not control_acc:
+            return False
+        self.atk.atk_object_add_relationship(control_acc, self.LABELLED_BY, label_acc)
+        self.atk.atk_object_add_relationship(label_acc, self.LABEL_FOR, control_acc)
         return True
 
 
 _ATK: Optional[_Atk] = None
 
 
-def set_accessible_name(window: wx.Window, name: str, description: str = "") -> bool:
-    """Name (and description) that Orca reads for the control. No-op off GTK
-    (Windows takes the name from the label before the control, see msaa.py)."""
+def _atk() -> Optional[_Atk]:
     global _ATK
     if wx.Platform != "__WXGTK__":
-        return False
+        return None
     if _ATK is None:
         _ATK = _Atk()
+    return _ATK if _ATK.ok else None
+
+
+def set_accessible_name(window: wx.Window, name: str, description: str = "") -> bool:
+    """Name (and description) that Orca reads for the control. No-op off GTK
+    (Windows takes the name from the label before the control, see msaa.py).
+    Unchanged values are not set again (no needless name-changed events)."""
+    atk = _atk()
+    if atk is None:
+        return False
     try:
-        return _ATK.set(window, name, description)
+        return atk.set(window, name, description)
+    except Exception:
+        return False
+
+
+def set_accessible_description(window: wx.Window, description: str) -> bool:
+    """Only the description (GTK), the accessible name stays as it is."""
+    atk = _atk()
+    if atk is None:
+        return False
+    try:
+        return atk.set(window, None, description)
+    except Exception:
+        return False
+
+
+def relate_label(label: wx.Window, control: wx.Window) -> bool:
+    """Tie a wx.StaticText to the control it labels (GTK: ATK relations)."""
+    atk = _atk()
+    if atk is None:
+        return False
+    try:
+        return atk.relate(label, control)
     except Exception:
         return False
 
@@ -520,8 +615,36 @@ class FolderTree(dv.DataViewCtrl):
         super().Bind(dv.EVT_DATAVIEW_SELECTION_CHANGED, self._on_selection_changed)
         super().Bind(dv.EVT_DATAVIEW_ITEM_ACTIVATED, self._on_activated)
         super().Bind(dv.EVT_DATAVIEW_ITEM_CONTEXT_MENU, self._on_context_menu)
+        super().Bind(wx.EVT_KEY_DOWN, self._on_key_down)
 
     # --- events ------------------------------------------------------------------------
+
+    _LEFT = (wx.WXK_LEFT, wx.WXK_NUMPAD_LEFT)
+    _RIGHT = (wx.WXK_RIGHT, wx.WXK_NUMPAD_RIGHT)
+
+    def _on_key_down(self, event: wx.KeyEvent) -> None:
+        """Left / Right as in wx.TreeCtrl on Windows (GtkTreeView ignores them).
+
+        Left: collapse the expanded item, else go to its parent.
+        Right: expand the collapsed item, else go to its first child."""
+        key = event.GetKeyCode()
+        if event.HasAnyModifiers() or key not in self._LEFT + self._RIGHT:
+            event.Skip()
+            return
+        node = self._selected_node()
+        if not node.valid:
+            event.Skip()
+            return
+        if key in self._LEFT:
+            if node.children and self.IsExpanded(node):
+                self.Collapse(node)
+            elif node.parent is not None and node.parent is not self._root:
+                self.SelectItem(node.parent)
+        elif node.children:
+            if not self.IsExpanded(node):
+                self.Expand(node)
+            else:
+                self.SelectItem(node.children[0])
 
     def Bind(self, event: Any, handler: Callable[[Any], Any], source: Any = None,
              id: int = wx.ID_ANY, id2: int = wx.ID_ANY) -> Any:
@@ -576,10 +699,35 @@ class FolderTree(dv.DataViewCtrl):
         node.data = data
         first_child = not parent.children
         parent.children.append(node)
-        self._model.ItemAdded(self._model.item(parent), self._model.ObjectToItem(node))
         if first_child and parent is not self._root:
-            self._model.ItemChanged(self._model.item(parent))  # it became a container
+            self._readd_as_container(parent)
+        else:
+            self._model.ItemAdded(self._model.item(parent), self._model.ObjectToItem(node))
         return node
+
+    def _readd_as_container(self, node: TreeNode) -> None:
+        """A leaf got its first child: re-insert it so the view treats it as a container.
+
+        wxGTK crashes (SIGSEGV) on ItemAdded under an item it knows as a leaf,
+        and ItemChanged does not turn a leaf into a container there. Removing
+        and re-adding the item makes the view ask for its children again
+        (GetChildren). Selection of the item is restored without an event.
+        """
+        item = self._model.item(node)
+        selected = dv.DataViewCtrl.GetSelection(self)
+        was_selected = selected is not None and selected.IsOk() and self._model.ItemToObject(selected) is node
+        parent_item = self._model.item(node.parent) if node.parent is not None else dv.NullDataViewItem
+        self._model.ItemDeleted(parent_item, item)
+        self._model.ItemAdded(parent_item, item)
+        # The view re-creates the item without children and does not read them
+        # until it shows the branch. Announce them now: a later change below
+        # this item (ItemDeleted of an unknown child) would otherwise fail an
+        # assertion inside wxGTK and crash the process (SIGSEGV).
+        for child in node.children:
+            self._model.ItemAdded(item, self._model.ObjectToItem(child))
+        if was_selected:
+            self._last = node  # restored, not a new selection by the user
+            dv.DataViewCtrl.Select(self, item)
 
     def GetItemText(self, node: TreeNode, column: int = 0) -> str:
         return node.text if node.valid else ""
@@ -694,6 +842,13 @@ class FolderTree(dv.DataViewCtrl):
             node = self._model.ObjectToItem(node)
         super().Expand(node)
 
+    def Collapse(self, node: Any) -> None:
+        if isinstance(node, TreeNode):
+            if not node.valid or node is self._root or not node.children:
+                return
+            node = self._model.ObjectToItem(node)
+        super().Collapse(node)
+
     def IsExpanded(self, node: Any) -> bool:
         if isinstance(node, TreeNode):
             if not node.valid or node is self._root:
@@ -731,6 +886,18 @@ _DEFAULT_NAMES = {"", "text", "spinCtrl", "spinCtrlDouble", "comboBox", "choice"
                   "searchCtrl", "dataviewCtrl", "listCtrl", "treeCtrl", "wxSpinCtrl", "panel"}
 
 
+def _label_before(control: wx.Window) -> Optional[wx.StaticText]:
+    """The text label created just before `control` (the rule msaa.py applies)."""
+    parent = control.GetParent()
+    if parent is None:
+        return None
+    siblings = list(parent.GetChildren())
+    i = next((n for n, w in enumerate(siblings) if w is control), -1)
+    if i > 0 and isinstance(siblings[i - 1], wx.StaticText) and siblings[i - 1].GetLabelText().strip():
+        return siblings[i - 1]
+    return None
+
+
 def label_for(control: wx.Window) -> str:
     """The name a screen reader should read for `control`, by the rule Windows
     applies (msaa.py): the text label created just before it. Lists and trees
@@ -738,14 +905,9 @@ def label_for(control: wx.Window) -> str:
     explicit = control.GetName()
     if isinstance(control, dv.DataViewCtrl) and explicit not in _DEFAULT_NAMES:
         return explicit
-    parent = control.GetParent()
-    if parent is not None:
-        siblings = list(parent.GetChildren())
-        i = next((n for n, w in enumerate(siblings) if w is control), -1)
-        if i > 0 and isinstance(siblings[i - 1], wx.StaticText):
-            text = siblings[i - 1].GetLabelText().strip()
-            if text:
-                return text
+    label = _label_before(control)
+    if label is not None:
+        return label.GetLabelText().strip()
     return "" if explicit in _DEFAULT_NAMES else explicit
 
 
@@ -761,26 +923,148 @@ def _labelled_descendants(window: wx.Window) -> List[wx.Window]:
     return found
 
 
+#: GtkComboBox: its accessible name is the selected value, which Orca reads
+#: after the label from LABELLED_BY ("Label: value, combo box"). Overwriting
+#: the name with the label would hide the value.
+_VALUE_NAMED = (wx.Choice, wx.ComboBox)
+
+
 def apply_gtk_label(control: wx.Window) -> bool:
     name = label_for(control)
-    return bool(name) and set_accessible_name(control, name, control.GetHelpText())
+    if not name:
+        return False
+    label = _label_before(control)
+    if label is not None and not isinstance(control, dv.DataViewCtrl):
+        if relate_label(label, control) and isinstance(control, _VALUE_NAMED):
+            return set_accessible_description(control, control.GetHelpText())
+    return set_accessible_name(control, name, control.GetHelpText())
+
+
+#: Controls that carry their own text: no wx.StaticText is their label.
+SELF_LABELLED_CONTROLS = (wx.CheckBox, wx.RadioButton, wx.Button, wx.ToggleButton)
+
+
+def unlink_foreign_labels(window: wx.Window) -> int:
+    """Remove the label wxGTK ties to a self-labelled control (see _Atk.unlink_label)."""
+    atk = _atk()
+    if atk is None or not window:
+        return 0
+    count = 0
+    stack = list(window.GetChildren())
+    while stack:
+        w = stack.pop()
+        if not isinstance(w, wx.TopLevelWindow):
+            stack.extend(w.GetChildren())
+        if isinstance(w, SELF_LABELLED_CONTROLS):
+            parent = w.GetParent()
+            siblings = list(parent.GetChildren()) if parent is not None else []
+            i = next((n for n, x in enumerate(siblings) if x is w), -1)
+            if i > 0 and isinstance(siblings[i - 1], wx.StaticText):
+                try:
+                    count += atk.unlink_label(siblings[i - 1], w)
+                except Exception:
+                    pass
+    return count
 
 
 def apply_gtk_labels(window: wx.Window) -> int:
     """Give every labelled control of a window its accessible name (GTK)."""
     if wx.Platform != "__WXGTK__" or not window:
         return 0
+    unlink_foreign_labels(window)
     return sum(1 for c in _labelled_descendants(window) if apply_gtk_label(c))
 
 
+def _first_focusable(window: wx.Window) -> Optional[wx.Window]:
+    """The first control in tab order (creation order), as wx on Windows picks it."""
+    for child in window.GetChildren():
+        if isinstance(child, wx.TopLevelWindow) or not child.IsShown() or not child.IsEnabled():
+            continue
+        if isinstance(child, (wx.Panel, wx.ScrolledWindow)) and not isinstance(child, dv.DataViewCtrl):
+            found = _first_focusable(child)
+            if found is not None:
+                return found
+            continue
+        if child.AcceptsFocus():
+            return child
+    return None
+
+
+def _inside(window: Optional[wx.Window], top: wx.Window) -> bool:
+    while window is not None:
+        if window is top:
+            return True
+        if isinstance(window, wx.TopLevelWindow):
+            return False
+        window = window.GetParent()
+    return False
+
+
+def _watch_initial_focus(dialog: wx.Dialog) -> None:
+    """Make the focus GTK really gives a new dialog the one wx reports.
+
+    Measured on wxGTK 3.2 (Orca 49): GTK focuses the default button when it
+    maps a dialog. A control focused in the constructor then is wx's focus but
+    not GTK's, so the first Tab "moves" to the same control again; without a
+    SetFocus the dialog starts on the OK button instead of its first control
+    (as wx does on Windows). So the intended control (the one focused while
+    the dialog was being built, else its first control) is focused before the
+    dialog is mapped, and once more when it is active, for GTK.
+    """
+    focus = wx.Window.FindFocus()
+    # wxGTK already reports the default button here when nothing was focused.
+    intended = (focus if _inside(focus, dialog) and focus is not dialog and focus is not dialog.GetDefaultItem()
+                else None)
+    if getattr(dialog, "_easymail_focus_watch", False):
+        return
+    dialog._easymail_focus_watch = True
+    if intended is None:
+        # Before GTK maps the dialog: Orca then gets no focus event for the
+        # default button followed at once by one for the first control.
+        intended = _first_focusable(dialog)
+        if intended is not None:
+            intended.SetFocus()
+
+    def on_activate(event: wx.ActivateEvent) -> None:
+        event.Skip()
+        if not event.GetActive():
+            return
+        dialog.Unbind(wx.EVT_ACTIVATE, handler=on_activate)
+        wx.CallAfter(settle)
+
+    def settle() -> None:
+        if not dialog:
+            return
+        current = wx.Window.FindFocus()
+        if _inside(current, dialog) and current is not dialog and current is not intended \
+                and current is not dialog.GetDefaultItem():
+            return  # moved on already (the user, or the dialog's own code)
+        target = intended if intended and intended.IsShownOnScreen() and intended.IsEnabled() else None
+        if target is None:
+            target = _first_focusable(dialog)
+        if target is not None:
+            target.SetFocus()  # again: GTK's focus becomes the one wx reports
+
+    dialog.Bind(wx.EVT_ACTIVATE, on_activate)
+
+
 def gtk_accessibility_filter(event: wx.Event) -> int:
-    """wx.App.FilterEvent on GTK: names for every shown window, and again for
-    a control that gets the focus (labels can change, e.g. IMAP / POP3)."""
+    """wx.App.FilterEvent on GTK: names for every window when it is shown,
+    and again for a control that gets the focus (labels can change, e.g.
+    IMAP / POP3; unchanged names are not set again).
+
+    The names are set at once, before GTK maps the window and moves the focus
+    into it: Orca reads the first control with its name, not without one and
+    then once more after a name change. A second pass after the event loop
+    has run catches controls created while the window was being shown."""
     kind = event.GetEventType()
     if kind == wx.wxEVT_SHOW:
         obj = event.GetEventObject()
         if isinstance(obj, wx.TopLevelWindow) and getattr(event, "IsShown", lambda: True)():
-            wx.CallAfter(apply_gtk_labels, obj)
+            apply_gtk_labels(obj)
+            wx.CallAfter(lambda w=obj: w and apply_gtk_labels(w))
+            if isinstance(obj, wx.Dialog):
+                _watch_initial_focus(obj)
     elif kind == wx.wxEVT_SET_FOCUS:
         obj = event.GetEventObject()
         if isinstance(obj, LABELLED_CONTROLS):

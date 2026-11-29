@@ -342,6 +342,14 @@ class MessageComposerWindow(wx.Frame):
         """
         self.autosave_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self._on_autosave_timer, self.autosave_timer)
+        # wx.Timer keeps a raw pointer to its owner: one firing after the window
+        # is destroyed (not only closed) crashes the process on GTK.
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy_stop_autosave)
+
+    def _on_destroy_stop_autosave(self, event: wx.WindowDestroyEvent) -> None:
+        if not self or event.GetEventObject() is self:  # GTK: `self` already counts as deleted
+            self.autosave_timer.Stop()
+        event.Skip()
 
     def _mark_dirty(self) -> None:
         self.is_dirty = True

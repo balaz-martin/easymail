@@ -23,6 +23,12 @@ ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
 # (html5ever). MIT / Apache-2.0.
 ammonia = "4"
 
+# Linux: native-tls uses OpenSSL. Build it from source as the SQLCipher build
+# does (same lockfile entry), so no system openssl-devel is needed, also when
+# this crate is built alone (`cargo test -p easymail-core`).
+[target.'cfg(target_os = "linux")'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
 [dev-dependencies]
 # Already used by the storage and python crates (same lockfile entry); test-only.
 tempfile = "3"

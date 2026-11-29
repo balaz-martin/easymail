@@ -463,7 +463,9 @@ pub fn split_and_extract_email_addresses(inputs: &[String]) -> Vec<String> {
 
 /// Sanitize filename against path traversal and dangerous characters (§9.4).
 pub fn sanitize_attachment_filename(filename: &str) -> String {
-    let basename = Path::new(filename).file_name().and_then(|n| n.to_str()).unwrap_or("priloha.dat");
+    // Both separators on every platform: a name from a Windows sender
+    // ("..\\x\\calc.exe") keeps only its last part on Linux too.
+    let basename = filename.rsplit(['/', '\\']).next().unwrap_or("");
 
     let clean = basename.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0'], "_").trim().to_string();
 

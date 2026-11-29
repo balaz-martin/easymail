@@ -354,7 +354,10 @@ def _create_offline_account(core, account_id, email):
     deadline = time.time() + 5
     while time.time() < deadline:
         core.poll_events(50, 50)
-        if any(a["id"] == account_id for a in json.loads(core.query("account.list"))):
+        # Events reach the database on a background thread, and account.list
+        # answers from the core's memory while the database is still empty;
+        # only the database answer carries "has_credential".
+        if any(a["id"] == account_id and "has_credential" in a for a in json.loads(core.query("account.list"))):
             return
     pytest.fail("account was not persisted")
 

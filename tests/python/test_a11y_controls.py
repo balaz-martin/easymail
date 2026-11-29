@@ -146,11 +146,69 @@ def test_folder_tree_api(frame):
     tree.SelectItem(archive)
     assert len(seen) == 1
 
+    # A selected leaf that gets its first child (wxGTK: re-added as a container)
+    # keeps the selection and sends no event.
+    sub = tree.AppendItem(archive, "2026")
+    assert tree.ItemHasChildren(archive) and tree.GetItemParent(sub) is archive
+    assert tree.GetSelection() is archive and len(seen) == 1
+    tree.Delete(sub)
+
     tree.Delete(archive)
     assert not tree.ItemHasChildren(inbox)
     tree.DeleteChildren(root)
     first, _ = tree.GetFirstChild(root)
     assert not first.IsOk()
+
+
+def _key(tree, code):
+    evt = wx.KeyEvent(wx.wxEVT_KEY_DOWN)
+    evt.SetKeyCode(code)
+    evt.SetEventObject(tree)
+    tree._on_key_down(evt)
+
+
+def test_folder_tree_left_right_collapse_expand_and_move(frame):
+    """Left / Right as in wx.TreeCtrl on Windows; GtkTreeView ignores them,
+    so an account could not be collapsed with the arrow keys (Fedora 43)."""
+    frame.GetParent().Show()
+    tree = FolderTree(frame, style=wx.TR_DEFAULT_STYLE | wx.TR_HIDE_ROOT)
+    root = tree.AddRoot("")
+    acct = tree.AppendItem(root, "jan@x.cz")
+    inbox = tree.AppendItem(acct, "Doručená pošta")
+    tree.AppendItem(acct, "Odeslaná pošta")
+    tree.Expand(acct)
+    seen = recorder(tree, ("changed", wx.EVT_TREE_SEL_CHANGED))
+    tree.SelectItem(inbox)
+    _key(tree, wx.WXK_LEFT)                      # leaf: to the parent
+    assert tree.GetSelection() is acct and seen[-1] == ("changed", acct)
+    _key(tree, wx.WXK_LEFT)                      # expanded: collapse
+    assert not tree.IsExpanded(acct) and tree.GetSelection() is acct
+    _key(tree, wx.WXK_LEFT)                      # collapsed top level: nothing
+    assert not tree.IsExpanded(acct) and tree.GetSelection() is acct
+    _key(tree, wx.WXK_RIGHT)                     # collapsed: expand
+    assert tree.IsExpanded(acct) and tree.GetSelection() is acct
+    _key(tree, wx.WXK_RIGHT)                     # expanded: first child
+    assert tree.GetSelection() is inbox and seen[-1] == ("changed", inbox)
+    _key(tree, wx.WXK_RIGHT)                     # leaf: nothing
+    assert tree.GetSelection() is inbox
+
+
+def test_folder_tree_grandchild_of_a_former_leaf(frame):
+    """INBOX -> Archiv -> 2026 built top-down: wxGTK crashed (SIGSEGV) on the
+    third level, because a re-added item lost its children in the view."""
+    tree = FolderTree(frame, style=wx.TR_DEFAULT_STYLE | wx.TR_HIDE_ROOT)
+    root = tree.AddRoot("")
+    acct = tree.AppendItem(root, "jan@x.cz")
+    inbox = tree.AppendItem(acct, "Doručená pošta")
+    archive = tree.AppendItem(inbox, "Archiv")
+    year = tree.AppendItem(archive, "2026")
+    tree.AppendItem(archive, "2025")
+    assert tree.GetChildrenCount(acct) == 4
+    tree.SelectItem(year)
+    assert tree.GetSelection() is year
+    tree.SetItemText(year, "Rok 2026")
+    tree.Delete(archive)
+    assert tree.GetChildrenCount(acct) == 1 and not tree.ItemHasChildren(inbox)
 
 
 def test_linux_names_match_what_windows_screen_readers_read(wx_app):

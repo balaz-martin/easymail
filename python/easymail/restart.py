@@ -69,7 +69,14 @@ def _process_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    # Linux: a process that has exited stays a zombie until its parent reaps
+    # it, and kill(pid, 0) still succeeds for it. It is no longer running.
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            state = f.read().rsplit(b")", 1)[1].split()[0]
+        return state not in (b"Z", b"X")
+    except (OSError, IndexError):
+        return True
 
 
 def wait_for_previous_instance(timeout: float = WAIT_SECONDS) -> bool:

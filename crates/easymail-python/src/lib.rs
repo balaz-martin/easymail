@@ -147,7 +147,8 @@ fn backups_dir(db_path: &Path) -> PathBuf {
 fn backup_file(db_path: &Path, name: &str) -> Result<PathBuf, CoreError> {
     let bad = || CoreError::new_code(ErrorCode::StorageCorrupt, "backup.invalid_name");
     let file = Path::new(name).file_name().and_then(|f| f.to_str()).ok_or_else(bad)?;
-    if file != name || !file.ends_with(".db") {
+    // A backslash is a separator on Windows; reject it everywhere (same names on every platform).
+    if file != name || name.contains('\\') || !file.ends_with(".db") {
         return Err(bad());
     }
     Ok(backups_dir(db_path).join(file))

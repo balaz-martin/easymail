@@ -56,6 +56,14 @@ def list_accounts(core):
     return {a["email_address"]: a for a in json.loads(core.query("account.list", None))}
 
 
+def exported_count(core, path):
+    """Accounts the database holds (export reads it); 0 while it holds none."""
+    try:
+        return core.export_accounts(str(path), [])
+    except Exception:  # account_export.nothing: not persisted yet
+        return 0
+
+
 # --- the real core -------------------------------------------------------------------
 
 
@@ -68,11 +76,14 @@ def test_export_analyse_and_import_through_the_core(tmp_path):
         core.execute("account.create", json.dumps(account(
             "eva@example.test", display_name="Eva", incoming_protocol="pop3", imap_host="pop.example.test",
             imap_port=995, smtp_port=587, smtp_tls="starttls")))
-        wait_until(lambda: len(list_accounts(core)) == 2, core)
+        # Events reach the database on a background thread, and account.list
+        # answers from the core's memory while the database is still empty:
+        # wait until the export (which reads the database) sees both accounts.
+        out = tmp_path / "ucty.json"
+        wait_until(lambda: exported_count(core, out) == 2, core)
         ids = {a["email_address"]: a["id"] for a in list_accounts(core).values()}
 
         # Export: the documented format, only the chosen account, nothing secret.
-        out = tmp_path / "ucty.json"
         assert core.export_accounts(str(out), [ids["eva@example.test"]]) == 1
         doc = json.loads(out.read_text(encoding="utf-8"))
         assert (doc["format"], doc["version"]) == ("easymail-accounts", 1)

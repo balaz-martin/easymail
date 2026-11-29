@@ -30,3 +30,6 @@ ag.bat
 
 # Local Claude Code worktrees and settings
 .claude/
+
+# Built Rust extension for Python (maturin develop); Windows .pyd is covered by *.py[cod]
+python/easymail/*.so

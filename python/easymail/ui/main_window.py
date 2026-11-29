@@ -2319,16 +2319,17 @@ class EasyMailMainWindow(MainWindowActions, wx.Frame):
                            + (f", {czech_count(count, 'zpráva', 'zprávy', 'zpráv')}." if count else "."), 0)
 
     def _on_destroy_stop_timers(self, event: wx.WindowDestroyEvent) -> None:
-        """A pending folder-selection timer must not fire into a destroyed window."""
-        if event.GetEventObject() is self:
-            timer = getattr(self, "_folder_select_timer", None)
-            if timer is not None:
-                timer.Stop()
-                self._folder_select_timer = None
-            fetch = getattr(self, "_body_fetch_timer", None)
-            if fetch is not None:
-                fetch.Stop()
-                self._body_fetch_timer = None
+        """No timer of the window may fire into it once it is destroyed.
+
+        wx.Timer(self) keeps a raw pointer to its owner; on GTK a timer that
+        fires after the owner is gone crashes the process (SIGSEGV).
+        """
+        if not self or event.GetEventObject() is self:  # GTK: `self` already counts as deleted
+            for attr, value in list(vars(self).items()):
+                if isinstance(value, (wx.Timer, wx.CallLater)):
+                    value.Stop()
+                    if isinstance(value, wx.CallLater):
+                        setattr(self, attr, None)
         event.Skip()
 
     def _open_pending_folder(self) -> None:

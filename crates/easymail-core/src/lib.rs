@@ -4711,10 +4711,22 @@ impl EasyMailCore {
         self.shutdown_initiated.store(true, Ordering::SeqCst);
         self.idle.stop_all();
         self.event_queue.wake_all();
-        self.in_flight.wait_idle(timeout_ms);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        // Half of the time for running commands to finish on their own; then
+        // they are cancelled and stop at their next check (a sync between two
+        // batches of headers). Without that a sync of a large mailbox ran on
+        // for hours after the window had closed.
+        self.in_flight.wait_idle(timeout_ms / 2);
+        for flag in self.cancellation_tokens.lock().unwrap().values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.in_flight.wait_idle(deadline.saturating_duration_since(Instant::now()).as_millis() as u64);
 
         if let Some(rt) = self.runtime.take() {
-            drop(rt);
+            // Dropping the runtime waits for blocking tasks without a limit;
+            // one blocked in a socket read would keep the process alive with
+            // no window. Whatever is still running is abandoned at process exit.
+            rt.shutdown_timeout(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(100)));
         }
 
         self.cancellation_tokens.lock().unwrap().clear();
@@ -5145,7 +5157,9 @@ mod tests {
         let id = imap_folders::message_id(acct, imap_folders::ROLE_INBOX, "INBOX", 1);
         core.execute(CommandDto::with_params(
             "message.get_body",
-            serde_json::json!({ "message_id": id, "account_id": acct, "uid": 1, "folder": "INBOX" }),
+            // The facade adds the stored UIDL (account.created arrives with the
+            // first batch, before the sync has filled the in-memory UIDL map).
+            serde_json::json!({ "message_id": id, "account_id": acct, "uid": 1, "folder": "INBOX", "pop3_uidl": "uid-a" }),
         ))
         .unwrap();
         let evt = wait_for_event(&core, "message.body_loaded", 5000).expect("body");
@@ -5642,6 +5656,43 @@ References: <a@x.cz>\r\n <b@x.cz>\r\nIn-Reply-To: <b@x.cz>\r\nContent-Type: mult
         .unwrap();
         wait_for_event(&core, "account.registered", 3000).expect("registered");
         core
+    }
+
+    /// Regression (Fedora 43): after the main window closed, a sync blocked in
+    /// a socket read kept the process alive with no window (dropping the
+    /// runtime waits for blocking tasks without a limit).
+    #[test]
+    fn shutdown_returns_while_a_sync_is_blocked_on_a_silent_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((sock, _)) = listener.accept() {
+                let _ = accepted_tx.send(());
+                std::thread::sleep(std::time::Duration::from_secs(40)); // never answers
+                drop(sock);
+            }
+        });
+        let mut core = EasyMailCore::new(CoreConfig { database_path: ":memory:".to_string() })
+            .with_secret_store(Arc::new(easymail_crypto::InMemorySecretStore::new()));
+        core.start().unwrap();
+        core.execute(CommandDto::with_params(
+            "account.create",
+            serde_json::json!({
+                "id": "acc:jan@seznam.cz", "email_address": "jan@seznam.cz", "register_only": true,
+                "password": "Tajne-Heslo-123", "imap_host": "127.0.0.1", "imap_port": port,
+                "smtp_host": "127.0.0.1", "smtp_port": 1,
+            }),
+        ))
+        .unwrap();
+        wait_for_event(&core, "account.registered", 3000).expect("registered");
+        core.execute(CommandDto::with_params("sync.account", serde_json::json!({ "account_id": "acc:jan@seznam.cz" })))
+            .unwrap();
+        accepted_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the sync connected");
+
+        let started = Instant::now();
+        core.shutdown(300).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3), "shutdown took {:?}", started.elapsed());
     }
 
     fn outgoing(account: &str, delay: u64) -> serde_json::Value {
