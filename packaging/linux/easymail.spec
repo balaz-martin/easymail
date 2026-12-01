@@ -1,7 +1,9 @@
 # EasyMail for Fedora: native RPM on the system Python and wxPython (ADR 0014).
 #
 # Built by scripts/build-rpm.sh, which passes:
-#   easymail_version  from pyproject.toml           (e.g. 1.0)
+#   easymail_version  RPM form of the pyproject.toml version (1.0.0b1 -> 1.0.0~b1,
+#                     so a pre-release sorts before the final release)
+#   easymail_upstream pyproject.toml version as is (source folder, dist-info)
 #   easymail_release  build stamp YYYYMMDDHHMM.git<commit>
 # The source tarball holds the git commit and the vendored crates
 # (cargo vendor), so the build runs without network access.
@@ -10,6 +12,7 @@
 # distribution until the RPM is signed (specification §19, §24).
 
 %{!?easymail_version: %{error: build with scripts/build-rpm.sh (easymail_version is not set)}}
+%{!?easymail_upstream: %{error: build with scripts/build-rpm.sh (easymail_upstream is not set)}}
 %{!?easymail_release: %{error: build with scripts/build-rpm.sh (easymail_release is not set)}}
 
 %global app_id io.github.balaz_martin.EasyMail
@@ -23,7 +26,7 @@ Summary:        Accessible email client for keyboard and screen readers
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/balaz-martin/easymail
-Source0:        %{name}-%{version}.tar.gz
+Source0:        %{name}-%{easymail_upstream}.tar.gz
 
 ExclusiveArch:  x86_64
 
@@ -68,7 +71,7 @@ database whose key is kept in the Secret Service.
 Unsigned preview build for testing; not for distribution.
 
 %prep
-%autosetup -n %{name}-%{version}
+%autosetup -n %{name}-%{easymail_upstream}
 # Crates from the tarball only, never from the network.
 mkdir -p .cargo
 cat > .cargo/config.toml <<'EOF'
@@ -118,7 +121,7 @@ PYTHONPATH=%{buildroot}%{python3_sitearch} %{python3} -c \
 %doc README.md docs/linux.md
 %{_bindir}/easymail
 %{python3_sitearch}/easymail/
-%{python3_sitearch}/easymail-%{version}.dist-info/
+%{python3_sitearch}/easymail-%{easymail_upstream}.dist-info/
 %{_datadir}/applications/%{app_id}.desktop
 %{_metainfodir}/%{app_id}.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/%{app_id}.svg

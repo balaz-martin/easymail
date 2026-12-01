@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "easymail-core"
-version = "1.0.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "ammonia",
  "base64",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "easymail-crypto"
-version = "1.0.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "hex",
  "keyring",
@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "easymail-python"
-version = "1.0.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "chrono",
  "easymail-core",
@@ -478,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "easymail-storage"
-version = "1.0.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "chrono",
  "easymail-core",

@@ -1,0 +1,53 @@
+# Changelog
+
+Všechny významné změny EasyMail. Formát vychází z
+[Keep a Changelog](https://keepachangelog.com/cs/1.1.0/), verze podle
+[PEP 440](https://peps.python.org/pep-0440/) (`1.0.0b1` = `1.0.0-beta.1`).
+
+## [1.0.0-beta.1] – 2026-12-01
+
+První veřejné předběžné vydání, **jen pro Windows 11 x64**. Instalátor
+**není podepsaný** (zatím nemáme certifikát pro podepisování kódu, ADR 0007),
+proto ho Windows SmartScreen označí jako aplikaci od neznámého vydavatele.
+Není to stabilní verze: release checklist (specifikace §24) ještě není splněný
+(viz [Známá omezení](docs/releases/v1.0.0-beta.1.md#známá-omezení)).
+
+### Přidáno
+
+* Účty IMAP, POP3 a SMTP přes TLS (implicitní TLS i STARTTLS, certifikát se
+  vždy ověřuje, bez downgradu). POP3 nechává zprávy na serveru. Nešifrované
+  spojení jen pro testování a jen po výslovném varování (ADR 0011).
+* Hesla a hesla aplikací ve Správci přihlašovacích údajů Windows; OAuth 2
+  (PKCE, systémový prohlížeč) pro Gmail a Microsoft 365. Vydaný instalátor
+  obsahuje registraci jen pro Google; přihlášení u Microsoftu oznámí, že
+  sestavení registraci nemá.
+* Šifrovaná místní databáze SQLCipher s fulltextovým vyhledáváním (FTS5),
+  náhodný klíč ve Správci přihlašovacích údajů; ověřované šifrované zálohy
+  (ruční i automatické) a obnova při dalším startu.
+* Synchronizace IMAP: strom složek, přírůstkové stahování podle UID,
+  UIDVALIDITY, IMAP IDLE na doručené poště všech účtů, velké složky po
+  stránkách.
+* Práce se zprávami: přečteno, hvězdička, přesun, kopie, smazání do Koše,
+  trvalé smazání, vysypání Koše, správa složek; pravidla pro novou poštu.
+* Čtení v prostém textu, hlavičky, souhrn zabezpečení (SPF / DKIM / DMARC
+  vysvětlené česky), seznam odkazů s upozorněním na podezřelé, přílohy,
+  zdroj zprávy, uložení jako .eml. Vzdálený obsah se nikdy nenačítá
+  automaticky; HTML jen jako experimentální volitelné zobrazení (ADR 0010).
+* Psaní, odpověď, odpověď všem, přeposlání, podpisy, trvalé koncepty,
+  doplňování adres z adresáře kontaktů.
+* Trvalá fronta K odeslání s možností zrušit odeslání; zpráva s nejistým
+  doručením (`DELIVERY_UNKNOWN`) se nikdy neodesílá znovu automaticky.
+* Offline režim: uložená pošta zůstává čitelná, změny čekají na připojení.
+* Vyhledávání, rychlý filtr, filtry nepřečtené / s hvězdičkou / s přílohou.
+* Import a export EML, MBOX a vCard; export a import nastavení účtů bez hesel
+  (ADR 0012).
+* Přístupnost: každý ovládací prvek má název, roli a stav; stavy zpráv jsou
+  vyslovené slovy; volitelné pořadí sloupců; kompaktní řádky pro braillský
+  řádek; jednopísmenné zkratky vypnuté a všechny zkratky lze změnit; schémata
+  s vysokým kontrastem, velikost písma, velká tlačítka.
+* Protokoly bez citlivých údajů, diagnostická zpráva s náhledem před uložením.
+* Instalátor Inno Setup v češtině: instalace pro uživatele bez práv
+  správce, licence před instalací, při odinstalaci volba smazat místní data
+  i hesla (ve výchozím stavu se zachovají).
+
+[1.0.0-beta.1]: https://github.com/balaz-martin/easymail/releases/tag/v1.0.0-beta.1

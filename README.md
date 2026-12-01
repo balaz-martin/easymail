@@ -9,9 +9,12 @@ s podporou odečítačů obrazovky a braillských řádků. Rozhraní je česky.
 
 Source code: <https://github.com/balaz-martin/easymail> · Licence: [GPL-3.0-or-later](LICENSE)
 
-> **Status: version 1.0, not released yet.** Not ready for everyday use. The Windows
-> installer is signed only with a test certificate (no public code-signing
-> certificate yet), and no screen-reader acceptance tests have been completed.
+> **Status: preview release 1.0.0-beta.1 for Windows** ([release
+> notes](docs/releases/v1.0.0-beta.1.md), [changelog](CHANGELOG.md)). Not a
+> stable release: the installer is **unsigned** (no code-signing certificate
+> yet) and the manual screen-reader acceptance tests on Windows have not been
+> completed. Linux: no package in this release (DEB packages and a package
+> repository are planned, [ADR 0016](docs/decisions/0016-linux-deb-and-package-repository.md)).
 > See [docs/product-requirements.md](docs/product-requirements.md) for what is
 > implemented and what is missing.
 
@@ -54,11 +57,13 @@ The normative specification is
 
 ### Windows
 
-Download `EasyMail-1.0-setup.exe` from the
-[releases](https://github.com/balaz-martin/easymail/releases) once published, or
-build it yourself (below). The installer is a standard Inno Setup wizard in
-Czech, installs per user without administrator rights and shows the licence
-before installing.
+Download `EasyMail-1.0.0b1-setup.exe` from the
+[releases](https://github.com/balaz-martin/easymail/releases), or build it
+yourself (below). The installer is a standard Inno Setup wizard in Czech,
+installs per user without administrator rights and shows the licence before
+installing. It is not signed yet, so Windows SmartScreen warns about an
+unknown publisher (“Další informace” → “Přesto spustit”); compare the SHA-256
+from the release notes first.
 
 ### Linux (Fedora 43, Ubuntu 26.04 / 24.04)
 
@@ -80,7 +85,9 @@ sudo dnf install target/rpm/RPMS/x86_64/easymail-*.rpm
 easymail                                          # or from the applications menu
 ```
 
-There is no DEB or Flatpak package yet. **From the source tree** (any
+There is no DEB or Flatpak package yet; DEB packages for Ubuntu and a package
+repository are planned ([ADR 0016](docs/decisions/0016-linux-deb-and-package-repository.md)).
+**From the source tree** (any
 supported distribution, development and testing):
 
 ```bash
@@ -143,7 +150,7 @@ Windows installer (Inno Setup 6 and PyInstaller; see
 [docs/decisions/0007-windows-installer.md](docs/decisions/0007-windows-installer.md)):
 
 ```powershell
-scripts\build-installer.ps1          # target\installer\EasyMail-1.0-setup.exe
+scripts\build-installer.ps1          # target\installer\EasyMail-<version>-setup.exe
 ```
 
 ## Where data is stored
@@ -173,7 +180,7 @@ Security problems are reported privately, never in a public issue: see
 * [Accessibility test plan](docs/accessibility-test-plan.md)
 * [Protocol behaviour](docs/protocol-behavior.md)
 * [Database schema](docs/database-schema.md)
-* [Release checklist](docs/release-checklist.md)
+* [Release checklist](docs/release-checklist.md), [changelog](CHANGELOG.md), [release notes](docs/releases/)
 * [Performance](docs/performance.md)
 * [Decisions (ADR)](docs/decisions/)
 * [Security policy](SECURITY.md), [Contributing](CONTRIBUTING.md)

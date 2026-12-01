@@ -42,6 +42,9 @@ fi
 
 VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' pyproject.toml | head -1)"
 [[ -n "$VERSION" ]] || { echo "No version in pyproject.toml" >&2; exit 1; }
+# RPM version: a PEP 440 pre-release (1.0.0b1, 1.0.0rc2) gets "~" so that it
+# sorts before the final release (1.0.0~b1 < 1.0.0).
+RPM_VERSION="$(printf '%s' "$VERSION" | sed -E 's/^([0-9.]+)(a|b|rc)([0-9]+)$/\1~\2\3/')"
 COMMIT="$(git rev-parse --short=10 HEAD)"
 STAMP="$(git log -1 --format=%cd --date=format:%Y%m%d%H%M HEAD)"
 RELEASE="${STAMP}.git${COMMIT}"
@@ -74,10 +77,11 @@ cp packaging/linux/easymail.spec "$TOP/SPECS/"
 echo "== rpmbuild (release build of the Rust core: several minutes)"
 rpmbuild -ba "$TOP/SPECS/easymail.spec" \
     --define "_topdir $TOP" \
-    --define "easymail_version $VERSION" \
+    --define "easymail_version $RPM_VERSION" \
+    --define "easymail_upstream $VERSION" \
     --define "easymail_release $RELEASE"
 
-RPM="$(ls -t "$TOP"/RPMS/x86_64/easymail-"$VERSION"-0."$RELEASE".*.rpm | head -1)"
+RPM="$(ls -t "$TOP"/RPMS/x86_64/easymail-"$RPM_VERSION"-0."$RELEASE".*.rpm | head -1)"
 echo "== rpmlint"
 rpmlint "$RPM" || echo "(rpmlint reported the findings above; review them)"
 

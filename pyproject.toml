@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "easymail"
-version = "1.0"
+version = "1.0.0b1"
 description = "Accessible desktop email client"
 license = { text = "GPL-3.0-or-later" }
 readme = "README.md"

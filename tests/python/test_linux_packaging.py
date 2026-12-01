@@ -20,6 +20,18 @@ def pyproject_value(key):
     return re.search(rf'^{key}\s*=\s*"([^"]+)"', text, re.M).group(1)
 
 
+def package_version(version):
+    """RPM / AppStream form of a PEP 440 version, as scripts/build-rpm.sh makes it:
+    a pre-release gets "~" so that it sorts before the final release."""
+    return re.sub(r"^([0-9.]+)(a|b|rc)([0-9]+)$", r"\1~\2\3", version)
+
+
+def test_package_version_sorts_pre_releases_before_the_final_release():
+    assert package_version("1.0.0b1") == "1.0.0~b1"
+    assert package_version("1.0.0rc2") == "1.0.0~rc2"
+    assert package_version("1.0.0") == "1.0.0"
+
+
 def desktop_entry():
     parser = configparser.ConfigParser(interpolation=None)
     parser.optionxform = str  # keys are case-sensitive ("Name[cs]")
@@ -46,7 +58,7 @@ def test_metainfo_matches_the_project():
     assert tree.find("launchable").text == f"{APP_ID}.desktop"
     assert tree.find("provides/binary").text == "easymail"
     newest = tree.find("releases/release").get("version")
-    assert newest == pyproject_value("version"), "add a <release> for the new version"
+    assert newest == package_version(pyproject_value("version")), "add a <release> for the new version"
 
 
 def test_spec_takes_the_version_from_the_build_script_and_installs_every_file():
@@ -60,4 +72,11 @@ def test_spec_takes_the_version_from_the_build_script_and_installs_every_file():
         assert f"packaging/linux/%{{app_id}}{suffix}" in spec
     assert "offline = true" in spec, "no network during the build (vendored crates)"
     script = (ROOT / "scripts" / "build-rpm.sh").read_text(encoding="utf-8")
-    assert "easymail_version $VERSION" in script and "easymail_release $RELEASE" in script
+    assert "easymail_version $RPM_VERSION" in script and "easymail_release $RELEASE" in script
+    assert "easymail_upstream $VERSION" in script
+    # The sed of the build script maps versions exactly like package_version().
+    sed = re.search(r"sed -E '(s/[^']+/)'", script).group(1)
+    assert sed == r"s/^([0-9.]+)(a|b|rc)([0-9]+)$/\1~\2\3/"
+    # Source folder and dist-info keep the PEP 440 version; only Version: is mapped.
+    assert "%{name}-%{easymail_upstream}.tar.gz" in spec and "-n %{name}-%{easymail_upstream}" in spec
+    assert "easymail-%{easymail_upstream}.dist-info" in spec

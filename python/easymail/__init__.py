@@ -1,7 +1,8 @@
 """EasyMail desktop email client package."""
 
-#: Product version (decided by the project owner: 1.0). Single source for the UI.
-__version__ = "1.0"
+#: Product version (project owner: 1.0 line; the first release is the unsigned
+#: preview 1.0.0-beta.1). PEP 440 form, same as pyproject.toml. Single source for the UI.
+__version__ = "1.0.0b1"
 
 from easymail.app import EasyMailApp, main
 

@@ -22,7 +22,7 @@ every item is checked. Current state for 1.0 is marked.
 - [ ] Migration from the previous version and rollback tested (database of the previous storage code, SQLCipher 4.5.3, opens with the current one, SQLCipher 4.20: `crates/easymail-storage/tests/compat.rs`; rollback of the application version: not tested)
 - [ ] Installer and uninstaller exist and are accessible (Inno Setup installer and automated install/start/uninstall test: done; screen-reader run of the wizard: pending; Fedora: RPM built with `scripts/build-rpm.sh`, installed with `dnf` and started 2026-11-29, unsigned, ADR 0014; Ubuntu DEB: pending)
 - [ ] Release artifacts signed and signatures verified (signing step built and tested with a test certificate; real certificate: missing, ADR 0007)
-- [ ] Documentation, changelog and known limitations published
+- [ ] Documentation, changelog and known limitations published (for the preview 1.0.0-beta.1, Windows only, unsigned: [CHANGELOG.md](../CHANGELOG.md), [releases/v1.0.0-beta.1.md](releases/v1.0.0-beta.1.md); Linux DEB / repository planned: ADR 0016)
 
 ## Build steps (to be completed with packaging)
 

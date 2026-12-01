@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 import wx
 
+import easymail
 import easymail.easymail_python as em
 from easymail.ui import diagnostics_dialog
 from easymail.ui.diagnostics_dialog import DiagnosticsDialog
@@ -98,6 +99,6 @@ def test_help_menu_opens_the_report_from_the_core(wx_app, monkeypatch):
     try:
         w.show_diagnostics_dialog()
         assert shown == ["ZPRÁVA"]
-        core.diagnostic_report.assert_called_once_with("1.0")
+        core.diagnostic_report.assert_called_once_with(easymail.__version__)
     finally:
         w.Destroy()

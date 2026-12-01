@@ -41,6 +41,11 @@ function Invoke-Native([string]$What, [scriptblock]$Body) {
 }
 
 $Version = (Select-String -Path pyproject.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+# Numeric a.b.c.d for the Windows version resources: only the release part of
+# the PEP 440 version, so a pre-release (1.0.0b1 -> 1.0.0.0) never numbers
+# higher than the final release.
+$ReleasePart = [regex]::Match($Version, '^\d+(\.\d+)*').Value
+$VersionNumbers = (([regex]::Matches($ReleasePart, '\d+') | ForEach-Object { [int]$_.Value }) + @(0, 0, 0, 0)) | Select-Object -First 4
 $Iscc = Join-Path $Repo "target\tools\innosetup\ISCC.exe"
 if (-not (Test-Path $Iscc)) { $Iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source }
 if (-not $Iscc) { throw "Inno Setup 6 (ISCC.exe) not found; see CONTRIBUTING.md" }
@@ -105,8 +110,7 @@ if (-not $SkipPythonBuild) {
 
     # Windows version resource of EasyMail.exe
     New-Item -ItemType Directory -Force $Work | Out-Null
-    $nums = ([regex]::Matches($Version, '\d+') | ForEach-Object { [int]$_.Value }) + @(0, 0, 0, 0) | Select-Object -First 4
-    $tuple = ($nums -join ", ")
+    $tuple = ($VersionNumbers -join ", ")
     @"
 VSVersionInfo(
   ffi=FixedFileInfo(filevers=($tuple), prodvers=($tuple)),
@@ -135,7 +139,7 @@ if (-not (Test-Path "$App\EasyMail.exe")) { throw "PyInstaller output missing: $
 $ours = @("$App\EasyMail.exe") + (Get-ChildItem $App -Recurse -Filter "easymail_python*.pyd" | ForEach-Object FullName)
 Invoke-Sign $ours
 
-$numeric = ((([regex]::Matches($Version, '\d+') | ForEach-Object { $_.Value }) + @("0", "0", "0", "0")) | Select-Object -First 4) -join "."
+$numeric = $VersionNumbers -join "."
 $isccArgs = @("/Q", "/DAppVersion=$Version", "/DNumericVersion=$numeric", "/DSourceDir=$App", "/DOutputDir=$Out")
 if ($Sign) {
     $quoted = ($Sign.Args | ForEach-Object { if ($_ -match '\s') { "`$q$_`$q" } else { $_ } }) -join " "
