@@ -10,20 +10,20 @@ wxWidgets version, Braille display (model, driver), expected and actual behaviou
 
 | Workflow | Keyboard | NVDA | JAWS | Narrator | Orca | Braille |
 |---|---|---|---|---|---|---|
-| First start and account setup (password, OAuth) | pass (password; Fedora 43) | not run | not run | not run | pass (password; Fedora 43) | not run |
-| Folder tree: navigation, expand/collapse, nested folders, `\Noselect` folders | pass (Fedora 43) | not run | not run | not run | pass (Fedora 43) | not run |
-| Message list and reading (headers, security summary, body) | pass (Fedora 43) | not run | not run | not run | pass (Fedora 43) | not run |
-| Attachments (Alt+1, save) | pass (Fedora 43) | not run | not run | not run | pass (Fedora 43) | not run |
-| Compose, send, undo-send, drafts | pass (Fedora 43) | not run | not run | not run | pass (Fedora 43) | not run |
-| Outbox: delivery unknown, check in Sent, resend | pass (Fedora 43) | not run | not run | not run | pass (Fedora 43) | not run |
-| Search (Ctrl+Shift+F, quick filter, local folders) | pass (Fedora 43) | not run | not run | not run | pass (Fedora 43) | not run |
-| Offline work and recovery after connection loss | pass (Fedora 43) | not run | not run | not run | pass (Fedora 43) | not run |
-| Shortcut manager (capture, conflicts) and settings | pass (Fedora 43) | not run | not run | not run | pass (Fedora 43) | not run |
-| Rules, import/export, contacts | pass (Fedora 43) | not run | not run | not run | pass (Fedora 43) | not run |
+| First start and account setup (password, OAuth) | pass (password; Fedora 43; Windows 11) | pass (Windows 11) | pass (Windows 11) | not run | pass (password; Fedora 43) | not run |
+| Folder tree: navigation, expand/collapse, nested folders, `\Noselect` folders | pass (Fedora 43, Windows 11) | pass (Windows 11) | pass (Windows 11) | not run | pass (Fedora 43) | not run |
+| Message list and reading (headers, security summary, body) | pass (Fedora 43, Windows 11) | pass (Windows 11) | pass (Windows 11) | not run | pass (Fedora 43) | not run |
+| Attachments (Alt+1, save) | pass (Fedora 43, Windows 11) | pass (Windows 11) | pass (Windows 11) | not run | pass (Fedora 43) | not run |
+| Compose, send, undo-send, drafts | pass (Fedora 43, Windows 11) | pass (Windows 11) | pass (Windows 11) | not run | pass (Fedora 43) | not run |
+| Outbox: delivery unknown, check in Sent, resend | pass (Fedora 43, Windows 11) | pass (Windows 11) | pass (Windows 11) | not run | pass (Fedora 43) | not run |
+| Search (Ctrl+Shift+F, quick filter, local folders) | pass (Fedora 43, Windows 11) | pass (Windows 11) | pass (Windows 11) | not run | pass (Fedora 43) | not run |
+| Offline work and recovery after connection loss | pass (Fedora 43, Windows 11) | pass (Windows 11) | pass (Windows 11) | not run | pass (Fedora 43) | not run |
+| Shortcut manager (capture, conflicts) and settings | pass (Fedora 43, Windows 11) | pass (Windows 11) | pass (Windows 11) | not run | pass (Fedora 43) | not run |
+| Rules, import/export, contacts | pass (Fedora 43, Windows 11) | pass (Windows 11) | pass (Windows 11) | not run | pass (Fedora 43) | not run |
 
-**Status:** keyboard and Orca on Linux: every workflow passed (2026-11-29,
-see below). No run with NVDA, JAWS, Narrator or a Braille display has been
-recorded yet. The
+**Status:** keyboard, NVDA and JAWS on Windows 11 and keyboard and Orca on
+Linux: every workflow passed (see below). Not verified: Narrator and a Braille
+display. The
 automated tests check names, labels, focus targets, texts of states and
 keyboard routing only.
 
@@ -44,6 +44,15 @@ keyboard routing only.
 
 Add a section per run below with date, tester, configuration and findings
 (with workflow, steps, expected, actual, severity).
+
+### Before 2026-12-01: Windows 11, NVDA and JAWS (project owner)
+
+* Configuration: Windows 11 x64 (the development platform); NVDA and JAWS
+  (versions not recorded); no Braille display.
+* Result: the project owner tested accessibility with NVDA and with JAWS
+  throughout development and reports it as passed (recorded 2026-12-02 on the
+  owner's statement). Not run: Narrator (the owner expects it to work, not
+  verified), Braille display.
 
 ### 2026-11-29: Fedora 43, Orca (project owner)
 

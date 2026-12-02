@@ -35,7 +35,7 @@ verified manually with screen readers** (see [accessibility-test-plan.md](access
 
 ## Not implemented or not verified
 
-* Manual accessibility runs with NVDA, JAWS, Narrator and a Braille display (Orca on Fedora 43: passed 2026-11-29).
+* Manual accessibility runs with Narrator and a Braille display (NVDA and JAWS on Windows 11: passed, project owner; Orca on Fedora 43: passed 2026-11-29).
 * Linux: Fedora 43 built, run and checked with Orca on real hardware (2026-11-29, [run record](test-runs/2026-11-fedora43.md)); unsigned RPM for Fedora (ADR 0014); Ubuntu 26.04 / 24.04 not yet run on real hardware, no DEB (planned with a package repository, ADR 0016).
 * Trusted code-signing certificate (installer exists, signing step tested with a test certificate); update channel.
 * HTML: experimental opt-in view in the reading window only (ADR 0010, exception to §9.2); no independent security audit yet.

@@ -12,8 +12,8 @@ Source code: <https://github.com/balaz-martin/easymail> · Licence: [GPL-3.0-or-
 > **Status: preview release 1.0.0-beta.1 for Windows** ([release
 > notes](docs/releases/v1.0.0-beta.1.md), [changelog](CHANGELOG.md)). Not a
 > stable release: the installer is **unsigned** (no code-signing certificate
-> yet) and the manual screen-reader acceptance tests on Windows have not been
-> completed. Linux: no package in this release (DEB packages and a package
+> yet). Accessibility is tested with NVDA and JAWS on Windows 11 and with Orca on
+> Fedora 43; Narrator and Braille displays are not verified yet. Linux: no package in this release (DEB packages and a package
 > repository are planned, [ADR 0016](docs/decisions/0016-linux-deb-and-package-repository.md)).
 > See [docs/product-requirements.md](docs/product-requirements.md) for what is
 > implemented and what is missing.

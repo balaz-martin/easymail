@@ -15,8 +15,8 @@ every item is checked. Current state for 1.0 is marked.
 - [x] Drafts survive an application restart (automated)
 - [x] MIME limits and malicious file names tested (automated)
 - [x] TLS failures are never bypassed (no code path exists; negative tests)
-- [ ] All primary workflows completed by keyboard (manual run pending)
-- [ ] Accessibility verified against the matrix ([accessibility-test-plan.md](accessibility-test-plan.md))
+- [x] All primary workflows completed by keyboard (Windows 11 and Fedora 43, project owner)
+- [ ] Accessibility verified against the matrix ([accessibility-test-plan.md](accessibility-test-plan.md)): NVDA, JAWS (Windows 11) and Orca (Fedora 43) passed; Narrator not run
 - [ ] Braille output contains states and labels (manual run pending)
 - [ ] Performance targets measured on the reference machine (§10.5) — measured and met on the development PC, see [performance.md](performance.md); reference PC not defined yet
 - [ ] Migration from the previous version and rollback tested (database of the previous storage code, SQLCipher 4.5.3, opens with the current one, SQLCipher 4.20: `crates/easymail-storage/tests/compat.rs`; rollback of the application version: not tested)
