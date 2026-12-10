@@ -9,8 +9,8 @@ s podporou odečítačů obrazovky a braillských řádků. Rozhraní je česky.
 
 Source code: <https://github.com/balaz-martin/easymail> · Licence: [GPL-3.0-or-later](LICENSE)
 
-> **Status: preview release 1.0.0-beta.1 for Windows** ([release
-> notes](docs/releases/v1.0.0-beta.1.md), [changelog](CHANGELOG.md)). Not a
+> **Status: preview release 1.0.0-beta.2 for Windows** ([release
+> notes](docs/releases/v1.0.0-beta.2.md), [changelog](CHANGELOG.md)). Not a
 > stable release: the installer is **unsigned** (no code-signing certificate
 > yet). Accessibility is tested with NVDA and JAWS on Windows 11 and with Orca on
 > Fedora 43; Narrator and Braille displays are not verified yet. Linux: no package in this release (DEB packages and a package
@@ -57,7 +57,7 @@ The normative specification is
 
 ### Windows
 
-Download `EasyMail-1.0.0b1-setup.exe` from the
+Download `EasyMail-1.0.0b2-setup.exe` from the
 [releases](https://github.com/balaz-martin/easymail/releases), or build it
 yourself (below). The installer is a standard Inno Setup wizard in Czech,
 installs per user without administrator rights and shows the licence before

@@ -4,6 +4,27 @@ Všechny významné změny EasyMail. Formát vychází z
 [Keep a Changelog](https://keepachangelog.com/cs/1.1.0/), verze podle
 [PEP 440](https://peps.python.org/pep-0440/) (`1.0.0b1` = `1.0.0-beta.1`).
 
+## [1.0.0-beta.2] – 2026-12-10
+
+Druhé předběžné vydání, **jen pro Windows 11 x64**, instalátor stále
+**není podepsaný** (ADR 0007).
+
+### Přidáno
+
+* Automatické nastavení účtů u dalších českých poskytovatelů: **Centrum.cz**,
+  **Atlas.cz** a **Volný.cz** (IMAP a SMTP přes SSL/TLS, přihlášení heslem).
+  Poskytovatel se navrhne podle e-mailové adresy. Účet se uloží až po
+  úspěšném testu přihlášení k příchozímu i odchozímu serveru. Atlas.cz
+  odesílá přes `smtp.centrum.cz` (vlastní server SMTP nemá).
+* Volba Seznam.cz v průvodci účtem výslovně uvádí i Email.cz a Post.cz
+  (rozpoznávaly se už dříve).
+
+### Poznámky
+
+* Tiscali.cz nemá automatické nastavení: nemá IMAP a POP3 funguje jen
+  bez šifrování. Lze ho nastavit ručně (Jiný poskytovatel) po varování
+  o nešifrovaném spojení.
+
 ## [1.0.0-beta.1] – 2026-12-01
 
 První veřejné předběžné vydání, **jen pro Windows 11 x64**. Instalátor
@@ -50,4 +71,5 @@ Není to stabilní verze: release checklist (specifikace §24) ještě není spl
   správce, licence před instalací, při odinstalaci volba smazat místní data
   i hesla (ve výchozím stavu se zachovají).
 
+[1.0.0-beta.2]: https://github.com/balaz-martin/easymail/releases/tag/v1.0.0-beta.2
 [1.0.0-beta.1]: https://github.com/balaz-martin/easymail/releases/tag/v1.0.0-beta.1

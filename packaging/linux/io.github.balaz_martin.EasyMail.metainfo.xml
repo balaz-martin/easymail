@@ -43,6 +43,7 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.0~b2" date="2026-12-10" type="development"/>
     <release version="1.0.0~b1" date="2026-12-01" type="development"/>
   </releases>
 </component>

@@ -2,7 +2,7 @@
 
 The requirements are the specification
 ([EasyMail_Aider_AI_Implementation_Specification.md](../EasyMail_Aider_AI_Implementation_Specification.md)).
-This page records **what the code does today** (version 1.0.0-beta.1, unsigned
+This page records **what the code does today** (version 1.0.0-beta.2, unsigned
 preview release for Windows; stable 1.0 not released yet). "Done" means implemented with
 backend, persistence, UI, accessibility texts and automated tests, but **not yet
 verified manually with screen readers** (see [accessibility-test-plan.md](accessibility-test-plan.md)).
