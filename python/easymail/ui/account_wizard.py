@@ -3,7 +3,8 @@
 Field order and requirements (§27.1):
   1. Jméno (Display name - optional)
   2. E-mailová adresa (Email address - validated address parser)
-  3. Poskytovatel / Typ ověření (Provider profile: Seznam.cz, Vlastní IMAP/SMTP)
+  3. Poskytovatel / Typ ověření (Provider profile: Seznam.cz, Centrum.cz, Atlas.cz,
+     Volný.cz, Gmail, Microsoft 365, Vlastní IMAP/SMTP)
   4. Heslo (Password - handed to the Rust core once, which stores it only in the
      OS credential store; it is never written to files or read back into Python)
   5. Tlačítko Otestovat a připojit / Uložit
@@ -32,6 +33,37 @@ SEZNAM_CONFIG = {
     "smtp_tls": "ssl_tls",
     "auth_method": "password",
 }
+
+
+def _password_preset(provider: str, imap_host: str, smtp_host: str) -> Dict[str, Any]:
+    return {
+        "provider": provider,
+        "imap_host": imap_host,
+        "imap_port": 993,
+        "imap_tls": "ssl_tls",
+        "smtp_host": smtp_host,
+        "smtp_port": 465,
+        "smtp_tls": "ssl_tls",
+        "auth_method": "password",
+    }
+
+
+#: Known Czech providers with IMAP+SMTP over SSL/TLS and a password (§27.6:
+#: known servers are configured automatically). Checked 2026-12-10 against the
+#: servers' greetings and certificates. Atlas.cz has no own SMTP server; it is
+#: run by Centrum and sends through smtp.centrum.cz. Unlike Seznam, these are
+#: saved only after a successful login test of both servers.
+#: Tiscali.cz is not here: it has no IMAP and its POP3 works only unencrypted;
+#: it can still be set up manually after the unencrypted-connection warning.
+PROVIDER_PRESETS: Dict[str, Dict[str, Any]] = {
+    "seznam": SEZNAM_CONFIG,
+    "centrum": _password_preset("centrum", "imap.centrum.cz", "smtp.centrum.cz"),
+    "atlas": _password_preset("atlas", "imap.atlas.cz", "smtp.centrum.cz"),
+    "volny": _password_preset("volny", "imap.volny.cz", "smtp.volny.cz"),
+}
+
+#: Presets saved only after the connection test passes.
+TESTED_PRESETS = ("centrum", "atlas", "volny")
 
 
 #: Keys that must never be written to UI session files (§5.4, §16).
@@ -102,7 +134,10 @@ def is_valid_email(address: str) -> bool:
 
 #: Provider choices in the wizard: (key, Czech label). Order is significant.
 PROVIDER_CHOICES = [
-    ("seznam", "Seznam.cz (heslo pro poštovní aplikace, automatické nastavení)"),
+    ("seznam", "Seznam.cz, Email.cz, Post.cz (heslo pro poštovní aplikace, automatické nastavení)"),
+    ("centrum", "Centrum.cz (automatické nastavení)"),
+    ("atlas", "Atlas.cz (automatické nastavení)"),
+    ("volny", "Volný.cz (automatické nastavení)"),
     ("google", "Gmail nebo Google Workspace (přihlášení přes Google v prohlížeči)"),
     ("microsoft", "Outlook.com nebo Microsoft 365 (přihlášení přes Microsoft v prohlížeči)"),
     ("custom", "Jiný poskytovatel (vlastní nastavení)"),
@@ -124,6 +159,8 @@ def suggest_provider(email: str) -> Optional[str]:
     domain = email.strip().lower().rpartition("@")[2]
     if domain in _SEZNAM_DOMAINS:
         return "seznam"
+    if domain in ("centrum.cz", "atlas.cz", "volny.cz"):
+        return domain.partition(".")[0]
     if domain in _GOOGLE_DOMAINS:
         return "google"
     if domain in _MICROSOFT_DOMAINS:
@@ -501,7 +538,9 @@ class AddAccountDialog(wx.Dialog):
         provider = str(data.get("provider") or "").lower()
         if data.get("auth_method") == "oauth2" and provider in OAUTH_PROVIDERS:
             self._select_provider(provider)
-        elif provider == "seznam" or "@seznam.cz" in email or "@email.cz" in email or "@post.cz" in email:
+        elif provider in PROVIDER_PRESETS:
+            self._select_provider(provider)
+        elif suggest_provider(email) == "seznam":
             self._select_provider("seznam")
         else:
             self._select_provider("custom")
@@ -801,8 +840,8 @@ class AddAccountDialog(wx.Dialog):
             wx.Bell()
             return
 
-        if provider == "seznam":
-            cfg = SEZNAM_CONFIG
+        if provider in PROVIDER_PRESETS:
+            cfg = PROVIDER_PRESETS[provider]
         else:
             manual = self._manual_settings()
             if manual is None:
@@ -832,11 +871,12 @@ class AddAccountDialog(wx.Dialog):
         }
         if cfg.get("allow_plaintext"):
             self.account_data["allow_plaintext"] = True
-        # Seznam and OAuth accounts are IMAP; manual setup may choose POP3.
+        # Preset and OAuth accounts are IMAP; manual setup may choose POP3.
         self.account_data["incoming_protocol"] = cfg.get("incoming_protocol", "imap")
 
-        if provider == "custom" and self.core:
-            # Manual setup is saved only after a successful incoming+outgoing test (§8, §27.1).
+        if (provider == "custom" or provider in TESTED_PRESETS) and self.core:
+            # Manual setup and the newer presets are saved only after a
+            # successful incoming+outgoing test (§8, §27.1).
             account = self.account_data
             self.account_data = None
             self._start_connection_test(account, pwd)

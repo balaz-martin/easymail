@@ -44,7 +44,7 @@ def wizard(wx_app):
 
 def _fill_manual(dlg, imap="mail.firma.cz", smtp="smtp.firma.cz"):
     dlg.txt_email.SetValue("eva@firma.cz")
-    dlg.choice_provider.SetSelection(3)
+    dlg._select_provider("custom")
     dlg._on_provider_chosen(None)
     dlg.txt_imap_host.SetValue(imap)
     dlg.txt_smtp_host.SetValue(smtp)
@@ -60,7 +60,7 @@ def test_hostname_validation():
 def test_server_fields_only_for_custom_provider_and_accessible(wizard):
     dlg, _core = wizard
     assert not dlg.txt_imap_host.IsShown()
-    dlg.choice_provider.SetSelection(3)
+    dlg._select_provider("custom")
     dlg._on_provider_chosen(None)
     for ctrl, name in [
         (dlg.txt_imap_host, "Adresa příchozího serveru IMAP"),
@@ -331,3 +331,62 @@ def test_failure_messages_are_czech_and_stage_specific():
     assert "příchozí" in describe_test_failure({"stage": "imap", "message_key": "imap.auth_rejected"}).lower()
     assert "odchozí" in describe_test_failure({"stage": "smtp", "message_key": "smtp.auth_rejected"}).lower()
     assert "SMTP" in describe_test_failure({"stage": "smtp", "message_key": "neznamy"})
+
+
+def test_czech_presets_are_suggested_from_the_address():
+    from easymail.ui.account_wizard import suggest_provider
+
+    assert suggest_provider("jan@centrum.cz") == "centrum"
+    assert suggest_provider("jan@Atlas.cz") == "atlas"
+    assert suggest_provider("jan@volny.cz") == "volny"
+    assert suggest_provider("jan@email.cz") == "seznam" and suggest_provider("jan@post.cz") == "seznam"
+    assert suggest_provider("jan@tiscali.cz") is None, "no automatic unencrypted setup"
+
+
+@pytest.mark.parametrize("address,provider,imap,smtp", [
+    ("jan@centrum.cz", "centrum", "imap.centrum.cz", "smtp.centrum.cz"),
+    ("jan@atlas.cz", "atlas", "imap.atlas.cz", "smtp.centrum.cz"),
+    ("jan@volny.cz", "volny", "imap.volny.cz", "smtp.volny.cz"),
+])
+def test_czech_preset_fills_servers_and_saves_only_after_test(wizard, address, provider, imap, smtp):
+    dlg, core = wizard
+    dlg.txt_email.SetValue(address)
+    assert dlg.selected_provider() == provider
+    assert not dlg.txt_imap_host.IsShown(), "servers are set automatically"
+    assert dlg.txt_pwd.IsShown()
+    dlg.txt_pwd.SetValue("Tajne-Heslo")
+    dlg._on_submit(None)
+
+    cmd, raw = core.execute.call_args.args
+    params = json.loads(raw)
+    assert cmd == "account.test"
+    assert (params["imap_host"], params["imap_port"], params["imap_tls"]) == (imap, 993, "ssl_tls")
+    assert (params["smtp_host"], params["smtp_port"], params["smtp_tls"]) == (smtp, 465, "ssl_tls")
+    assert "allow_plaintext" not in params
+    assert dlg.ended == [] and dlg.account_data is None, "nothing saved before the test passes"
+
+    dlg.router.listeners["test-1"]("account.test_ok", {"status": "ok"})
+    assert dlg.ended == [wx.ID_OK]
+    data = dlg.account_data
+    assert data["provider"] == provider and data["auth_method"] == "password"
+    assert data["incoming_protocol"] == "imap" and data["imap_host"] == imap
+
+
+def test_editing_preset_account_keeps_its_provider(wx_app):
+    frame = wx.Frame(None)
+    dlg = AddAccountDialog(frame, core=None, account_to_edit={
+        "id": "acc:jan@volny.cz", "email_address": "jan@volny.cz", "provider": "volny",
+        "imap_host": "imap.volny.cz", "smtp_host": "smtp.volny.cz"})
+    try:
+        assert dlg.selected_provider() == "volny"
+        assert not dlg.txt_imap_host.IsShown()
+    finally:
+        dlg.Destroy()
+        frame.Destroy()
+
+
+def test_account_manager_names_czech_presets():
+    from easymail.ui.account_manager_dialog import PROVIDER_LABELS
+    from easymail.ui.account_wizard import PROVIDER_PRESETS
+
+    assert all(k in PROVIDER_LABELS for k in PROVIDER_PRESETS)

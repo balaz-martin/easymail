@@ -222,7 +222,7 @@ def test_linux_names_match_what_windows_screen_readers_read(wx_app):
 
     dlg = AddAccountDialog(None, core=None)
     try:
-        dlg.choice_provider.SetSelection(3)
+        dlg._select_provider("custom")
         dlg._on_provider_chosen(None)
         fields = [dlg.txt_email, dlg.txt_pwd, dlg.choice_protocol, dlg.txt_imap_host, dlg.spin_imap_port,
                   dlg.choice_imap_tls, dlg.txt_smtp_host, dlg.spin_smtp_port, dlg.choice_smtp_tls, dlg.txt_username]

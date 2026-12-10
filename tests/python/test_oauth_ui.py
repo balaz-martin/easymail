@@ -229,7 +229,7 @@ def test_wizard_oauth_failure_never_falls_back_to_password(frame):
     dlg = _wizard(frame)
     try:
         dlg.txt_email.SetValue("eva@firma.cz")
-        dlg.choice_provider.SetSelection(2)  # Microsoft 365 chosen manually
+        dlg._select_provider("microsoft")  # Microsoft 365 chosen manually
         dlg._on_provider_chosen(None)
         dlg._run_oauth = lambda provider, email: None
         dlg._on_submit(None)

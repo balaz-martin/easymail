@@ -26,7 +26,7 @@ pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Most accounts in one file.
 pub const MAX_ACCOUNTS: usize = 500;
 
-const PROVIDERS: &[&str] = &["seznam", "google", "microsoft", "custom"];
+const PROVIDERS: &[&str] = &["seznam", "centrum", "atlas", "volny", "google", "microsoft", "custom"];
 const SECURITIES: &[&str] = &["ssl_tls", "starttls", "plaintext"];
 /// Key fragments that mark a secret; such fields are never read.
 const SECRET_KEY_PARTS: &[&str] = &["password", "passwd", "secret", "token", "credential"];
@@ -505,6 +505,16 @@ mod tests {
             assert_eq!(got.account.as_ref().err(), Some(want), "entry {}", got.index);
         }
         assert_eq!(parsed.last().unwrap().account, Ok(acct("jan@example.test")), "valid entry still imported");
+    }
+
+    #[test]
+    fn czech_password_presets_are_known_providers() {
+        for p in ["seznam", "centrum", "atlas", "volny"] {
+            let mut e = serde_json::to_value(acct("jan@example.test")).unwrap();
+            e["provider"] = p.into();
+            let a = only_account(&file_with(Value::Array(vec![e]))).unwrap();
+            assert_eq!((a.provider.as_str(), a.auth_method.as_str()), (p, "password"));
+        }
     }
 
     #[test]

@@ -22,7 +22,7 @@ Accessibility:
 
 import json
 from typing import Any, Dict, List, Optional
-import wx
+import wx
 
 from easymail.ui.a11y_controls import report_list_class
 
@@ -31,6 +31,9 @@ from easymail.ui.account_wizard import AddAccountDialog, delete_gui_session
 #: Czech provider names for the account table.
 PROVIDER_LABELS = {
     "seznam": "Seznam.cz",
+    "centrum": "Centrum.cz",
+    "atlas": "Atlas.cz",
+    "volny": "Volný.cz",
     "google": "Gmail / Google Workspace",
     "microsoft": "Outlook.com / Microsoft 365",
     "custom": "Jiný poskytovatel",

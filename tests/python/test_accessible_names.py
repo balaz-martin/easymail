@@ -31,7 +31,7 @@ def test_every_account_field_is_read_with_its_own_label(wx_app):
 
     dlg = AddAccountDialog(None, core=None)
     try:
-        dlg.choice_provider.SetSelection(3)
+        dlg._select_provider("custom")
         dlg._on_provider_chosen(None)
         dlg.Show()
         expected = {
