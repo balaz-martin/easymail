@@ -28,8 +28,14 @@ The normative specification is
   connections exist only for testing and only after an explicit warning
   ([ADR 0011](docs/decisions/0011-pop3-and-unencrypted-test-connections.md)).
   Passwords or app passwords from the OS credential store, OAuth 2
-  (PKCE, system browser) for Gmail and Microsoft 365 (needs a registered client
-  ID, not configured yet).
+  (PKCE, system browser) for Gmail and Microsoft 365. Release builds carry a
+  Google registration that Google has not verified yet: Gmail works only for
+  accounts the publisher has added as test users (at most 100). To be added,
+  open a [GitHub issue](https://github.com/balaz-martin/easymail/issues)
+  (the address in it is public). Gmail also works with a Google app password
+  instead ([ADR 0017](docs/decisions/0017-gmail-app-password.md)).
+  Microsoft has no registration yet
+  ([ADR 0003](docs/decisions/0003-oauth2-gmail-microsoft.md)).
 * **Encrypted local storage:** SQLCipher database with full-text search (FTS5);
   its random key lives in the OS credential store.
 * **Large mailboxes:** folders with 100,000 messages open page by page; only new

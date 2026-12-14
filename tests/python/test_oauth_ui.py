@@ -267,3 +267,102 @@ def test_main_window_routes_events_by_request_id(wx_app):
         assert len(got) == 1
     finally:
         win.Destroy()
+
+
+# --- Google registration not yet verified by Google (testing mode, ≤ 100 users) ---
+
+def make_unverified_core(status="testing"):
+    core = make_core()
+    core.query.return_value = json.dumps([
+        {"provider": "google", "configured": True, "permissions": "Přístup k poště",
+         "publishing_status": status},
+        {"provider": "microsoft", "configured": False, "permissions": None},
+    ])
+    return core
+
+
+def make_unverified_dialog(frame, core, router, answers):
+    asked = []
+
+    def confirm(_parent, message, _title):
+        asked.append(message)
+        return answers.pop(0)
+
+    dlg = OAuthDialog(frame, core=core, provider="google", email_hint="jan@gmail.com",
+                      router=router, open_browser=lambda url: True, confirm=confirm)
+    dlg.ended = []
+    dlg.EndModal = lambda code: dlg.ended.append(code)
+    return dlg, asked
+
+
+@pytest.mark.parametrize("status,needle", [
+    ("testing", "mezi testery"),
+    ("unverified", "nejvýše 100 účtů"),
+])
+def test_unverified_google_app_notice_is_shown(frame, status, needle):
+    dlg, _ = make_unverified_dialog(frame, make_unverified_core(status), Router(), [])
+    try:
+        notice = dlg.txt_notice.GetValue()
+        assert "Google aplikaci EasyMail zatím neověřil" in notice
+        assert needle in notice
+        assert "Zaškrtněte přístup ke Gmailu" in notice
+        assert dlg.txt_notice.GetName().startswith("Upozornění před přihlášením")
+        assert ("7 dnech" in notice) == (status == "testing")
+    finally:
+        dlg.Destroy()
+
+
+def test_verified_google_app_and_old_core_show_no_notice(frame):
+    for core in (make_unverified_core("verified"), make_core()):
+        dlg, asked = make_unverified_dialog(frame, core, Router(), [])
+        try:
+            assert dlg.txt_notice is None
+            dlg._on_open(None)
+            assert asked == [] and core.execute.call_count == 1
+        finally:
+            dlg.Destroy()
+
+
+def test_declining_unverified_question_does_not_start_sign_in(frame):
+    core, router = make_unverified_core(), Router()
+    dlg, asked = make_unverified_dialog(frame, core, router, [False, True])
+    try:
+        dlg._on_open(None)
+        assert len(asked) == 1 and "Chcete pokračovat" in asked[0]
+        assert core.execute.call_count == 0 and dlg.state == "ready"
+
+        dlg._on_open(None)
+        assert core.execute.call_count == 1 and dlg.state == "opening_browser"
+
+        # A retry in the same dialog does not ask again.
+        router.send("req-1", "oauth.failed", {"state": "denied"})
+        dlg._on_open(None)
+        assert len(asked) == 2 and core.execute.call_count == 2
+    finally:
+        dlg.Destroy()
+
+
+def test_missing_gmail_permission_is_explained_and_retryable(frame):
+    core, router = make_unverified_core(), Router()
+    dlg, _ = make_unverified_dialog(frame, core, router, [True])
+    try:
+        dlg._on_open(None)
+        router.send("req-1", "oauth.failed", {"state": "scope_not_granted"})
+        label = dlg.lbl_status.GetLabel()
+        assert "nepovolili jste přístup ke Gmailu" in label and "Účet nebyl přidán" in label
+        assert dlg.btn_open.GetLabel() == "Zkusit znovu" and dlg.btn_open.IsEnabled()
+        assert dlg.ended == []
+    finally:
+        dlg.Destroy()
+
+
+def test_timeout_with_unverified_app_names_access_blocked(frame):
+    core, router = make_unverified_core(), Router()
+    dlg, _ = make_unverified_dialog(frame, core, router, [True])
+    try:
+        dlg._on_open(None)
+        router.send("req-1", "oauth.failed", {"state": "timed_out"})
+        assert "Časový limit" in dlg.lbl_status.GetLabel()
+        assert "Přístup zablokován" in dlg.lbl_status.GetLabel()
+    finally:
+        dlg.Destroy()

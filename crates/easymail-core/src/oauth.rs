@@ -88,10 +88,48 @@ pub struct ProviderProfile {
     pub extra_authorization_params: Vec<(String, String)>,
     /// Czech description of the requested permissions shown in the dialog (§27.2).
     pub permissions_description_cs: String,
+    /// Whether the provider has verified EasyMail's client registration; drives
+    /// the "unverified app" notice in the sign-in dialog.
+    pub publishing_status: PublishingStatus,
     pub imap_host: String,
     pub imap_port: u16,
     pub smtp_host: String,
     pub smtp_port: u16,
+}
+
+/// Publishing status of EasyMail's client registration at the provider.
+///
+/// Google: a client that requests the restricted `https://mail.google.com/`
+/// scope and has not passed Google's verification shows the "Google hasn't
+/// verified this app" screen and is limited to 100 users. In `Testing` only
+/// the test users listed in the Google Cloud Console can sign in, and Google
+/// expires their refresh tokens after 7 days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishingStatus {
+    Testing,
+    Unverified,
+    Verified,
+}
+
+impl PublishingStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Testing => "testing",
+            Self::Unverified => "unverified",
+            Self::Verified => "verified",
+        }
+    }
+
+    /// Parse the build setting; anything unknown falls back to the most
+    /// cautious state (`Testing`), so the notice is never wrongly hidden.
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("verified") => Self::Verified,
+            Some("unverified") | Some("production") => Self::Unverified,
+            _ => Self::Testing,
+        }
+    }
 }
 
 /// Build-time configuration value, with a runtime override in debug builds only.
@@ -109,7 +147,13 @@ pub fn official_profile(provider: OAuthProvider) -> Option<ProviderProfile> {
                 config_value("EASYMAIL_OAUTH_GOOGLE_CLIENT_ID", option_env!("EASYMAIL_OAUTH_GOOGLE_CLIENT_ID"))?;
             let client_secret =
                 config_value("EASYMAIL_OAUTH_GOOGLE_CLIENT_SECRET", option_env!("EASYMAIL_OAUTH_GOOGLE_CLIENT_SECRET"));
-            Some(google_profile(client_id, client_secret))
+            let status = config_value(
+                "EASYMAIL_OAUTH_GOOGLE_PUBLISHING_STATUS",
+                option_env!("EASYMAIL_OAUTH_GOOGLE_PUBLISHING_STATUS"),
+            );
+            let mut profile = google_profile(client_id, client_secret);
+            profile.publishing_status = PublishingStatus::parse(status.as_deref());
+            Some(profile)
         }
         OAuthProvider::Microsoft => {
             let client_id =
@@ -142,6 +186,7 @@ pub fn google_profile(client_id: String, client_secret: Option<String>) -> Provi
             zpráv ve schránce Gmail) a vaše e-mailová adresa. EasyMail nezískává přístup \
             k dalším službám účtu Google, jako jsou Disk nebo Kontakty."
             .to_string(),
+        publishing_status: PublishingStatus::Testing,
         imap_host: "imap.gmail.com".to_string(),
         imap_port: 993,
         smtp_host: "smtp.gmail.com".to_string(),
@@ -177,6 +222,7 @@ pub fn microsoft_profile(client_id: String, tenant: &str) -> ProviderProfile {
             e-mailová adresa. EasyMail nezískává přístup ke kalendáři, souborům ani dalším \
             službám Microsoft 365."
             .to_string(),
+        publishing_status: PublishingStatus::Verified,
         imap_host: "outlook.office365.com".to_string(),
         imap_port: 993,
         smtp_host: "smtp.office365.com".to_string(),
@@ -215,6 +261,9 @@ pub enum OAuthFailure {
     ReauthRequired,
     NetworkError,
     TokenStorageError,
+    /// The user signed in but did not grant mailbox access (Google's
+    /// per-scope consent lets the "Gmail" checkbox stay unticked).
+    ScopeNotGranted,
 }
 
 impl OAuthFailure {
@@ -235,6 +284,7 @@ impl OAuthFailure {
             Self::ReauthRequired => "reauth_required",
             Self::NetworkError => "network_error",
             Self::TokenStorageError => "token_storage_error",
+            Self::ScopeNotGranted => "scope_not_granted",
         }
     }
 
@@ -245,7 +295,11 @@ impl OAuthFailure {
             Self::Cancelled => ErrorCode::Cancelled,
             Self::ReauthRequired => ErrorCode::TokenExpired,
             Self::TokenStorageError => ErrorCode::StorageLocked,
-            Self::Denied | Self::AdminRequired | Self::ConsentRequired | Self::InteractionRequired => {
+            Self::Denied
+            | Self::AdminRequired
+            | Self::ConsentRequired
+            | Self::InteractionRequired
+            | Self::ScopeNotGranted => {
                 ErrorCode::AuthRejected
             }
             _ => ErrorCode::AuthRequired,
@@ -564,6 +618,9 @@ pub struct TokenResponse {
     pub expires_in: Option<u64>,
     #[serde(default)]
     pub id_token: Option<String>,
+    /// Space-separated scopes actually granted (RFC 6749 §5.1).
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 impl std::fmt::Debug for TokenResponse {
@@ -616,6 +673,37 @@ pub fn exchange_code(
     client_form(profile, &mut form);
     let (status, body) = transport.post_form(&profile.token_endpoint, &form)?;
     parse_token_response(status, &body)
+}
+
+/// Scopes without which the account cannot read or send mail. OIDC scopes
+/// (`openid`, `email`, `profile`, `offline_access`) are excluded: providers
+/// report them inconsistently in the token response.
+fn mail_scopes(profile: &ProviderProfile) -> impl Iterator<Item = &str> {
+    profile
+        .scopes
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !matches!(*s, "openid" | "email" | "profile" | "offline_access"))
+}
+
+/// Google lets the user leave the mailbox permission unticked on its consent
+/// screen and still returns a code; the token response then lists only the
+/// granted scopes. Without `https://mail.google.com/` IMAP and SMTP would
+/// reject the token, so such a grant is refused before anything is stored.
+/// Microsoft has no per-scope consent; its response is not checked.
+pub fn check_granted_scopes(profile: &ProviderProfile, tokens: &TokenResponse) -> Result<(), OAuthFailure> {
+    if profile.provider != OAuthProvider::Google {
+        return Ok(());
+    }
+    let Some(granted) = tokens.scope.as_deref() else {
+        return Ok(()); // RFC 6749 §5.1: omitted scope means "as requested".
+    };
+    let granted: Vec<&str> = granted.split_whitespace().collect();
+    if mail_scopes(profile).all(|s| granted.contains(&s)) {
+        Ok(())
+    } else {
+        Err(OAuthFailure::ScopeNotGranted)
+    }
 }
 
 /// Obtain a new access token with a refresh token.
@@ -770,6 +858,7 @@ pub fn run_authorization(
     }
 
     let tokens = exchange_code(profile, transport, &session, &code)?;
+    check_granted_scopes(profile, &tokens)?;
     let id_token = tokens.id_token.as_deref().ok_or(OAuthFailure::InvalidIdentity)?;
     let identity = verify_id_token(profile, id_token, &session.nonce, chrono::Utc::now().timestamp())?;
     if tokens.refresh_token.as_deref().unwrap_or("").is_empty() {
@@ -1282,6 +1371,7 @@ pub(crate) mod tests {
         pub(crate) nonce: Mutex<Option<String>>,
         pub(crate) calls: Mutex<Vec<HashMap<String, String>>>,
         refresh_error: Option<&'static str>,
+        pub(crate) granted_scope: Option<&'static str>,
     }
 
     impl FakeTokenEndpoint {
@@ -1292,6 +1382,7 @@ pub(crate) mod tests {
                 nonce: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
                 refresh_error: None,
+                granted_scope: None,
             }
         }
     }
@@ -1308,10 +1399,13 @@ pub(crate) mod tests {
                         return Ok((400, r#"{"error":"invalid_grant"}"#.into()));
                     }
                     let nonce = self.nonce.lock().unwrap().clone().unwrap();
-                    let body = serde_json::json!({
+                    let mut body = serde_json::json!({
                         "access_token": "at-1", "refresh_token": "rt-1", "expires_in": 3600,
                         "id_token": jwt(id_claims(&self.profile, &nonce)),
                     });
+                    if let Some(scope) = self.granted_scope {
+                        body["scope"] = scope.into();
+                    }
                     Ok((200, body.to_string()))
                 }
                 "refresh_token" => {
@@ -1410,6 +1504,42 @@ pub(crate) mod tests {
             vec![Some("error=access_denied&error_description=AADSTS90094%20admin&state={state}")],
         );
         assert_eq!(result.unwrap_err(), OAuthFailure::AdminRequired);
+    }
+
+    #[test]
+    fn google_grant_without_mailbox_scope_is_refused() {
+        let profile = google();
+        let mut endpoint = FakeTokenEndpoint::new(profile.clone());
+        // The user left the Gmail checkbox unticked on Google's consent screen.
+        endpoint.granted_scope = Some("openid https://www.googleapis.com/auth/userinfo.email");
+        let (result, _) = run_with_browser(profile.clone(), Arc::new(endpoint), vec![None]);
+        assert_eq!(result.unwrap_err(), OAuthFailure::ScopeNotGranted);
+        assert_eq!(OAuthFailure::ScopeNotGranted.as_str(), "scope_not_granted");
+
+        let mut endpoint = FakeTokenEndpoint::new(profile.clone());
+        endpoint.granted_scope =
+            Some("https://mail.google.com/ openid https://www.googleapis.com/auth/userinfo.email");
+        let (result, _) = run_with_browser(profile, Arc::new(endpoint), vec![None]);
+        assert!(result.is_ok(), "full grant (Google's expanded email scope) is accepted");
+    }
+
+    #[test]
+    fn microsoft_scope_list_is_not_checked() {
+        let mut tokens: TokenResponse = serde_json::from_str(r#"{"access_token":"a","scope":"openid"}"#).unwrap();
+        assert!(check_granted_scopes(&microsoft(), &tokens).is_ok());
+        assert_eq!(check_granted_scopes(&google(), &tokens), Err(OAuthFailure::ScopeNotGranted));
+        tokens.scope = None;
+        assert!(check_granted_scopes(&google(), &tokens).is_ok(), "omitted scope means as requested");
+    }
+
+    #[test]
+    fn publishing_status_defaults_to_the_cautious_state() {
+        assert_eq!(PublishingStatus::parse(None), PublishingStatus::Testing);
+        assert_eq!(PublishingStatus::parse(Some("nonsense")), PublishingStatus::Testing);
+        assert_eq!(PublishingStatus::parse(Some(" Verified ")), PublishingStatus::Verified);
+        assert_eq!(PublishingStatus::parse(Some("unverified")), PublishingStatus::Unverified);
+        assert_eq!(google().publishing_status, PublishingStatus::Testing);
+        assert_eq!(microsoft().publishing_status, PublishingStatus::Verified);
     }
 
     #[test]

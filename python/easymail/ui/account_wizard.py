@@ -60,10 +60,35 @@ PROVIDER_PRESETS: Dict[str, Dict[str, Any]] = {
     "centrum": _password_preset("centrum", "imap.centrum.cz", "smtp.centrum.cz"),
     "atlas": _password_preset("atlas", "imap.atlas.cz", "smtp.centrum.cz"),
     "volny": _password_preset("volny", "imap.volny.cz", "smtp.volny.cz"),
+    # Gmail with a Google app password (owner decision 2026-12-14, ADR 0017):
+    # for accounts outside the OAuth test-user list. Stored as provider
+    # "google" with auth_method "password".
+    "google_app": _password_preset("google", "imap.gmail.com", "smtp.gmail.com"),
 }
 
 #: Presets saved only after the connection test passes.
-TESTED_PRESETS = ("centrum", "atlas", "volny")
+TESTED_PRESETS = ("centrum", "atlas", "volny", "google_app")
+
+#: Shown in the wizard when "Gmail s heslem pro aplikace" is chosen.
+GOOGLE_APP_PASSWORD_STEPS = (
+    "Gmail s heslem pro aplikace: místo přihlášení přes Google zadáte do EasyMail "
+    "zvláštní heslo, které vytvoříte ve svém účtu Google. Běžné heslo k účtu Google "
+    "Gmail nepřijme.\n"
+    "1. Zapněte v účtu Google dvoufázové ověření (myaccount.google.com, Zabezpečení).\n"
+    "2. Otevřete stránku myaccount.google.com/apppasswords, zadejte název, například "
+    "EasyMail, a zvolte Vytvořit.\n"
+    "3. Google zobrazí heslo o 16 písmenech. Opište ho do pole Heslo aplikace; mezery "
+    "můžete vynechat i ponechat.\n"
+    "Heslo pro aplikace dává přístup k celé schránce. Kdykoli ho můžete na stejné "
+    "stránce odvolat. Ve firemním účtu Google Workspace může správce hesla pro "
+    "aplikace zakázat."
+)
+
+#: Added to a rejected login of a Gmail app-password account.
+GOOGLE_APP_PASSWORD_REJECTED = (
+    " Gmail přijímá jen heslo pro aplikace, ne běžné heslo k účtu Google. Zkontrolujte, "
+    "že máte zapnuté dvoufázové ověření a že jste heslo opsali správně."
+)
 
 
 #: Keys that must never be written to UI session files (§5.4, §16).
@@ -139,6 +164,7 @@ PROVIDER_CHOICES = [
     ("atlas", "Atlas.cz (automatické nastavení)"),
     ("volny", "Volný.cz (automatické nastavení)"),
     ("google", "Gmail nebo Google Workspace (přihlášení přes Google v prohlížeči)"),
+    ("google_app", "Gmail nebo Google Workspace s heslem pro aplikace (bez přihlášení v prohlížeči)"),
     ("microsoft", "Outlook.com nebo Microsoft 365 (přihlášení přes Microsoft v prohlížeči)"),
     ("custom", "Jiný poskytovatel (vlastní nastavení)"),
 ]
@@ -339,7 +365,8 @@ class AddAccountDialog(wx.Dialog):
         lbl_info = wx.StaticText(
             self,
             label="Zadejte svou e-mailovou adresu a vyberte poskytovatele.\n"
-                  "Gmail a Microsoft 365 se přihlašují bezpečně v prohlížeči, bez hesla v EasyMail.\n"
+                  "Gmail a Microsoft 365 se přihlašují bezpečně v prohlížeči, bez hesla v EasyMail;\n"
+                  "Gmail můžete připojit také heslem pro aplikace.\n"
                   "Pro Seznam.cz doporučujeme použít vygenerované Heslo pro poštovní aplikace.",
         )
         lbl_info.SetName("Pokyny k nastavení účtu")
@@ -384,6 +411,17 @@ class AddAccountDialog(wx.Dialog):
         form_sizer.Add(self.txt_pwd, 1, wx.EXPAND)
 
         main_sizer.Add(form_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+        # Steps for a Google app password; a focusable read-only field right
+        # after the password, so screen-reader users reach it with Tab.
+        self.lbl_gmail_steps = wx.StaticText(self, label="Jak získat heslo pro aplikace Gmail:")
+        self.txt_gmail_steps = wx.TextCtrl(
+            self, value=GOOGLE_APP_PASSWORD_STEPS,
+            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP, size=(-1, 130),
+        )
+        self.txt_gmail_steps.SetName("Jak získat heslo pro aplikace Gmail")
+        main_sizer.Add(self.lbl_gmail_steps, 0, wx.LEFT | wx.RIGHT, 12)
+        main_sizer.Add(self.txt_gmail_steps, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
 
         # 5. Manual server settings (§8): host, port and TLS mode per server.
         self.box_servers = wx.StaticBoxSizer(wx.VERTICAL, self, "Ruční nastavení serverů")
@@ -511,6 +549,9 @@ class AddAccountDialog(wx.Dialog):
         is_manual = self.selected_provider() == "custom"
         self.lbl_pwd.Show(not is_oauth)
         self.txt_pwd.Show(not is_oauth)
+        is_gmail_app = self.selected_provider() == "google_app"
+        self.lbl_gmail_steps.Show(is_gmail_app)
+        self.txt_gmail_steps.Show(is_gmail_app)
         self.box_servers.GetStaticBox().Show(is_manual)
         for ctrl in self._server_controls:
             ctrl.Show(is_manual)
@@ -538,6 +579,8 @@ class AddAccountDialog(wx.Dialog):
         provider = str(data.get("provider") or "").lower()
         if data.get("auth_method") == "oauth2" and provider in OAUTH_PROVIDERS:
             self._select_provider(provider)
+        elif provider == "google":
+            self._select_provider("google_app")  # Gmail with an app password
         elif provider in PROVIDER_PRESETS:
             self._select_provider(provider)
         elif suggest_provider(email) == "seznam":
@@ -782,7 +825,11 @@ class AddAccountDialog(wx.Dialog):
         if event_type == "command.cancelled":
             self.lbl_status.SetLabel("Test spojení byl zrušen. Účet nebyl uložen.")
             return
-        text = describe_test_failure(payload) + " Účet nebyl uložen."
+        text = describe_test_failure(payload)
+        if (pending or {}).get("provider") == "google" and \
+                str(payload.get("message_key") or "") in ("imap.auth_rejected", "smtp.auth_rejected"):
+            text += GOOGLE_APP_PASSWORD_REJECTED
+        text += " Účet nebyl uložen."
         self.lbl_status.SetLabel("Chyba: " + text)
         # A changed label is not announced by screen readers: the failure is
         # said in a dialog, then focus returns to the form.
@@ -826,11 +873,27 @@ class AddAccountDialog(wx.Dialog):
             wx.Bell()
             return
 
+        new_method = "oauth2" if provider in OAUTH_PROVIDERS else "password"
+        old_method = str((self.account_to_edit or {}).get("auth_method") or "")
+        if old_method and old_method != new_method:
+            # Switching browser sign-in <-> password would leave the other
+            # credential behind in the OS store; the account is re-added instead.
+            self.lbl_status.SetLabel(
+                "Chyba: Způsob přihlášení u existujícího účtu nelze změnit. Odeberte účet ve Správě "
+                "účtů a přidejte ho znovu s novým způsobem přihlášení."
+            )
+            self.choice_provider.SetFocus()
+            wx.Bell()
+            return
+
         if provider in OAUTH_PROVIDERS:
             self._submit_oauth(provider, name, email)
             return
 
         pwd = self.txt_pwd.GetValue()
+        if provider == "google_app":
+            # Google shows app passwords as four groups of four letters.
+            pwd = "".join(pwd.split())
         # Editing with an empty field keeps the credential already in the OS store.
         keep_stored = not pwd and bool(self.account_to_edit) and self._has_stored_credential
 

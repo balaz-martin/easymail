@@ -4152,6 +4152,7 @@ impl EasyMailCore {
                         "provider": p.as_str(),
                         "configured": profile.is_some(),
                         "permissions": profile.as_ref().map(|pr| pr.permissions_description_cs.clone()),
+                        "publishing_status": profile.as_ref().map(|pr| pr.publishing_status.as_str()),
                     })
                 })
                 .collect();
@@ -4934,6 +4935,7 @@ mod tests {
         assert_eq!(providers[0]["provider"], "google");
         assert_eq!(providers[0]["configured"], true);
         assert_eq!(providers[1]["configured"], false);
+        assert_eq!(providers[0]["publishing_status"], "testing");
 
         let req = core
             .execute(CommandDto::with_params(

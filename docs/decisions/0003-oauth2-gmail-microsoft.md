@@ -49,6 +49,54 @@
 
 The Czech permission texts shown in the dialog are in `ProviderProfile::permissions_description_cs`.
 
+## Google verification: testing mode for up to 100 users (2026-12-14)
+
+The restricted `https://mail.google.com/` scope needs Google's verification
+(including a security assessment) before the app may serve more than 100
+users. Until then the Google client runs in **Testing** publishing status:
+
+* Only test users listed in Google Cloud Console → *Google Auth Platform* →
+  *Audience* → *Test users* can sign in (max 100). Anyone else gets
+  "Access blocked / Error 403: access_denied" on Google's page, which never
+  redirects back; the attempt ends by timeout, whose message then names this
+  cause.
+* Google shows "Google hasn't verified this app" before consent. The sign-in
+  dialog explains this screen and the consent checkbox in advance (read-only
+  field "Upozornění před přihlášením") and asks once per dialog whether to
+  continue (Ano/Ne). Declining starts nothing.
+* Google expires refresh tokens of Testing apps after 7 days; the existing
+  `reauth_required` path ("Přihlásit znovu") handles it, and the notice says so.
+* Google's granular consent lets the user leave the Gmail checkbox unticked
+  and still returns a code. The core compares the token response `scope`
+  with the requested mail scopes and fails with `scope_not_granted` before
+  anything is stored (Google only; Microsoft has no per-scope consent).
+
+The build setting `EASYMAIL_OAUTH_GOOGLE_PUBLISHING_STATUS` (`testing` —
+default, also for unknown values —, `unverified`, `verified`) is compiled in
+like the client ID and reported by `oauth.providers` as `publishing_status`.
+After Google verification, set it to `verified` and the notice disappears.
+
+### Managing test users (owner procedure)
+
+* Only principals of the Google Cloud project (Owner/Editor) can change the
+  test-user list. A mailbox owner cannot add themselves, and Google offers no
+  "request access" button: an unlisted account only sees "Access blocked".
+  Do not make users project Editors so they can add themselves — that would
+  also let them change the client registration.
+* Users ask for access through the publisher's public contact (GitHub issues,
+  stated in the in-app help, section Účty). The address in such a request is
+  public.
+* To add: Google Cloud Console → *Google Auth Platform* → *Audience* →
+  *Test users* → *Add users*. Effective immediately; no rebuild or new
+  release is needed.
+* To remove: delete the address from the same list. The account can no longer
+  sign in, and EasyMail reports `reauth_required` once its grant expires.
+* Owner decision 2026-12-14: Google stays in **Testing** for now; the paid
+  security assessment (CASA) needed for verification of the restricted
+  scope is not funded yet. Users outside the test-user list can choose Gmail
+  with a Google app password instead (ADR 0017) — a separate wizard choice,
+  never a fallback after an OAuth failure.
+
 ## Client registration (owner action required)
 
 Client IDs are part of the build/release configuration (§27.6) and are read at

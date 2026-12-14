@@ -35,6 +35,7 @@ PROVIDER_LABELS = {
     "atlas": "Atlas.cz",
     "volny": "Volný.cz",
     "google": "Gmail / Google Workspace",
+    "google_app": "Gmail (heslo pro aplikace)",
     "microsoft": "Outlook.com / Microsoft 365",
     "custom": "Jiný poskytovatel",
 }
@@ -172,6 +173,8 @@ class AccountManagerDialog(wx.Dialog):
             name = acct.get("display_name", "")
             email = acct.get("email_address", "")
             prov = PROVIDER_LABELS.get(str(acct.get("provider", "custom")), acct.get("provider", "custom"))
+            if acct.get("provider") == "google" and acct.get("auth_method") != "oauth2":
+                prov = "Gmail (heslo pro aplikace)"
 
             item = self.list_accounts.InsertItem(idx, name)
             self.list_accounts.SetItem(item, 1, email)

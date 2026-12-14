@@ -39,6 +39,28 @@ Gmail a Microsoft 365 / Outlook.com: přihlášení proběhne ve výchozím
 prohlížeči (OAuth). EasyMail vaše heslo nikdy nevidí. Když přihlášení vyprší,
 aplikace oznámí, že je potřeba se přihlásit znovu (Správa účtů, Přihlásit znovu).
 
+Gmail zatím jen pro testery: Google aplikaci EasyMail ještě neověřil. Přihlásit
+se mohou jen účty Google, které vydavatel EasyMail zařadil mezi testery
+(nejvýše 100). Sami se mezi testery zařadit nemůžete: adresu přidává jen
+vydavatel EasyMail (Martin Baláž). Pokud Google napíše „Přístup zablokován“
+nebo „Chyba 403: access_denied“, požádejte o přidání své adresy Gmail na stránce
+github.com/balaz-martin/easymail/issues. Požadavek i adresa v něm jsou
+veřejně viditelné. Po přidání se stačí přihlásit znovu, EasyMail není třeba
+přeinstalovat.
+
+V prohlížeči se zobrazí stránka „Google tuto aplikaci neověřil“; zvolte
+Pokračovat a na stránce s oprávněními zaškrtněte přístup ke Gmailu.
+Google v tomto režimu ukončí přihlášení po 7 dnech, pak se přihlaste znovu.
+
+Gmail s heslem pro aplikace: když mezi testery nejste nebo se nechcete
+přihlašovat každý týden, zvolte v průvodci „Gmail nebo Google Workspace
+s heslem pro aplikace“. Potřebujete zapnuté dvoufázové ověření v účtu Google;
+heslo pro aplikace vytvoříte na stránce myaccount.google.com/apppasswords.
+Běžné heslo k účtu Google Gmail nepřijme. Heslo pro aplikace platí, dokud ho
+na stejné stránce neodvoláte. Ve firemním účtu Google Workspace ho může
+správce zakázat. Způsob přihlášení u přidaného účtu změnit nejde: účet
+odeberte a přidejte znovu.
+
 Jiný poskytovatel (vlastní nastavení): vyberete typ příchozího serveru IMAP
 (doporučeno) nebo POP3, adresy a porty serverů a zabezpečení. U POP3 se stahuje
 jen Doručená pošta a zprávy zůstávají na serveru; mazání a příznaky se týkají
@@ -230,7 +252,8 @@ servery, porty, zabezpečení a přihlašovací jména, nikdy hesla ani přihla�
 tokeny. Před importem se zobrazí náhled: nové účty jsou vybrané, existující účet
 s jiným nastavením se změní, jen když ho zaškrtnete a potvrdíte. Heslo můžete
 zadat hned, nebo později ve Správě účtů tlačítkem Upravit; účty Gmail
-a Microsoft 365 se znovu přihlásí tlačítkem Přihlásit znovu.
+a Microsoft 365 s přihlášením v prohlížeči se znovu přihlásí tlačítkem
+Přihlásit znovu.
 """),
     ("Nastavení a klávesové zkratky", """\
 Nastavení otevřete v nabídce {settings_menu}, [tools.settings]. Kategorie: Obecné,

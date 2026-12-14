@@ -99,6 +99,10 @@ if (-not $SkipPythonBuild) {
     $providers = @()
     if ($env:EASYMAIL_OAUTH_GOOGLE_CLIENT_ID) { $providers += "Google" }
     if ($env:EASYMAIL_OAUTH_MICROSOFT_CLIENT_ID) { $providers += "Microsoft" }
+    if ($env:EASYMAIL_OAUTH_GOOGLE_CLIENT_ID) {
+        $gs = if ($env:EASYMAIL_OAUTH_GOOGLE_PUBLISHING_STATUS) { $env:EASYMAIL_OAUTH_GOOGLE_PUBLISHING_STATUS } else { "testing (default)" }
+        Write-Host "Google publishing status: $gs"
+    }
     Write-Host ("OAuth registrations in this build: " + $(if ($providers) { $providers -join ", " } else { "none" }))
     $Wheels = Join-Path $Repo "target\wheels"
     Remove-Item -Recurse -Force $Wheels -ErrorAction SilentlyContinue

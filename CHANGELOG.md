@@ -4,7 +4,7 @@ Všechny významné změny EasyMail. Formát vychází z
 [Keep a Changelog](https://keepachangelog.com/cs/1.1.0/), verze podle
 [PEP 440](https://peps.python.org/pep-0440/) (`1.0.0b1` = `1.0.0-beta.1`).
 
-## [1.0.0-beta.2] – 2026-12-10
+## [1.0.0-beta.2] – 2026-12-14
 
 Druhé předběžné vydání, **jen pro Windows 11 x64**, instalátor stále
 **není podepsaný** (ADR 0007).
@@ -18,6 +18,25 @@ Druhé předběžné vydání, **jen pro Windows 11 x64**, instalátor stále
   odesílá přes `smtp.centrum.cz` (vlastní server SMTP nemá).
 * Volba Seznam.cz v průvodci účtem výslovně uvádí i Email.cz a Post.cz
   (rozpoznávaly se už dříve).
+* Gmail pro testery: registrace EasyMail u Googlu zatím není ověřená
+  (testovací režim, nejvýše 100 účtů Google zařazených mezi testery).
+  Okno přihlášení předem vysvětlí stránku „Google tuto aplikaci neověřil“,
+  co na ní zvolit a že je nutné zaškrtnout přístup ke Gmailu, a zeptá se,
+  zda pokračovat. Upozorní také, že Google v testovacím režimu ukončí
+  přihlášení po 7 dnech.
+* Když na stránce Googlu s oprávněními přístup ke Gmailu nezaškrtnete,
+  EasyMail přihlášení odmítne s vysvětlením a nabídne Zkusit znovu, místo
+  aby přidal účet, který by nefungoval.
+* Gmail s heslem pro aplikace (ADR 0017): nová volba v průvodci účtem pro
+  ty, kdo nejsou mezi testery nebo se nechtějí každý týden znovu přihlašovat.
+  Průvodce vysvětlí, jak heslo pro aplikace v účtu Google vytvořit, mezery
+  v hesle vynechá a účet uloží až po úspěšném testu přihlášení. Správa účtů
+  takové účty označí „Gmail (heslo pro aplikace)“.
+
+### Změněno
+
+* U existujícího účtu nejde v průvodci změnit způsob přihlášení (přes
+  prohlížeč ↔ heslo); účet je potřeba odebrat a přidat znovu.
 
 ### Poznámky
 

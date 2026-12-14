@@ -10,6 +10,11 @@ opening browser, waiting for completion, cancelled, timed out, denied,
 administrator required, consent/MFA required, invalid callback, different
 address authorized, token stored, token storage error, not configured.
 
+While EasyMail's Google registration is not verified by Google (testing mode,
+at most 100 test users), the dialog shows what Google's "unverified app" and
+consent screens ask for and asks once before opening the browser; a grant
+without the Gmail permission ends in ``scope_not_granted`` (ADR 0003).
+
 Rules:
 * Only one attempt at a time; "Zkusit znovu" is disabled while one runs.
 * Cancel asks the core to cancel and the dialog closes only after the
@@ -73,6 +78,11 @@ STATE_MESSAGES = {
     "identity_rejected": "Přihlášená adresa nebyla použita. Můžete se přihlásit jiným účtem.",
     "wrong_account": "Přihlásili jste se jiným účtem, než který obnovujete. Přihlaste se správným účtem.",
     "token_stored": "Přihlášení bylo úspěšné a tokeny jsou bezpečně uložené.",
+    "scope_not_granted": (
+        "Přihlášení proběhlo, ale nepovolili jste přístup ke Gmailu, proto EasyMail nemůže "
+        "číst ani odesílat poštu. Účet nebyl přidán. Zkuste to znovu a na stránce Googlu "
+        "s oprávněními zaškrtněte přístup ke Gmailu."
+    ),
 }
 
 #: States after which "Zkusit znovu" makes sense.
@@ -80,8 +90,63 @@ RETRYABLE_STATES = {
     "cancelled", "timed_out", "denied", "consent_required", "interaction_required",
     "invalid_callback", "token_exchange_failed", "invalid_identity", "reauth_required",
     "network_error", "token_storage_error", "identity_rejected", "admin_required",
-    "wrong_account",
+    "wrong_account", "scope_not_granted",
 }
+
+#: Publishing states of EasyMail's Google registration that make Google show
+#: its "unverified app" screen (ADR 0003, "Google verification").
+UNVERIFIED_STATES = ("testing", "unverified")
+
+_GOOGLE_STEPS = (
+    "V prohlížeči uvidíte:\n"
+    "1. Stránku „Google tuto aplikaci neověřil“. Zvolte Pokračovat; pokud tam tlačítko "
+    "není, zvolte Rozšířená nastavení a potom Přejít na EasyMail.\n"
+    "2. Stránku s oprávněními. Zaškrtněte přístup ke Gmailu (čtení, psaní, odesílání "
+    "a mazání e-mailů) a zvolte Pokračovat. Bez toho EasyMail poštu číst ani odesílat nemůže.\n\n"
+)
+
+#: Notice shown in the dialog before Google sign-in, per publishing state.
+UNVERIFIED_NOTICES = {
+    "testing": (
+        "Google aplikaci EasyMail zatím neověřil. EasyMail je u Googlu v testovacím režimu: "
+        "přihlásit se mohou jen adresy, které vydavatel EasyMail zařadil mezi testery "
+        "(nejvýše 100 účtů).\n\n"
+        + _GOOGLE_STEPS
+        + "Pokud Google napíše „Přístup zablokován“ nebo „Chyba 403: access_denied“, vaše adresa "
+        "mezi testery není. Vraťte se do EasyMail, přihlášení zrušte a požádejte vydavatele "
+        "EasyMail o přidání adresy. Jak ho kontaktovat, najdete v nápovědě v části Účty.\n\n"
+        "V testovacím režimu Google ukončí platnost přihlášení po 7 dnech. EasyMail pak oznámí, "
+        "že je potřeba se přihlásit znovu (Správa účtů, Přihlásit znovu)."
+    ),
+    "unverified": (
+        "Google aplikaci EasyMail zatím neověřil, a proto ji může používat nejvýše 100 účtů Google.\n\n"
+        + _GOOGLE_STEPS
+        + "Pokud Google napíše „Přístup zablokován“, limit uživatelů je vyčerpaný. Vraťte se "
+        "do EasyMail, přihlášení zrušte a obraťte se na vydavatele EasyMail."
+    ),
+}
+
+CONFIRM_UNVERIFIED = (
+    "Google aplikaci EasyMail zatím neověřil a v prohlížeči vás na to upozorní stránkou "
+    "„Google tuto aplikaci neověřil“. Je to očekávané. Co v prohlížeči zvolit, najdete "
+    "v poli Upozornění před přihlášením v okně přihlášení.\n\n"
+    "Chcete pokračovat a povolit EasyMail přístup k vaší poště Gmail?"
+)
+
+TIMEOUT_HINT_UNVERIFIED = (
+    " Pokud Google zobrazil „Přístup zablokován“, vaše adresa nemůže EasyMail zatím používat; "
+    "obraťte se na vydavatele EasyMail."
+)
+
+
+def ask_yes_no(parent: wx.Window, message: str, title: str) -> bool:
+    """Modal Yes/No question read by screen readers as a standard message box."""
+    dlg = wx.MessageDialog(parent, message, title, style=wx.YES_NO | wx.YES_DEFAULT | wx.ICON_WARNING)
+    dlg.SetYesNoLabels("&Ano, pokračovat", "&Ne")
+    try:
+        return dlg.ShowModal() == wx.ID_YES
+    finally:
+        dlg.Destroy()
 
 
 def find_event_router(window: Optional[wx.Window]) -> Optional[Any]:
@@ -106,9 +171,10 @@ class OAuthDialog(wx.Dialog):
         account_id: Optional[str] = None,
         router: Optional[Any] = None,
         open_browser: Callable[[str], bool] = webbrowser.open,
+        confirm: Optional[Callable[[wx.Window, str, str], bool]] = None,
     ):
         title = "Přihlášení k účtu"
-        super().__init__(parent, title=title, size=(600, 460),
+        super().__init__(parent, title=title, size=(600, 600),
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.SetName("Dialog přihlášení k účtu přes prohlížeč")
         self.core = core
@@ -117,6 +183,9 @@ class OAuthDialog(wx.Dialog):
         self.account_id = account_id
         self.router = router if router is not None else find_event_router(parent)
         self._open_browser = open_browser
+        self._confirm = confirm or ask_yes_no
+        # The unverified-app question is asked once per dialog, not on every retry.
+        self._unverified_confirmed = False
         self.result: Optional[Dict[str, Any]] = None
         self.state = "ready"
         self._request_id: Optional[str] = None
@@ -151,6 +220,20 @@ class OAuthDialog(wx.Dialog):
         self.txt_permissions.SetName("Požadovaná oprávnění")
         sizer.Add(lbl_perm, 0, wx.LEFT | wx.RIGHT, 8)
         sizer.Add(self.txt_permissions, 0, wx.EXPAND | wx.ALL, 8)
+
+        # Before the browser opens, explain Google's "unverified app" screen
+        # and what to choose there; readable at any time during sign-in.
+        self.txt_notice: Optional[wx.TextCtrl] = None
+        notice = self.unverified_notice()
+        if notice:
+            lbl_notice = wx.StaticText(self, label="Upozornění před přihlášením:")
+            self.txt_notice = wx.TextCtrl(
+                self, value=notice,
+                style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP, size=(-1, 150),
+            )
+            self.txt_notice.SetName("Upozornění před přihlášením: Google aplikaci EasyMail zatím neověřil")
+            sizer.Add(lbl_notice, 0, wx.LEFT | wx.RIGHT, 8)
+            sizer.Add(self.txt_notice, 0, wx.EXPAND | wx.ALL, 8)
 
         self.lbl_status = wx.StaticText(self, label="")
         self.lbl_status.SetName("Stav přihlášení")
@@ -204,6 +287,16 @@ class OAuthDialog(wx.Dialog):
     def _permissions_text(self) -> str:
         return self._provider_info().get("permissions") or "Oprávnění nejsou k dispozici."
 
+    def publishing_status(self) -> str:
+        """Publishing state of the provider registration ("verified" if unknown)."""
+        return str(self._provider_info().get("publishing_status") or "verified")
+
+    def unverified_notice(self) -> str:
+        """Notice about Google's unverified-app screen, or "" when not applicable."""
+        if self.provider != "google" or not self._is_configured():
+            return ""
+        return UNVERIFIED_NOTICES.get(self.publishing_status(), "")
+
     # --------------------------------------------------------------- states
     def _apply_state(self, state: str, text: Optional[str] = None) -> None:
         self.state = state
@@ -240,6 +333,11 @@ class OAuthDialog(wx.Dialog):
     def _on_open(self, _event: Optional[wx.CommandEvent]) -> None:
         if self._request_id is not None or not self.core:
             return  # never start concurrent attempts (§27.6)
+        if self.unverified_notice() and not self._unverified_confirmed:
+            if not self._confirm(self, CONFIRM_UNVERIFIED, "Aplikace neověřená Googlem"):
+                self.btn_open.SetFocus()
+                return
+            self._unverified_confirmed = True
         params = {"provider": self.provider}
         if self.email_hint:
             params["email_hint"] = self.email_hint
@@ -363,5 +461,10 @@ class OAuthDialog(wx.Dialog):
                     f"Přihlášený účet: {payload.get('authorized_email', '')}\n"
                     f"Stávající přihlášení zůstalo beze změny. Zkuste to znovu se správným účtem.",
                 )
+                return
+            if state == "timed_out" and self.unverified_notice():
+                # Google's "access blocked" page never redirects back, so the
+                # attempt only ends by timeout; name the likely cause.
+                self._apply_state(state, STATE_MESSAGES[state] + TIMEOUT_HINT_UNVERIFIED)
                 return
             self._apply_state(state if state in STATE_MESSAGES else "token_exchange_failed")

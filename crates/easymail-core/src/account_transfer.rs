@@ -566,6 +566,18 @@ mod tests {
     }
 
     #[test]
+    fn gmail_with_app_password_is_valid() {
+        // Owner decision 2026-12-14 (ADR 0017): Gmail may also use a password.
+        let mut e = serde_json::to_value(acct("jan@gmail.com")).unwrap();
+        e["provider"] = "google".into();
+        e["auth_method"] = "password".into();
+        e["imap_host"] = "imap.gmail.com".into();
+        e["smtp_host"] = "smtp.gmail.com".into();
+        let a = only_account(&file_with(Value::Array(vec![e]))).unwrap();
+        assert_eq!((a.provider.as_str(), a.auth_method.as_str()), ("google", "password"));
+    }
+
+    #[test]
     fn analysis_classifies_against_existing_accounts() {
         let existing = vec![
             ("id-same".to_string(), acct("same@example.test")),
