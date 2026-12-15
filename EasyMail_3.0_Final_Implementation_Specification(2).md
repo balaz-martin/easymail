@@ -7,7 +7,7 @@
 - **Stav:** Závazná výchozí specifikace pro implementaci
 - **Primární jazyk aplikace:** čeština (cs-CZ); architektura připravená na další jazyky
 - **Platformy první verze:** Windows 11 x64 a Linux x86-64
-- **Cílová přístupnost:** NVDA, JAWS, Narrator, Orca a braillské řádky
+- **Cílová přístupnost:** NVDA, JAWS, Narrator a Orca
 - **Technologie:** Rust 2024, Tokio, Python 3.12+, wxPython, PyO3, Maturin, SQLite/SQLCipher, FTS5
 
 > Tento dokument je jediným normativním zadáním EasyMail 3.0. Nahrazuje nejednoznačnosti a rozpory dřívějších návrhů v1.0 a 2.0. Pokud starší text uvádí jiné chování, platí tento dokument. Požadavky **MUST** jsou povinné, **SHOULD** jsou silně doporučené a **MAY** volitelné.
@@ -45,7 +45,7 @@ Konkrétní patch verze závislostí se nesmí vymýšlet v této specifikaci. P
 
 ## 2.1 Cíl
 
-EasyMail je desktopový e-mailový klient, jehož hlavními vlastnostmi jsou skutečně použitelné ovládání klávesnicí, kvalitní podpora odečítačů a braillských řádků, ochrana soukromí, bezpečná práce s nedůvěryhodným obsahem a spolehlivá synchronizace.
+EasyMail je desktopový e-mailový klient, jehož hlavními vlastnostmi jsou skutečně použitelné ovládání klávesnicí, kvalitní podpora odečítačů, ochrana soukromí, bezpečná práce s nedůvěryhodným obsahem a spolehlivá synchronizace.
 
 ## 2.2 Funkce první stabilní verze
 
@@ -298,7 +298,7 @@ Klávesy: šipky navigují; vlevo/vpravo sbalí/rozbalí; Enter otevře složku;
 - Žádné tělo zprávy se nenačítá do paměti jen kvůli vykreslení seznamu.
 - Sloupce: Stav, Odesílatel, Předmět, Datum, Velikost.
 - Čtečka musí získat srozumitelný stav, pozici, celkový počet výsledků, odesílatele, předmět a datum.
-- Kompaktní Braille režim je volitelná prezentační preference; nesmí měnit skutečné názvy ani význam stavů.
+- Kompaktní zobrazení seznamu je volitelná prezentační preference; nesmí měnit skutečné názvy ani význam stavů.
 - Pokud `wx.ListCtrl` virtual mode nedodá na cílové platformě správnou sémantiku odečítači, použije se jiná ověřená implementace. Nesmí se předpokládat, že vlastní řetězec automaticky vyřeší přístupnost.
 
 ## 10.4 Náhled zprávy
@@ -329,7 +329,6 @@ Jde o cíle pro benchmark, ne o nepodloženou garanci „0 ms“.
 - Jednopísmenné zkratky jsou ve výchozím stavu vypnuté.
 - Stav nesmí být vyjádřen pouze barvou nebo ikonou.
 - Respektovat vysoký kontrast, systémové měřítko textu a nastavení zobrazení.
-- Braillský řádek musí dostávat smysluplné popisky a stavy; nesmí být závislý na vlastní hlasové integraci.
 
 ## 11.2 Screen readery
 
@@ -341,7 +340,7 @@ Kategorie: `critical`, `important`, `normal`, `progress`. Kritické bezpečnostn
 
 ## 11.4 Akceptační matice
 
-Každý hlavní workflow se ověří klávesnicí, NVDA, JAWS, Narrator, Orca a braillským řádkem tam, kde je platforma dostupná. Testy se evidují podle OS, verze čtečky, wxPython/wxWidgets a očekávaného/výsledného chování. Nevyřešená chyba, která brání dokončení hlavního workflow, blokuje vydání.
+Každý hlavní workflow se ověří klávesnicí, NVDA, JAWS, Narrator a Orca tam, kde je platforma dostupná. Testy se evidují podle OS, verze čtečky, wxPython/wxWidgets a očekávaného/výsledného chování. Nevyřešená chyba, která brání dokončení hlavního workflow, blokuje vydání.
 
 Povinné workflow: první spuštění a přidání účtu; navigace složek; čtení zprávy a hlaviček; přílohy; psaní/odeslání/zrušení; hledání; práce offline; obnova po chybě připojení; nastavení zkratek.
 
@@ -462,7 +461,7 @@ Kryptografie se implementuje pouze přes zavedené knihovny. Matematicky platný
 3. IMAP/SMTP integrační testy nad kontrolovanými test servery.
 4. Python UI testy navigace, fokusu, dialogů a action dispatch.
 5. End-to-end testy reálných workflow.
-6. Manuální testy odečítačů a braillských řádků.
+6. Manuální testy odečítačů.
 7. Security testy MIME, URL, TLS, názvů souborů, limitů a úniků tokenů.
 8. Výkonnostní testy s velkými mailboxy.
 
@@ -472,7 +471,7 @@ Výpadek sítě v každé fázi IMAP/SMTP; pád procesu během migrace, autosave
 
 ## 18.3 Definition of Done
 
-Funkce je hotová pouze tehdy, když má akceptační kritéria, testy, klávesnicové ovládání, ověřenou odečítačovou/braillskou odezvu, správné zrušení a chyby, bezpečné logování, lokalizaci a dokumentaci. Závažná chyba přístupnosti v hlavním workflow blokuje vydání.
+Funkce je hotová pouze tehdy, když má akceptační kritéria, testy, klávesnicové ovládání, ověřenou odezvu odečítače, správné zrušení a chyby, bezpečné logování, lokalizaci a dokumentaci. Závažná chyba přístupnosti v hlavním workflow blokuje vydání.
 
 # 19. Instalace, sestavení a distribuce
 
@@ -626,7 +625,6 @@ Vydání lze označit jako stabilní pouze pokud jsou všechny položky splněny
 - [ ] TLS selhání se neobchází.
 - [ ] Klávesnicí lze dokončit všechna hlavní workflow.
 - [ ] Přístupnost ověřena podle podporované matice.
-- [ ] Braillské výstupy obsahují stavy a popisky.
 - [ ] Výkonové cíle změřeny na referenčním stroji.
 - [ ] Migrace z předchozí verze a rollback/obnova otestovány.
 - [ ] Instalátor a odinstalace přístupné.
@@ -670,7 +668,7 @@ Menu se vytváří z Action Registry. Následující položky jsou závazný roz
 
 ## 26.3 Zobrazit
 
-- Rozložení: zobrazit/skrýt náhled (F8), stavový řádek, kompaktní braillské zobrazení.
+- Rozložení: zobrazit/skrýt náhled (F8), stavový řádek, kompaktní zobrazení seznamu.
 - Seřadit podle: datum, odesílatel, předmět, velikost, stav přečtení; vzestupně/sestupně.
 - Seskupit do konverzací — `view.toggle_threads`, G (výchozí vypnuto).
 - Filtr: všechny, nepřečtené, s hvězdičkou, s přílohou.
@@ -737,7 +735,7 @@ Dialog zachytává kombinaci kláves, oznamuje ji a kontroluje konflikty v přek
 
 Kategorie:
 - Obecné: jazyk, potvrzování, start aplikace, zavírání do systémové oblasti (pokud bude implementováno).
-- Zobrazení: panely, šířky sloupců, řazení, hustota, Braille režim.
+- Zobrazení: panely, šířky sloupců, řazení, hustota, kompaktní zobrazení.
 - Přístupnost: četnost oznámení, bezpečný režim zkratek, délka/forma stavových hlášení.
 - Synchronizace: interval, přednačítání těl, limity cache, offline režim.
 - Soukromí a bezpečnost: vzdálený obsah (default blokován), potvrzení podezřelých odkazů, diagnostika.

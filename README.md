@@ -1,11 +1,10 @@
 # EasyMail
 
 Accessible desktop e-mail client for Windows 11 and Linux, built for full
-keyboard operation, screen readers (NVDA, JAWS, Narrator, Orca) and Braille
-displays. The user interface is Czech (`cs-CZ`).
+keyboard operation and screen readers (NVDA, JAWS, Narrator, Orca). The user interface is Czech (`cs-CZ`).
 
 *Přístupný poštovní klient pro Windows a Linux: celý ovladatelný z klávesnice,
-s podporou odečítačů obrazovky a braillských řádků. Rozhraní je česky.*
+s podporou odečítačů obrazovky. Rozhraní je česky.*
 
 Source code: <https://github.com/balaz-martin/easymail> · Licence: [GPL-3.0-or-later](LICENSE)
 
@@ -13,7 +12,7 @@ Source code: <https://github.com/balaz-martin/easymail> · Licence: [GPL-3.0-or-
 > notes](docs/releases/v1.0.0-beta.2.md), [changelog](CHANGELOG.md)). Not a
 > stable release: the installer is **unsigned** (no code-signing certificate
 > yet). Accessibility is tested with NVDA and JAWS on Windows 11 and with Orca on
-> Fedora 43; Narrator and Braille displays are not verified yet. Linux: no package in this release (DEB packages and a package
+> Fedora 43; Narrator is not verified yet. Linux: no package in this release (DEB packages and a package
 > repository are planned, [ADR 0016](docs/decisions/0016-linux-deb-and-package-repository.md)).
 > See [docs/product-requirements.md](docs/product-requirements.md) for what is
 > implemented and what is missing.
@@ -53,7 +52,7 @@ The normative specification is
 * **Accessibility first:** every control has a name, role and state; message
   states are spelled out (“Nepřečteno, s hvězdičkou, s přílohou”); the columns
   of the message list and their spoken order can be chosen (context menu,
-  Sloupce); compact rows for Braille displays; single-letter shortcuts are off by
+  Sloupce); optional compact rows; single-letter shortcuts are off by
   default and every shortcut can be changed.
 * **At home on Linux:** Ctrl+Q quits, the left Alt key opens the menu bar,
   Settings are in the Edit menu ([ADR 0015](docs/decisions/0015-linux-desktop-conventions.md));

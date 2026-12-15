@@ -118,7 +118,7 @@ def test_main_window_loads_saves_and_applies_settings(wx_app, monkeypatch):
                                           "sync.interval_minutes": 0}))
     w = EasyMailMainWindow(core=core)
     try:
-        assert w._compact_braille and w.list_messages.compact
+        assert w._compact_rows and w.list_messages.compact
         assert not w._sync_timer.IsRunning()
 
         class Dlg:
@@ -136,7 +136,7 @@ def test_main_window_loads_saves_and_applies_settings(wx_app, monkeypatch):
         w.show_settings_dialog()
         assert json.loads(core.settings_json)["sync.interval_minutes"] == 30
         assert w._sync_timer.IsRunning() and w._sync_timer.GetInterval() == 30 * 60_000
-        assert not w._compact_braille
+        assert not w._compact_rows
         assert "Nastavení uloženo." in w.GetStatusBar().GetStatusText(0)
     finally:
         w.Destroy()

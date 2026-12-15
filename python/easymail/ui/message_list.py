@@ -54,7 +54,7 @@ class VirtualMessageListCtrl(report_list_class()):
             style=wx.LC_REPORT | wx.LC_VIRTUAL | wx.LC_SINGLE_SEL | wx.BORDER_THEME,
         )
         self._items: List[Dict[str, Any]] = []
-        # Compact Braille rows: shorter texts, same states and meaning (§10.3).
+        # Compact rows: shorter texts, same states and meaning (§10.3).
         self.compact = False
         self.columns: List[str] = list(DEFAULT_COLUMNS)
 

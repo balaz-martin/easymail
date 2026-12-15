@@ -1,7 +1,7 @@
 """Columns of the message list: which are shown and in which order (§11.1).
 
 Screen readers read a list row column by column, so the order chosen here is
-the order in which a row is spoken and shown on a Braille display. The dialog
+the order in which a row is read. The dialog
 is a checked list (Space shows or hides a column) with buttons that move the
 selected column; every move is announced.
 """

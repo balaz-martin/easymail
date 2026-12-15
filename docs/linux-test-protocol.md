@@ -30,7 +30,6 @@ svou hlavní schránku. Spouštějte s oddělenými daty:
 | wxPython z distribuce, nebo `--wx-source` | |
 | Secret Service (GNOME Keyring / KWallet, verze) | |
 | Orca (`orca --version`) | |
-| Braillský řádek (model, připojení, verze BRLTTY) | |
 | Poštovní server pro test (poskytovatel, IMAP/POP3, TLS/STARTTLS) | |
 
 ## A. Instalace a sestavení
@@ -131,9 +130,9 @@ Při chybě přiložte souhrn a log kroku z `target/linux-test/`.
 | H9 | Nápověda → Diagnostické informace | text bez hesel, adres a obsahu zpráv | |
 | H10 | `~/.easymail-test/logs/easymail.log` | žádná hesla, tokeny, předměty, těla ani adresy | |
 
-## I. Přístupnost (Orca, klávesnice, braillský řádek)
+## I. Přístupnost (Orca, klávesnice)
 
-Proveďte s běžící Orcou a pokud možno i s braillským řádkem. U každé chyby
+Proveďte s běžící Orcou. U každé chyby
 zapište: kde (okno, prvek), co Orca řekla, co měla říct.
 
 | # | Krok | Očekávané | Výsledek |
@@ -149,8 +148,7 @@ zapište: kde (okno, prvek), co Orca řekla, co měla říct.
 | I8 | Dialogy (Nastavení, Pravidla, Správa účtů, Přesun do složky, Hledání) | název dialogu, popisky všech prvků, výchozí tlačítko, Escape zavře | |
 | I9 | Chybové a potvrzovací dialogy | Orca přečte celý text dialogu automaticky | |
 | I10 | Ohlášení na pozadí (nová pošta, odesláno, chyba synchronizace) | Orca je přečte bez přesunu fokusu | |
-| I11 | Kompaktní zobrazení pro braillský řádek | řádek zprávy se vejde na řádek; čitelné zkratky | |
-| I12 | Braillský řádek: seznam, text zprávy, editor | obsah a poloha kurzoru odpovídají; posun řádku funguje | |
+| I11 | Kompaktní zobrazení seznamu | kratší řádky zpráv; význam stavů se nemění | |
 | I13 | Velké písmo / vysoký kontrast systému | text se zvětší; nic se neořízne; stav není jen barvou | |
 | I14 | Wayland vs. X11 (`GDK_BACKEND=x11`) | zapsat, zda se chování Orcy liší | |
 

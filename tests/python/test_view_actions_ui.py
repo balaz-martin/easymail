@@ -701,7 +701,7 @@ def test_status_bar_choice_is_remembered_and_applied_at_start(win):
     w.toggle_status_bar(remember=False)  # back for the other tests
 
 
-def test_compact_braille_choice_is_remembered_and_applied_at_start(win):
+def test_compact_rows_choice_is_remembered_and_applied_at_start(win):
     w, core, _ = win
     w.on_action("view.compact_braille")
     assert w.list_messages.compact
@@ -847,9 +847,9 @@ def test_manual_lists_chapters_with_the_current_shortcuts(wx_app):
     assert "Nová zpráva (Ctrl+N)" in text and "Odeslat a přijmout vše (F5)" in text
     leftover = _re.findall(r"\[[a-z_]+\.[a-z_]+\]", text)
     assert not leftover, f"every [action] is a real action: {leftover}"
-    # One line per paragraph: no break inside a sentence on a Braille display.
+    # One line per paragraph: no break inside a sentence.
     first_chapter = chapters(registry)[0][1]
-    assert "obrazovky (NVDA, JAWS, Předčítání, Orca) a s braillskými řádky." in first_chapter
+    assert "obrazovky (NVDA, JAWS, Předčítání, Orca)." in first_chapter
     assert all(not p.startswith(" ") for p in first_chapter.split("\n"))
     # A changed shortcut shows in the manual.
     registry.get("msg.new").current_shortcut = "Ctrl+Alt+N"

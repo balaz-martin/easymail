@@ -1801,8 +1801,8 @@ class EasyMailMainWindow(
             if bar.IsShown() != bool(st.get("display.show_status_bar")):
                 self.toggle_status_bar(remember=False)
         if changed is None or "display.compact_braille" in changed:
-            if self._compact_braille != bool(st.get("display.compact_braille")):
-                self.toggle_compact_braille(remember=False)
+            if self._compact_rows != bool(st.get("display.compact_braille")):
+                self.toggle_compact_rows(remember=False)
         self.registry.safe_single_letter = bool(st.get("accessibility.safe_single_letter"))
         if changed is None or "sync.interval_minutes" in changed:
             minutes = int(st.get("sync.interval_minutes"))

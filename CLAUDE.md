@@ -28,7 +28,7 @@ If you find any discrepancy between existing code from previous sessions and `Ea
 
 \- \*\*Database:\*\* Mandatory SQLCipher encryption + FTS5 inside the encrypted DB. Random key stored in OS credential store (Windows Credential Manager/DPAPI or Linux Secret Service). Never derive DB keys from email passwords.
 
-\- \*\*Accessibility:\*\* Mandatory 1st-class support for NVDA, JAWS, Narrator, Orca, and refreshable Braille displays. Every control requires proper name, role, value, state, and tab order. Single-letter shortcuts disabled by default.
+\- \*\*Accessibility:\*\* Mandatory 1st-class support for NVDA, JAWS, Narrator, and Orca. Every control requires proper name, role, value, state, and tab order. Single-letter shortcuts disabled by default.
 
 \- \*\*Protocols \& Security:\*\* TLS validation mandatory (no downgrade). Durable SMTP outbox (`DELIVERY\_UNKNOWN` after DATA timeout must NEVER auto-retry). Plain text body by default; no automatic remote images/content; OAuth2 (PKCE, system browser) for Gmail/M365 without password fallback.
 

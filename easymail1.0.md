@@ -10,7 +10,7 @@
 ---
 
 ## 1. CORE VISION & ARCHITECTURE
-EasyMail is a hybrid desktop email client built on two equally prioritized pillars: **100% Screen Reader & Braille Accessibility** and **Uncompromising Security/Privacy**.
+EasyMail is a hybrid desktop email client built on two equally prioritized pillars: **100% Screen Reader Accessibility** and **Uncompromising Security/Privacy**.
 
 1. **UI Layer (Python + wxPython):** Uses strictly native OS controls (`wx.TreeCtrl`, `wx.ListCtrl`, `wx.TextCtrl`, `wx.MenuBar`, `wx.StatusBar`) for out-of-the-box MSAA/UIA (Windows) and AT-SPI2 (Linux) accessibility.
 2. **Direct Screen Reader Bridge:** Custom C-API/COM/CLI bindings bypass UI event queues to announce background statuses, sync progress, and security warnings directly to NVDA, JAWS, and Orca without stealing keyboard focus.
@@ -50,9 +50,9 @@ The main window (`MainFrame`) uses a 3-pane layout with a native Menu Bar and a 
   3. `Předmět` (Subject + Thread depth indicator if threading is active)
   4. `Datum` (Formatted concisely: `Dnes 14:20`, `Včera 09:15`, or `24. 10. 2026 11:00`)
   5. `Velikost` (`14 kB`, `2,4 MB`)
-- **Screen Reader & Braille Display Formatting:**
+- **Screen Reader Formatting:**
   - **Speech Mode (Default):** Accessible row label (`wx.Accessible`) formats verbose speech in priority order: *"Nepřečtené, S přílohou, Šifrováno PGP, Jan Novák, Smlouva k podpisu, Dnes 14:20, 45 kB"*.
-  - **Compact Braille Mode (Toggleable in View menu):** Uses compact 4-char status tokens (`N*@P Jan Novák | Smlouva k podpisu`) so 40-cell Braille displays show sender and subject immediately without panning.
+  - **Compact Mode (Toggleable in View menu):** Uses compact 4-char status tokens (`N*@P Jan Novák | Smlouva k podpisu`) so sender and subject come first in a short row.
 - **Default Keyboard Behavior (All customizable & toggleable via Shortcut Manager):**
   - `Enter`: Open message in a dedicated Reading Window (or focus Preview Pane based on user setting).
   - `Del`: Move to `Koš` (announces: *"Zpráva přesunuta do koše"*).
@@ -122,7 +122,7 @@ Every menu item has a stable `action_id`, an access key (`&`), and a dynamically
 - `&Rozložení` (Submenu):
   - `Podokno &náhledu zprávy` (`action_id: "view.toggle_preview"`, Checkable, default: `F8`)
   - `&Stavový řádek` (`action_id: "view.toggle_statusbar"`, Checkable)
-  - `Kompaktní režim pro &braillský řádek` (`action_id: "view.toggle_braille_mode"`, Checkable)
+  - `&Kompaktní zobrazení seznamu` (`action_id: "view.toggle_compact_mode"`, Checkable)
 - `Se&řadit podle` (Submenu):
   - `Datum` (`action_id: "view.sort_date"`, default: `F12`), `Odesílatel`, `Předmět`, `Velikost`, `Stav přečtení`
   - `---`

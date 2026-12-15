@@ -122,7 +122,7 @@ def server_text(account: Dict[str, Any]) -> str:
 
 
 def entry_label(entry: Dict[str, Any]) -> str:
-    """One line per entry, complete without the detail pane (screen readers, Braille)."""
+    """One line per entry, complete without the detail pane (screen readers)."""
     status = str(entry.get("status"))
     account = entry.get("account") or {}
     who = entry.get("label") or f"záznam {entry.get('index')}"

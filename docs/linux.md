@@ -25,7 +25,7 @@ Jinak se EasyMail spouští z vývojového prostředí ve složce projektu
 4. [Ruční instalace (když skript selže)](#4-ruční-instalace-když-skript-selže)
 5. [Spuštění](#5-spuštění)
 6. [Automatické testy](#6-automatické-testy)
-7. [Orca a braillský řádek](#7-orca-a-braillský-řádek)
+7. [Orca](#7-orca)
 8. [Kde jsou data a jak je smazat](#8-kde-jsou-data-a-jak-je-smazat)
 9. [Aktualizace na novou verzi](#9-aktualizace-na-novou-verzi)
 10. [Řešení problémů](#10-řešení-problémů)
@@ -230,7 +230,7 @@ Integrační testy používají porty 3993, 3465, 3995, 3143, 3110, 3025 a 8080 
 `127.0.0.1`; když je některý obsazený, GreenMail se nespustí (viz log
 `target/it-tools/greenmail.log`).
 
-## 7. Orca a braillský řádek
+## 7. Orca
 
 Na Linuxu komunikuje EasyMail s Orcou přes AT-SPI2 (GTK 3, ATK). Specifikace
 vyžaduje plnou použitelnost s Orcou bez zvláštního můstku (§11).
@@ -240,10 +240,6 @@ vyžaduje plnou použitelnost s Orcou bez zvláštního můstku (§11).
   terminálu `orca &`. Nastavení Orcy: `orca -s`.
 * **Přístupnost GTK:** Orca ji zapne sama. Ruční kontrola:
   `gsettings get org.gnome.desktop.interface toolkit-accessibility`.
-* **Braillský řádek:** Orca používá BRLTTY. Fedora: `sudo dnf install -y brltty`,
-  Ubuntu: `sudo apt-get install -y brltty`; pak
-  `sudo systemctl enable --now brltty` a v nastavení Orcy (`orca -s`, karta
-  Braille) zapnout podporu Braillu. USB řádky BRLTTY většinou pozná sám.
 * **Wayland:** Orca s aplikacemi v GTK 3 funguje i pod Waylandem. Pokud by Orca
   neohlašovala fokus, zkuste pro porovnání `GDK_BACKEND=x11 scripts/linux-run.sh`
   a výsledek zapište do protokolu.

@@ -61,7 +61,7 @@ SETTINGS: List[Setting] = [
             "Pole Hledat ve zprávách nad seznamem zpráv. Skryté pole znovu zobrazí Úpravy, Hledat ve všech zprávách (Ctrl+Shift+F).", True),
     Setting("display.show_status_bar", "display", "Zobrazit stavový řádek",
             "Stavový řádek dole v okně s hlášeními o průběhu.", True),
-    Setting("display.compact_braille", "display", "Kompaktní zobrazení pro braillský řádek",
+    Setting("display.compact_braille", "display", "Kompaktní zobrazení seznamu zpráv",
             "Kratší texty v seznamu zpráv (jen jméno odesílatele, krátké datum). Stavy zpráv se nemění.", False),
     Setting("display.sort_key", "display", "Řadit seznam zpráv podle",
             "Řazení seznamu zpráv (Zobrazit, Seřadit podle); pamatuje se i po restartu.", "date", kind="choice",

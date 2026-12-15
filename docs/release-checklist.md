@@ -17,7 +17,6 @@ every item is checked. Current state for 1.0 is marked.
 - [x] TLS failures are never bypassed (no code path exists; negative tests)
 - [x] All primary workflows completed by keyboard (Windows 11 and Fedora 43, project owner)
 - [ ] Accessibility verified against the matrix ([accessibility-test-plan.md](accessibility-test-plan.md)): NVDA, JAWS (Windows 11) and Orca (Fedora 43) passed; Narrator not run
-- [ ] Braille output contains states and labels (manual run pending)
 - [ ] Performance targets measured on the reference machine (§10.5) — measured and met on the development PC, see [performance.md](performance.md); reference PC not defined yet
 - [ ] Migration from the previous version and rollback tested (database of the previous storage code, SQLCipher 4.5.3, opens with the current one, SQLCipher 4.20: `crates/easymail-storage/tests/compat.rs`; rollback of the application version: not tested)
 - [ ] Installer and uninstaller exist and are accessible (Inno Setup installer and automated install/start/uninstall test: done; screen-reader run of the wizard: pending; Fedora: RPM built with `scripts/build-rpm.sh`, installed with `dnf` and started 2026-11-29, unsigned, ADR 0014; Ubuntu DEB: pending)

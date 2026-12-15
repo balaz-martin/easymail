@@ -14,7 +14,6 @@
   (Zobrazit, Filtr; Rychlý filtr seznamu), so rules are never called filters.
 * Labels contain no slash ("Zobrazit nebo skrýt …", "přečtené nebo
   nepřečtené"): screen readers read "/" aloud as "lomeno".
-* "braillský řádek" is written with a small letter (Czech adjective).
 
 Action ids (`tools.settings`, `tools.rules`) and keyboard shortcuts are
 unchanged, so stored key bindings keep working.

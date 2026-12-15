@@ -413,7 +413,7 @@ def _actions() -> List[Action]:
         ),
         Action(
             action_id="view.compact_braille",
-            name_cs="Kompaktní zobrazení pro braillský řádek",
+            name_cs="Kompaktní zobrazení seznamu zpráv",
             description_cs="Kratší texty řádků seznamu zpráv; význam stavů se nemění",
             scope=ActionScope.GLOBAL,
             checkable=True,

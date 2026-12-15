@@ -109,7 +109,7 @@ def message_source_folder(msg: Dict[str, Any]) -> str:
 
 
 def compact_date(value: str) -> str:
-    """Short local date for compact Braille rows, e.g. `19.11. 10:05`."""
+    """Short local date for compact list rows, e.g. `19.11. 10:05`."""
     try:
         parsed = email.utils.parsedate_to_datetime(value)
     except (TypeError, ValueError, IndexError):

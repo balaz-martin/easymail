@@ -89,7 +89,7 @@ def show_about_dialog(parent: Optional[wx.Window] = None) -> None:
         f"EasyMail {APP_VERSION}\n\n"
         "© Martin Baláž, 2026\n\n"
         "Přístupný, bezpečný a spolehlivý poštovní klient pro Windows a Linux, "
-        "ovladatelný z klávesnice a s podporou odečítačů obrazovky a braillských řádků.\n\n"
+        "ovladatelný z klávesnice a s podporou odečítačů obrazovky.\n\n"
         "Licence: GNU General Public License verze 3 nebo novější (GPL-3.0-or-later). "
         "Program smíte šířit a upravovat za podmínek této licence. Je poskytován bez jakékoli záruky. "
         "Plné znění licence je v souboru LICENSE.txt ve složce programu.\n\n"

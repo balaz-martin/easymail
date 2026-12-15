@@ -7,7 +7,7 @@
 **Status:** Authoritative implementation baseline  
 **Language:** English (implementation specification); application UI language is Czech (`cs-CZ`)  
 **Target platforms:** Windows 11 x64 and Linux x86-64  
-**Accessibility targets:** NVDA, JAWS, Windows Narrator, Orca and refreshable Braille displays  
+**Accessibility targets:** NVDA, JAWS, Windows Narrator and Orca  
 **Technology baseline:** Rust 2024, Tokio, Python 3.12+, wxPython Phoenix, PyO3, Maturin, SQLite/SQLCipher, FTS5
 
 > This document is the normative implementation specification for EasyMail 3.0. It supersedes conflicting or ambiguous requirements in earlier 1.0 and 2.0 drafts. Aider MUST follow this document. MUST means mandatory, SHOULD means strongly recommended, and MAY means optional. Do not silently reinterpret requirements.
@@ -47,7 +47,7 @@ Do not invent dependency patch versions in this specification. At implementation
 
 ## 2.1 Goal
 
-EasyMail is a desktop email client whose defining properties are genuinely usable keyboard operation, high-quality screen-reader and Braille support, privacy protection, safe handling of untrusted content, and reliable synchronization.
+EasyMail is a desktop email client whose defining properties are genuinely usable keyboard operation, high-quality screen-reader support, privacy protection, safe handling of untrusted content, and reliable synchronization.
 
 ## 2.2 First stable release features
 
@@ -309,7 +309,7 @@ Keys: arrows navigate; Left/Right collapse/expand; Enter opens a folder; Shift+F
 * Do not load message bodies into memory merely to render the list.
 * Columns: Status, Sender, Subject, Date, Size.
 * Assistive technology must receive understandable status, position, total result count, sender, subject and date.
-* Compact Braille mode is an optional presentation preference; it MUST NOT change actual names or the meaning of states.
+* Compact list view is an optional presentation preference; it MUST NOT change actual names or the meaning of states.
 * If `wx.ListCtrl` virtual mode does not expose correct accessibility semantics on a target platform, use another verified implementation. Do not assume a custom string automatically solves accessibility.
 
 ## 10.4 Message preview
@@ -341,7 +341,6 @@ These are benchmark targets, not unsupported “zero millisecond” guarantees.
 * Single-letter shortcuts are disabled by default.
 * State MUST NOT be conveyed by color or icon alone.
 * Respect high contrast, system text scaling and display settings.
-* Refreshable Braille displays receive meaningful labels and states; they must not depend on a custom speech integration.
 
 ## 11.2 Screen readers
 
@@ -353,7 +352,7 @@ Categories: `critical`, `important`, `normal`, `progress`. Critical security and
 
 ## 11.4 Acceptance matrix
 
-Verify every primary workflow using the keyboard, NVDA, JAWS, Narrator, Orca and a refreshable Braille display wherever the platform is available. Record OS, screen-reader version, wxPython/wxWidgets version, expected behavior and actual behavior. An unresolved defect that prevents completion of a primary workflow blocks release.
+Verify every primary workflow using the keyboard, NVDA, JAWS, Narrator and Orca wherever the platform is available. Record OS, screen-reader version, wxPython/wxWidgets version, expected behavior and actual behavior. An unresolved defect that prevents completion of a primary workflow blocks release.
 
 Required workflows: first launch and account setup; folder navigation; message/header reading; attachments; composing/sending/cancelling; search; offline operation; recovery after connection failure; shortcut configuration.
 
@@ -473,7 +472,7 @@ Implement cryptography only through established libraries. A mathematically vali
 3. IMAP/SMTP integration tests against controlled test servers.
 4. Python UI tests for navigation, focus, dialogs and action dispatch.
 5. End-to-end tests for real workflows.
-6. Manual screen-reader and Braille-display tests.
+6. Manual screen-reader tests.
 7. Security tests for MIME, URLs, TLS, filenames, limits and token leakage.
 8. Performance tests with large mailboxes.
 
@@ -483,7 +482,7 @@ Network loss during every IMAP/SMTP phase; process crash during migration, autos
 
 ## 18.3 Definition of Done
 
-A feature is complete only when it has acceptance criteria, tests, keyboard operation, verified screen-reader/Braille behavior, correct cancellation and error handling, safe logging, localization and documentation. A serious accessibility defect in a primary workflow blocks release.
+A feature is complete only when it has acceptance criteria, tests, keyboard operation, verified screen-reader behavior, correct cancellation and error handling, safe logging, localization and documentation. A serious accessibility defect in a primary workflow blocks release.
 
 # 19\. Installation, build and distribution
 
@@ -638,7 +637,6 @@ A release may be called stable only when all items are complete:
 * \[ ] TLS failures are never bypassed.
 * \[ ] All primary workflows can be completed by keyboard.
 * \[ ] Accessibility verified against the supported matrix.
-* \[ ] Braille output contains states and labels.
 * \[ ] Performance targets measured on the reference machine.
 * \[ ] Migration from the previous version and rollback/recovery tested.
 * \[ ] Installer and uninstaller are accessible.
@@ -686,7 +684,7 @@ Menus are generated from the Action Registry. The following items define the req
 
 ## 26.3 View
 
-* Layout: show/hide preview (F8), status bar, compact Braille view.
+* Layout: show/hide preview (F8), status bar, compact list view.
 * Sort by: date, sender, subject, size, read state; ascending/descending.
 * Group into conversations — `view.toggle\_threads`, G (disabled by default).
 * Filter: all, unread, starred, with attachments.
@@ -756,7 +754,7 @@ The dialog captures key combinations, announces them and checks conflicts in ove
 Categories:
 
 * General: language, confirmations, startup, close to system tray (if implemented).
-* Display: panes, column widths, sorting, density, Braille mode.
+* Display: panes, column widths, sorting, density, compact view.
 * Accessibility: announcement frequency, safe shortcut mode, status-message length/format.
 * Synchronization: interval, body prefetch, cache limits, offline mode.
 * Privacy and security: remote content (blocked by default), suspicious-link confirmations, diagnostics.

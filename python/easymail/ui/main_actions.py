@@ -232,7 +232,7 @@ class MainWindowActions:
         self._sort_descending = True
         self._filter = "all"
         self._threads = False
-        self._compact_braille = False
+        self._compact_rows = False
         self._finder = TextFinder()
 
     def view_action_handlers(self) -> Dict[str, Callable[[], None]]:
@@ -250,7 +250,7 @@ class MainWindowActions:
             "help.audio_test": self.show_audio_test,
             "view.sort_descending": self.toggle_sort_direction,
             "view.toggle_statusbar": self.toggle_status_bar,
-            "view.compact_braille": self.toggle_compact_braille,
+            "view.compact_braille": self.toggle_compact_rows,
             "view.list_columns": self.show_columns_dialog,
             "view.toggle_search": self.toggle_search_box,
             "view.html_mode": self.toggle_html_mode,
@@ -285,7 +285,7 @@ class MainWindowActions:
             "view.html_mode": bool(self.settings.get("security.html_view")) if hasattr(self, "settings") else False,
             "view.sort_descending": getattr(self, "_sort_descending", True),
             "view.toggle_statusbar": bool(self.GetStatusBar() and self.GetStatusBar().IsShown()),
-            "view.compact_braille": getattr(self, "_compact_braille", False),
+            "view.compact_braille": getattr(self, "_compact_rows", False),
             "view.toggle_threads": getattr(self, "_threads", False),
             "app.offline_toggle": self._core_offline(),
         }.get(action_id, False)
@@ -552,15 +552,15 @@ class MainWindowActions:
         if bar.IsShown():
             self.announce("Stavový řádek zobrazen." + saved)
 
-    def toggle_compact_braille(self, remember: bool = True) -> None:
-        """Compact rows for Braille displays; the choice is remembered
+    def toggle_compact_rows(self, remember: bool = True) -> None:
+        """Compact message list rows; the choice is remembered
         (`remember=False` when applying the stored setting itself)."""
-        self._compact_braille = not self._compact_braille
-        self.list_messages.compact = self._compact_braille
+        self._compact_rows = not self._compact_rows
+        self.list_messages.compact = self._compact_rows
         self.list_messages.Refresh()
-        self.menu_bar.set_checked("view.compact_braille", self._compact_braille)
-        saved = self.save_setting("display.compact_braille", self._compact_braille) if remember else ""
-        self.announce(("Kompaktní zobrazení zapnuto." if self._compact_braille else "Kompaktní zobrazení vypnuto.")
+        self.menu_bar.set_checked("view.compact_braille", self._compact_rows)
+        saved = self.save_setting("display.compact_braille", self._compact_rows) if remember else ""
+        self.announce(("Kompaktní zobrazení zapnuto." if self._compact_rows else "Kompaktní zobrazení vypnuto.")
                       + saved)
 
     # --- message list columns and context menu (§11.1) ------------------------

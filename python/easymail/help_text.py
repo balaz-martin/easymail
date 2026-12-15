@@ -1,10 +1,10 @@
 """Uživatelská příručka EasyMail (Nápověda, Uživatelská příručka).
 
-Kapitoly jsou prostý text, aby se daly pohodlně číst odečítačem obrazovky i na
-braillském řádku. Zápis ``[id.akce]`` se při zobrazení nahradí názvem akce
+Kapitoly jsou prostý text, aby se daly pohodlně číst odečítačem obrazovky.
+Zápis ``[id.akce]`` se při zobrazení nahradí názvem akce
 a její aktuální klávesovou zkratkou z registru akcí, takže příručka vždy
 odpovídá zkratkám, které má uživatel skutečně nastavené (§11, §26.6).
-Řádky jednoho odstavce se při zobrazení spojí do jednoho (braillský řádek).
+Řádky jednoho odstavce se při zobrazení spojí do jednoho.
 """
 
 import re
@@ -12,8 +12,8 @@ from typing import Any, List, Optional, Tuple
 
 CHAPTERS: List[Tuple[str, str]] = [
     ("Úvod a rozvržení okna", """\
-EasyMail je poštovní program navržený pro ovládání z klávesnice, s odečítači
-obrazovky (NVDA, JAWS, Předčítání, Orca) a s braillskými řádky.
+EasyMail je poštovní program navržený pro ovládání z klávesnice a s odečítači
+obrazovky (NVDA, JAWS, Předčítání, Orca).
 
 Hlavní okno má tři části:
 - strom složek vlevo (účty a jejich složky): [view.focus_folders];
@@ -155,8 +155,8 @@ Komu, Předmět, Datum a Velikost. Sloupec Příloha říká „s přílohou“ 
 bez přílohy je prázdný; dáte-li ho na první místo, odečítač ohlásí přílohu
 jako první.
 
-Pro braillský řádek zkrátí řádky na jméno odesílatele a krátké datum
-příkaz [view.compact_braille].
+Řádky seznamu zkrátí na jméno odesílatele a krátké datum příkaz
+[view.compact_braille].
 
 Řazení, konverzace, sloupce, náhled, pole hledání, stavový řádek a kompaktní
 zobrazení si aplikace pamatuje i po restartu. Filtr (Jen nepřečtené a podobně)
@@ -324,8 +324,8 @@ def resolve(text: str, registry: Optional[Any]) -> str:
 
 
 def reflow(text: str) -> str:
-    """One line per paragraph or list item (no breaks inside a sentence on a
-    Braille display); paragraphs stay separated by an empty line."""
+    """One line per paragraph or list item (no breaks inside a
+    sentence); paragraphs stay separated by an empty line."""
     out: List[str] = []
     for line in text.strip().split("\n"):
         line = line.strip()

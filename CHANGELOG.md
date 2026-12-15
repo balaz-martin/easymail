@@ -82,8 +82,8 @@ Není to stabilní verze: release checklist (specifikace §24) ještě není spl
 * Import a export EML, MBOX a vCard; export a import nastavení účtů bez hesel
   (ADR 0012).
 * Přístupnost: každý ovládací prvek má název, roli a stav; stavy zpráv jsou
-  vyslovené slovy; volitelné pořadí sloupců; kompaktní řádky pro braillský
-  řádek; jednopísmenné zkratky vypnuté a všechny zkratky lze změnit; schémata
+  vyslovené slovy; volitelné pořadí sloupců; volitelné kompaktní
+  řádky; jednopísmenné zkratky vypnuté a všechny zkratky lze změnit; schémata
   s vysokým kontrastem, velikost písma, velká tlačítka.
 * Protokoly bez citlivých údajů, diagnostická zpráva s náhledem před uložením.
 * Instalátor Inno Setup v češtině: instalace pro uživatele bez práv
